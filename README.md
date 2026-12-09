@@ -220,6 +220,11 @@ token file is `~/.config/gen_agent_server/token`, created with mode 0600.
 Binding to anything else is refused without `--allow-remote`, because
 personas can grant agents shell access. See `mix help gen_agent_server.serve`.
 
+`--config PATH` replaces the bundled personas and base options. For example,
+[`examples/cross-review.json`](examples/cross-review.json) adds personas in
+which one model family implements and another reviews. See
+[`examples/README.md`](examples/README.md).
+
 ### Host and Origin checks
 
 The HTTP listener refuses (403) a request unless it has exactly one `Host`
