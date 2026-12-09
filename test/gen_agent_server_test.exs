@@ -425,6 +425,44 @@ defmodule GenAgentServerTest do
       assert_fresh_on_fake2()
     end
 
+    test "an unresumable stored session starts fresh with a warning", %{path: path} do
+      agent_with_session(path)
+      stop_supervised!(GenAgentServer)
+      for {n, _} <- GenAgent.list(), do: GenAgent.stop(n)
+
+      saved = path |> File.read!() |> JSON.decode!()
+      saved = put_in(saved, ["agents", "a", "session_id"], "lost-123")
+      File.write!(path, JSON.encode!(saved))
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          boot(path, backends: @two_backends)
+          {:ok, job} = GenAgentServer.ask("a", "hello")
+          assert text(job) =~ "history=0"
+        end)
+
+      assert log =~ "could not resume session"
+    end
+
+    test "a backend without resume support starts fresh with a warning", %{path: path} do
+      backends =
+        Map.put(@backends, "noresume", %{
+          module: GenAgentServer.FakeNoResumeBackend,
+          atom_values: ["mode"]
+        })
+
+      agents = %{"a" => %{"backend" => "noresume", "session_id" => "sess-old"}}
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          boot(path, backends: backends, agents: agents)
+          {:ok, job} = GenAgentServer.ask("a", "hello")
+          assert text(job) =~ "history=0"
+        end)
+
+      assert log =~ "could not resume session"
+    end
+
     test "state saved without the issuing backend still resumes", %{path: path} do
       sid = agent_with_session(path)
       stop_supervised!(GenAgentServer)

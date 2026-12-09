@@ -42,6 +42,8 @@ defmodule GenAgentServer.FakeBackend do
   end
 
   @impl true
+  def resume_session("lost-" <> _, _opts), do: {:error, :session_not_found}
+
   def resume_session(sid, opts) do
     with {:ok, s} <- start_session(opts), do: {:ok, %{s | session_id: sid}}
   end

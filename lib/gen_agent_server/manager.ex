@@ -6,7 +6,7 @@ defmodule GenAgentServer.Manager do
   use GenServer
   require Logger
 
-  alias GenAgentServer.{Backends, Persona, Resumable}
+  alias GenAgentServer.{Backends, Persona}
 
   @name_re ~r/^[a-z][a-z0-9_-]{0,47}$/
   @restart_window_ms 60_000
@@ -519,24 +519,46 @@ defmodule GenAgentServer.Manager do
     end
   end
 
+  # Starts the agent, resuming `sid` when there is one. A stored session that
+  # cannot be resumed (backend without resume support, or a failed resume) must
+  # not keep the agent from starting: log it and start fresh. The new session
+  # id replaces the stale one when it is reported.
+  defp start_resumed(_n, agent_opts, nil),
+    do: GenAgent.start_agent(GenAgentServer.Agent, agent_opts)
+
+  defp start_resumed(n, agent_opts, sid) do
+    case GenAgent.start_agent(GenAgentServer.Agent, [{:resume, sid} | agent_opts]) do
+      {:error, {:backend_start_failed, reason}} ->
+        Logger.warning(
+          "gen_agent_server: could not resume session #{GenAgentServer.PublicError.log_label(sid)} " <>
+            "for #{GenAgentServer.PublicError.log_label(n)} " <>
+            "(#{GenAgentServer.PublicError.describe(reason)}); starting a fresh session"
+        )
+
+        GenAgent.start_agent(GenAgentServer.Agent, agent_opts)
+
+      other ->
+        other
+    end
+  end
+
   # Returns the spec as launched, which the caller must store.
   defp launch(n, spec, s) do
     with {:ok, {backend, mod, opts, runner}} <- resolve_opts(s, spec) do
       spec = bind_session(spec, backend)
-      opts = if sid = spec["session_id"], do: Keyword.put(opts, :__resume__, sid), else: opts
 
-      case GenAgent.start_agent(
-             GenAgentServer.Agent,
-             runner ++
-               [
-                 name: n,
-                 backend: Resumable.wrap(mod),
-                 backend_opts: opts,
-                 backend_name: backend,
-                 agent_name: n,
-                 manager: self()
-               ]
-           ) do
+      agent_opts =
+        runner ++
+          [
+            name: n,
+            backend: mod,
+            backend_opts: opts,
+            backend_name: backend,
+            agent_name: n,
+            manager: self()
+          ]
+
+      case start_resumed(n, agent_opts, spec["session_id"]) do
         {:ok, pid} ->
           mon = Process.monitor(pid)
 
