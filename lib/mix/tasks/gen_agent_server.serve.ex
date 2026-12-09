@@ -78,6 +78,7 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
 
     case mode do
       :bridge ->
+        # An absent client token is allowed here. The remote listener enforces its own gate.
         GenAgentServer.MCP.Bridge.run(connect, read_token(token_file(opts), false))
 
       :stdio ->
@@ -176,6 +177,12 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
       {:ok, token} ->
         token
 
+      {:error, :empty_token} when required? ->
+        Mix.raise(
+          "could not obtain HTTP bearer token from #{path}: file is empty; " <>
+            "write a non-empty token or remove the file and restart to generate one"
+        )
+
       {:error, reason} when required? ->
         Mix.raise("could not obtain HTTP bearer token from #{path}: #{reason}")
 
@@ -187,11 +194,20 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
   defp create_token(path) do
     token = :crypto.strong_rand_bytes(32) |> Base.url_encode64(padding: false)
 
+    tmp =
+      path <> "." <> Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false) <> ".tmp"
+
     with :ok <- File.mkdir_p(Path.dirname(path)),
-         :ok <- File.write(path, "", [:exclusive]),
-         :ok <- File.chmod(path, 0o600),
-         :ok <- File.write(path, token) do
-      {:ok, token}
+         :ok <- File.write(tmp, "", [:exclusive]) do
+      try do
+        with :ok <- File.chmod(tmp, 0o600),
+             :ok <- File.write(tmp, token),
+             :ok <- File.rename(tmp, path) do
+          {:ok, token}
+        end
+      after
+        File.rm(tmp)
+      end
     end
   end
 
