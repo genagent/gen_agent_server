@@ -21,7 +21,13 @@ defmodule GenAgentServer.LauncherTest do
     log = Path.join(dir, "mix.log")
     File.mkdir_p!(bin)
     mix = Path.join(bin, "mix")
-    File.write!(mix, "#!/bin/sh\necho \"$PWD :: $*\" >> \"#{log}\"\n")
+    # `deps.loadpaths` fails (stale or partial tree) unless STUB_DEPS=ok.
+    File.write!(mix, """
+    #!/bin/sh
+    echo "$PWD :: $*" >> "#{log}"
+    if [ "$1" = deps.loadpaths ] && [ "$STUB_DEPS" != ok ]; then exit 1; fi
+    """)
+
     File.chmod!(mix, 0o755)
     {bin, log}
   end
@@ -60,15 +66,46 @@ defmodule GenAgentServer.LauncherTest do
     assert File.read!(Path.join(dir, "mix.log")) =~ "#{@project} :: gen_agent_server.serve --flag"
   end
 
-  test "missing deps run mix deps.get first", %{tmp_dir: dir} do
+  defp fake_project(dir) do
     project = Path.join(dir, "project")
+    # A partial tree: gen_agent is present, another dependency is not.
+    File.mkdir_p!(Path.join(project, "deps/gen_agent"))
     File.mkdir_p!(Path.join(project, "lib"))
     File.write!(Path.join(project, "mix.exs"), "defmodule X do\n  app: :gen_agent_server\nend\n")
+    project
+  end
 
+  defp mix_calls(dir) do
+    dir
+    |> Path.join("mix.log")
+    |> File.read!()
+    |> String.split("\n", trim: true)
+    |> Enum.map(&(&1 |> String.split(" :: ") |> List.last()))
+  end
+
+  test "a missing, partial or stale dependency tree runs mix deps.get first", %{tmp_dir: dir} do
+    project = fake_project(dir)
     {_out, 0} = run(installed_launcher(dir), dir, [{"GEN_AGENT_SERVER_HOME", project}])
-    log = dir |> Path.join("mix.log") |> File.read!() |> String.split("\n", trim: true)
 
-    assert Enum.map(log, &(&1 |> String.split(" :: ") |> List.last())) ==
-             ["deps.get", "compile", "gen_agent_server.serve --flag"]
+    assert mix_calls(dir) ==
+             [
+               "deps.loadpaths --no-compile",
+               "deps.get",
+               "compile",
+               "gen_agent_server.serve --flag"
+             ]
+  end
+
+  test "a complete dependency tree is not fetched again", %{tmp_dir: dir} do
+    project = fake_project(dir)
+
+    {_out, 0} =
+      run(installed_launcher(dir), dir, [
+        {"GEN_AGENT_SERVER_HOME", project},
+        {"STUB_DEPS", "ok"}
+      ])
+
+    assert mix_calls(dir) ==
+             ["deps.loadpaths --no-compile", "compile", "gen_agent_server.serve --flag"]
   end
 end

@@ -45,8 +45,10 @@ if ! command -v mix >/dev/null 2>&1; then
 fi
 
 cd "$project"
-# Fetch dependencies on first use (or after an update that changed them).
-if [ ! -d deps/gen_agent ]; then
+# Fetch dependencies when the tree is missing, partial or stale (a lockfile or
+# mix.exs change): Mix itself reports whether every dependency is available and
+# matches the lock.
+if ! mix deps.loadpaths --no-compile >/dev/null 2>&1; then
   mix deps.get >&2
 fi
 # Compile only when sources changed since the last build: saves a full VM boot.
