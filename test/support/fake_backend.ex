@@ -11,6 +11,16 @@ defmodule GenAgentServer.FakeBackend do
 
   @known [:persona_tag, :delay_ms, :mode, :env]
 
+  @impl true
+  def options_schema do
+    [
+      persona_tag: %{type: :string},
+      delay_ms: %{type: :integer},
+      mode: %{type: :atom},
+      env: %{type: :map, sensitive: true}
+    ]
+  end
+
   def table do
     if :ets.whereis(:fake_conversations) == :undefined,
       do: :ets.new(:fake_conversations, [:named_table, :public, :set])

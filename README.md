@@ -65,6 +65,12 @@ values come back as precise errors. Keys the runner manages itself (for
 example `resume`) are reserved. Switching an agent's backend starts a new
 session.
 
+Persona and agent reads redact `env` and options marked sensitive by the
+backend schema. They redact every option value for an unknown backend or a
+backend without a schema. Redaction applies to top-level option keys only.
+Nested values under visible options are returned as stored. Passing
+`"[redacted]"` back to an update keeps that option's stored value.
+
 A persona can set `"extends"` to another persona's name. The chain (at most 8)
 merges root-first into the `persona.options` layer, and `"backend"` and
 `"description"` are inherited unless the child sets them. A persona that others

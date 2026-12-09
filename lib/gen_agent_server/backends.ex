@@ -87,18 +87,20 @@ defmodule GenAgentServer.Backends do
 
   @doc false
   def redact_options(spec, options) when is_map(options) do
-    schema =
-      case spec do
-        %{module: mod} -> GenAgent.Backend.options_schema(mod) || []
-        nil -> []
-      end
+    schema = if spec, do: GenAgent.Backend.options_schema(spec.module)
 
-    sensitive = for {key, %{sensitive: true}} <- schema, do: to_string(key)
-    keys = MapSet.new(["env" | sensitive])
+    case schema do
+      nil ->
+        Map.new(options, fn {key, _value} -> {key, "[redacted]"} end)
 
-    Map.new(options, fn {key, value} ->
-      {key, if(MapSet.member?(keys, key), do: "[redacted]", else: value)}
-    end)
+      schema ->
+        sensitive = for {key, %{sensitive: true}} <- schema, do: to_string(key)
+        keys = MapSet.new(["env" | sensitive])
+
+        Map.new(options, fn {key, value} ->
+          {key, if(MapSet.member?(keys, to_string(key)), do: "[redacted]", else: value)}
+        end)
+    end
   end
 
   def redact_options(_spec, options), do: options

@@ -24,6 +24,29 @@ defmodule GenAgentServerTest do
   defp text(job), do: job["result"]["text"]
 
   describe "personas" do
+    test "schema-less and unknown backends redact every option on reads", %{path: path} do
+      options = %{"env" => %{"DEMO" => "private"}, "mode" => "private-mode"}
+      masked = %{"env" => "[redacted]", "mode" => "[redacted]"}
+
+      boot(path,
+        backends: Map.put(@backends, "legacy", GenAgent.Backends.Mock),
+        personas: %{
+          "legacy" => %{"backend" => "legacy", "options" => options},
+          "unknown" => %{"backend" => "unknown", "options" => options}
+        }
+      )
+
+      assert %{"legacy" => %{"options" => ^masked}, "unknown" => %{"options" => ^masked}} =
+               GenAgentServer.list_personas()
+
+      assert {:ok, "a"} = GenAgentServer.start_agent("a", persona: "legacy", options: options)
+
+      assert {:ok, %{"options" => ^masked, "effective_options" => effective}} =
+               GenAgentServer.get_agent("a")
+
+      assert effective == Map.put(masked, "persona_tag", "[redacted]")
+    end
+
     test "validated by the backend before saving", %{path: path} do
       boot(path)
 
