@@ -247,6 +247,26 @@ personas can grant agents shell access. See `mix help gen_agent_server.serve`.
 which one model family implements and another reviews. See
 [`examples/README.md`](examples/README.md).
 
+### MCP telemetry
+
+Attach local `:telemetry` handlers to these events. Both report `:duration`
+in native monotonic units. Use `System.convert_time_unit/3` to convert it.
+
+| Event | What it measures |
+| --- | --- |
+| `[:gen_agent_server, :mcp, :dispatch]` | One completed Snodo dispatch. Includes the operation, transport, JSON-RPC outcome and a registered tool name for tool calls. |
+| `[:gen_agent_server, :mcp, :bridge, :forward]` | One HTTP round trip in the stdio bridge. Includes the operation, HTTP status, transport outcome, and request and response body sizes in bytes. |
+
+A bridged call can produce both events in separate processes. Count calls at
+one layer to avoid double counting. An HTTP rejection before dispatch only
+appears on the bridge side. A JSON-RPC success can still carry a tool result
+with `isError: true`. Check the result when deciding whether work succeeded.
+
+The events omit prompts, request IDs, trace headers, tokens and response
+content. Unknown names use fixed labels. Keep handlers fast and avoid calling
+the monitored service from a handler. Library users can replace or disable
+the dispatch sink with `GenAgentServer.MCP.runtime(instrumentation: nil)`.
+
 ### Host and Origin checks
 
 The HTTP listener refuses (403) a request unless it has exactly one `Host`
