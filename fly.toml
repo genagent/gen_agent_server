@@ -1,0 +1,27 @@
+# fly.toml app configuration file generated for gen-agent-server on 2026-12-09T19:57:49Z
+#
+# See https://docs.fly.io/reference/configuration for information about how to use this file.
+#
+
+app = 'gen-agent-server'
+primary_region = 'iad'
+
+[build]
+  builder = 'heroku/buildpacks:20'
+  buildpacks = ['https://cnb-shim.herokuapp.com/v1/hashnuke/elixir']
+
+[env]
+  PORT = '8080'
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = 'stop'
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ['app']
+
+[[vm]]
+  memory = '256mb'
+  cpu_kind = 'shared'
+  cpus = 1
