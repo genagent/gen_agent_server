@@ -66,14 +66,25 @@ values come back as precise errors. Keys the runner manages itself (for
 example `resume`) are reserved. Switching an agent's backend starts a new
 session.
 
-Persona and agent reads redact the values of `env`, the usual carrier of
-credentials. Other options stay visible, including those gen_agent marks
-`sensitive`: that flag means security-relevant (permissions, sandbox,
-working directory), which an operator needs to see, not secret. Reads
-redact every option value for an unknown backend or a backend without a
-schema. Redaction applies to top-level option keys only.
-Nested values under visible options are returned as stored. Passing
-`"[redacted]"` back to an update keeps that option's stored value.
+Persona and agent reads redact the values of `env` and of every option the
+backend marks `secret: true` (values that can carry credentials, such as
+Claude's `extra_args`, `mcp_config`, `settings`, `agents_json`, `plugin_urls`
+and `runner_options`, or Codex's `config_overrides`). Other options stay
+visible, including those gen_agent marks `sensitive`: that flag means
+security-relevant (permissions, sandbox, working directory), which an
+operator needs to see, not secret. Options are classified with the schema of
+the backend the agent actually runs (a persona's current backend for persona
+reads), and a key that schema does not describe is redacted like a secret.
+Stored values are never redacted. Reads redact every option value for an
+unknown backend or a backend without a schema. Redaction applies to
+top-level option keys only; nested values under visible options are returned
+as stored.
+
+Writing a read back is safe where a stored value exists in the same layer:
+passing `"[redacted]"` to `persona_put` or `agent_update` keeps that option's
+stored value. Where there is none (a new persona, `agent_start`, `run`), a
+`"[redacted]"` value is rejected as an invalid option naming the key, before
+anything is launched or saved.
 
 A persona can set `"extends"` to another persona's name. The chain (at most 8)
 merges root-first into the `persona.options` layer, and `"backend"` and
@@ -120,14 +131,22 @@ What is and is not recovered:
 - Any other startup failure from the resume (options, credentials,
   executable) is surfaced, not masked: the agent is reported as `invalid`.
 - The bundled Claude and Codex adapters accept any id at startup and only
-  discover a missing conversation on the first prompt. That turn fails and
-  the job error carries the backend's message (for example "No conversation
-  found with session ID" or "no rollout found for thread id"). The server
-  does not recognise those messages itself, because that belongs in the
-  adapters, so it does not retry. Recover with
-  `agent_update {"reset_session": true}`, which starts a new conversation.
-  A normalized "resume target not found" error from gen_agent will plug into
-  `GenAgentServer.Backends.resume_target_missing?/1`.
+  discover a missing conversation on the first prompt. That turn fails with
+  gen_agent's `%GenAgent.Backend.Error{kind: :session_not_found}`, and core
+  resets the agent's backend session itself. When the error names a nonempty
+  `raw.session_id` equal to the id stored for the agent's current launch, the
+  server clears that persisted id as soon as it processes the report, so a
+  restart does not retry the dead id. Session and missing-session reports are
+  applied in mailbox order, also across an `agent_update`, which drains them
+  again after stopping the old agent and resumes from what is stored then.
+  The job fails with "the stored session no longer exists; the next turn
+  starts a fresh session" (code `session_not_found`). Any other error, such as
+  the legacy `{:session_not_found, id}` tuple, stays an ordinary job error and
+  clears nothing. The prompt is not resubmitted: submit it again if you want
+  it run. `agent_update {"reset_session": true}` remains for discarding a
+  healthy conversation on purpose. At startup only, the legacy tuple naming
+  the id being resumed also falls back to a fresh session, like the
+  normalized error.
 
 #### Repairing an invalid agent
 
@@ -270,8 +289,7 @@ never runs on the new definition.
   checked and launched. There is no default persona: to offer one, configure
   a persona for runners. The top-level `backend` override is refused.
 - may set only option keys that exist in that backend's schema and are
-  neither `sensitive` nor `internal` (nor `secret`, which arrives with
-  gen_agent 0.14 and is honored when present). Unknown keys, including
+  neither `sensitive`, `internal` nor `secret`. Unknown keys, including
   `watchdog_ms`, and any key set to `null`, are checked the same way. For a
   backend without a schema every override is refused. The check runs in the
   same manager operation that resolves the persona and launches the agent,

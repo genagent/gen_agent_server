@@ -9,7 +9,7 @@ defmodule GenAgentServer.FakeBackend do
   @behaviour GenAgent.Backend
   alias GenAgent.Event
 
-  @known [:persona_tag, :delay_ms, :mode, :env, :token_note]
+  @known [:persona_tag, :delay_ms, :mode, :env, :token_note, :scope]
 
   @impl true
   def options_schema do
@@ -19,7 +19,8 @@ defmodule GenAgentServer.FakeBackend do
       mode: %{type: :atom, values: [:normal, :loud], doc: "text casing"},
       legacy_flag: %{type: :boolean, internal: true, doc: "managed by the backend"},
       env: %{type: :map, sensitive: true},
-      token_note: %{type: :string, secret: true}
+      token_note: %{type: :string, secret: true},
+      scope: %{type: :string, sensitive: true, doc: "security posture, not a credential"}
     ]
   end
 
@@ -134,6 +135,19 @@ defmodule GenAgentServer.FakeBackend do
 
                 "binary-error" ->
                   Event.new(:error, %{reason: "CLI exited unexpectedly"})
+
+                # The legacy shape of older adapters: never clears a stored id.
+                "legacy-missing" ->
+                  Event.new(:error, %{reason: {:session_not_found, sid}})
+
+                # What core 0.14 adapters return for a resume target that is gone.
+                "session-missing" ->
+                  Event.new(:error, %{
+                    reason:
+                      GenAgent.Backend.Error.new(:claude, :session_not_found, %{session_id: sid},
+                        message: "No conversation found with session ID: " <> sid
+                      )
+                  })
 
                 "provider-error" ->
                   reason =

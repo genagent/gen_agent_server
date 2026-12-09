@@ -51,7 +51,8 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
       server's own token variables are always removed.
     * `--connect URL` — bridge stdio to an HTTP server instead of running one.
 
-  Environment fallbacks: `GEN_AGENT_SERVER_URL` (as --connect),
+  Environment fallbacks: `GEN_AGENT_SERVER_URL` (as --connect, used only when
+  neither --connect, --http nor --stdio is given),
   `GEN_AGENT_SERVER_STATE`, `GEN_AGENT_SERVER_CONFIG`, `GEN_AGENT_SERVER_TOKEN_FILE`,
   `GEN_AGENT_SERVER_WORKDIR`.
   """
@@ -86,13 +87,15 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
   @impl true
   def run(argv) do
     {opts, _rest} = OptionParser.parse!(argv, strict: @switches)
-    connect = opts[:connect] || env("GEN_AGENT_SERVER_URL")
-
-    mode =
+    # Precedence: explicit --connect, then explicit --http or --stdio, then the
+    # GEN_AGENT_SERVER_URL environment fallback, then stdio.
+    {mode, connect} =
       cond do
-        connect -> :bridge
-        opts[:http] -> :http
-        true -> :stdio
+        opts[:connect] -> {:bridge, opts[:connect]}
+        opts[:http] -> {:http, nil}
+        opts[:stdio] -> {:stdio, nil}
+        url = env("GEN_AGENT_SERVER_URL") -> {:bridge, url}
+        true -> {:stdio, nil}
       end
 
     use_leak_free_claude_runner()

@@ -509,12 +509,224 @@ defmodule GenAgentServerTest do
       {:ok, job} = GenAgentServer.ask("a", "cli-exit", timeout: 2_000)
       assert job["status"] == "failed"
       assert job["error"] =~ "no rollout found for thread id t-1"
-      # The server does not classify CLI messages (see Backends.resume_target_missing?/1).
+      # Raw CLI messages are not classified; only core's session_not_found is.
       refute GenAgentServer.Backends.resume_target_missing?({:cli_exit, "no rollout found"})
 
-      # Recovery: drop the stored session.
+      # An explicit reset still drops the stored session.
       assert {:ok, %{"has_session" => false}} =
                GenAgentServer.update_agent("a", %{"reset_session" => true})
+    end
+
+    test "session_not_found fails the job, clears the persisted id and the next turn works",
+         %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, ok} = GenAgentServer.ask("a", "hello", timeout: 2_000)
+      assert ok["status"] == "completed"
+      sid = ok["result"]["session_id"]
+      Process.sleep(50)
+      assert saved_session(path, "a") == sid
+
+      {:ok, job} = GenAgentServer.ask("a", "session-missing", timeout: 2_000)
+      assert job["status"] == "failed"
+      assert job["error"] =~ "stored session no longer exists"
+      assert job["error"] =~ "next turn starts a fresh session"
+      refute job["error"] =~ sid
+
+      # The dead id is dropped immediately, not on the next successful turn.
+      _ = GenAgentServer.list_agents()
+      assert saved_session(path, "a") == nil
+      assert {:ok, %{"has_session" => false}} = GenAgentServer.get_agent("a")
+
+      # The failed prompt is not resubmitted; the next turn starts fresh.
+      {:ok, next} = GenAgentServer.ask("a", "again", timeout: 2_000)
+      assert next["status"] == "completed"
+      assert next["result"]["text"] =~ "history=0"
+    end
+
+    test "resume_target_missing?/1 recognizes core's error and the plain tuple" do
+      alias GenAgentServer.Backends
+      err = GenAgent.Backend.Error.new(:claude, :session_not_found, %{session_id: "s-1"})
+      assert Backends.resume_target_missing?(err)
+      assert Backends.missing_session_id(err) == "s-1"
+      # The legacy tuple counts only at startup, for the id being resumed.
+      refute Backends.resume_target_missing?({:session_not_found, "s-2"})
+      assert Backends.resume_target_missing?({:session_not_found, "s-2"}, "s-2")
+      refute Backends.resume_target_missing?({:session_not_found, "s-2"}, "other")
+      refute Backends.resume_target_missing?({:session_not_found, ""}, "")
+      refute Backends.resume_target_missing?(:session_not_found)
+      # A normalized error without a usable id names nothing to clear.
+      assert Backends.missing_session_id(
+               GenAgent.Backend.Error.new(:claude, :session_not_found, %{})
+             ) ==
+               nil
+
+      assert Backends.missing_session_id(
+               GenAgent.Backend.Error.new(:claude, :session_not_found, %{session_id: ""})
+             ) == nil
+
+      refute Backends.resume_target_missing?(GenAgent.Backend.Error.new(:claude, :other, %{}))
+    end
+
+    test "a legacy tuple at turn time is an ordinary job error and keeps the stored id",
+         %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, ok} = GenAgentServer.ask("a", "hello", timeout: 2_000)
+      sid = ok["result"]["session_id"]
+      Process.sleep(50)
+
+      {:ok, job} = GenAgentServer.ask("a", "legacy-missing", timeout: 2_000)
+      assert job["status"] == "failed"
+      refute job["error"] =~ "stored session no longer exists"
+      _ = GenAgentServer.list_agents()
+      assert saved_session(path, "a") == sid
+    end
+
+    test "a missing-session report without an id never clears", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, ok} = GenAgentServer.ask("a", "hello", timeout: 2_000)
+      sid = ok["result"]["session_id"]
+      Process.sleep(50)
+      manager = Process.whereis(GenAgentServer.Manager)
+
+      for bad <- [nil, ""] do
+        send(manager, {:session_missing, "a", "fake", launch_ref("a"), bad})
+      end
+
+      _ = GenAgentServer.list_agents()
+      assert saved_session(path, "a") == sid
+    end
+
+    test "an update processed before the old agent's session reports does not resume a dead id",
+         %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, ok} = GenAgentServer.ask("a", "hello", timeout: 2_000)
+      sid = ok["result"]["session_id"]
+      Process.sleep(50)
+      assert saved_session(path, "a") == sid
+      manager = Process.whereis(GenAgentServer.Manager)
+
+      # The update is queued first; the old agent then fails with the missing
+      # session, so its reports arrive behind the update in the mailbox.
+      :sys.suspend(manager)
+
+      update =
+        Task.async(fn ->
+          GenAgentServer.update_agent("a", %{"options" => %{"persona_tag" => "x"}})
+        end)
+
+      Process.sleep(100)
+      {:ok, job} = GenAgentServer.ask("a", "session-missing", timeout: 2_000)
+      assert job["status"] == "failed"
+      :sys.resume(manager)
+
+      assert {:ok, %{"has_session" => false, "session_id" => nil}} = Task.await(update, 5_000)
+      assert saved_session(path, "a") == nil
+
+      {:ok, next} = GenAgentServer.ask("a", "again", timeout: 2_000)
+      assert next["status"] == "completed"
+      assert next["result"]["text"] =~ "history=0"
+    end
+
+    # Queue `changes` ahead of the old agent's missing-session report, so the
+    # update's drains are what see it. `flip` runs once the job has failed,
+    # just before the manager gets to work.
+    defp update_behind_missing_session(path, start_opts, changes, flip \\ fn -> :ok end) do
+      boot(path,
+        backends: Map.put(@backends, "probe", %{module: GenAgentServer.FakeProbeBackend}),
+        base: %{"backend" => "fake", "options" => %{}}
+      )
+
+      {:ok, _} = GenAgentServer.start_agent("a", start_opts)
+      {:ok, ok} = GenAgentServer.ask("a", "hello", timeout: 2_000)
+      sid = ok["result"]["session_id"]
+      Process.sleep(50)
+      assert saved_session(path, "a") == sid
+
+      manager = Process.whereis(GenAgentServer.Manager)
+      :sys.suspend(manager)
+      update = Task.async(fn -> GenAgentServer.update_agent("a", changes) end)
+      Process.sleep(100)
+      {:ok, job} = GenAgentServer.ask("a", "session-missing", timeout: 2_000)
+      assert job["status"] == "failed"
+      flip.()
+      :sys.resume(manager)
+      Task.await(update, 5_000)
+    end
+
+    test "a confirmed clear is saved when the update is rejected by validation", %{path: path} do
+      assert {:error, _} =
+               update_behind_missing_session(path, [], %{"options" => %{"no_such_option" => 1}})
+
+      assert saved_session(path, "a") == nil
+    end
+
+    test "a confirmed clear is saved when the replacement fails and the rollback works",
+         %{path: path} do
+      :persistent_term.erase({GenAgentServer.FakeProbeBackend, :calls, "k-b"})
+
+      # Fails at launch (after passing validation), not in validation.
+      assert {:error, {:unknown_agent, "k-b"}} =
+               update_behind_missing_session(path, [], %{
+                 "backend" => "probe",
+                 "options" => %{"env" => %{"FAIL_AT_START" => "k-b"}}
+               })
+
+      assert saved_session(path, "a") == nil
+      assert {:ok, %{"backend" => "fake", "has_session" => false}} = GenAgentServer.get_agent("a")
+    end
+
+    test "a confirmed clear is saved when the replacement and the rollback both fail",
+         %{path: path} do
+      :persistent_term.erase({GenAgentServer.FakeProbeBackend, :calls, "k-c2"})
+      key = {GenAgentServer.FakeProbeBackend, :fail_when, "k-c"}
+      :persistent_term.put(key, false)
+      on_exit(fn -> :persistent_term.erase(key) end)
+
+      assert {:error, {:unknown_agent, "k-c2"}} =
+               update_behind_missing_session(
+                 path,
+                 [backend: "probe", options: %{"env" => %{"FAIL_WHEN" => "k-c"}}],
+                 %{"options" => %{"env" => %{"FAIL_AT_START" => "k-c2"}}},
+                 fn -> :persistent_term.put(key, true) end
+               )
+
+      assert saved_session(path, "a") == nil
+    end
+
+    test "a malformed normalized error payload never raises in the error callback" do
+      for raw <- [%URI{}, %{session_id: 5}, %{"session_id" => ""}, "text", nil] do
+        err = GenAgent.Backend.Error.new(:claude, :session_not_found, raw)
+        assert GenAgentServer.Backends.missing_session_id(err) == nil
+
+        assert {:noreply, %{}} =
+                 GenAgentServer.Agent.handle_error(make_ref(), err, %{
+                   agent: "a",
+                   manager: self(),
+                   backend: "fake",
+                   launch: "l",
+                   turns: 0
+                 })
+
+        refute_received {:session_missing, _, _, _, _}
+      end
+    end
+
+    test "a missing-session report for a stale launch or newer id is ignored", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, ok} = GenAgentServer.ask("a", "hello", timeout: 2_000)
+      sid = ok["result"]["session_id"]
+      Process.sleep(50)
+      manager = Process.whereis(GenAgentServer.Manager)
+
+      send(manager, {:session_missing, "a", "fake", "stale-launch", sid})
+      send(manager, {:session_missing, "a", "fake", launch_ref("a"), "some-older-id"})
+      _ = GenAgentServer.list_agents()
+      assert saved_session(path, "a") == sid
     end
 
     test "a backend without resume support starts fresh with a warning", %{path: path} do
