@@ -122,7 +122,8 @@ defmodule GenAgentServer.Jobs do
           "result" => nil,
           "usage" => nil,
           "cost_usd" => nil,
-          "error" => nil
+          "error" => nil,
+          "error_info" => nil
         }
 
         priv = %{
@@ -273,7 +274,7 @@ defmodule GenAgentServer.Jobs do
         {nil, _} -> nil
         {%{"status" => st} = job, _} when st in @terminal -> job
         {job, {:interrupt, {:ok, :accepted}}} -> %{job | "status" => "cancelling"}
-        {job, other} -> Map.put(job, "cancel_result", GenAgentServer.PublicError.serialize(other))
+        {job, other} -> Map.put(job, "cancel_result", GenAgentServer.PublicError.describe(other))
       end
 
     reply = if job, do: {:ok, job}, else: {:error, {:unknown_job, id}}
@@ -627,7 +628,8 @@ defmodule GenAgentServer.Jobs do
         "usage" => usage,
         "cost_usd" => cost,
         "finished_at" => now(),
-        "error" => error && GenAgentServer.PublicError.serialize(error)
+        "error" => error && GenAgentServer.PublicError.describe(error),
+        "error_info" => GenAgentServer.PublicError.info(error)
     }
 
     measurements =

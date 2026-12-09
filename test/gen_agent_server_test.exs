@@ -520,16 +520,38 @@ defmodule GenAgentServerTest do
       boot(path)
       assert {:ok, _} = GenAgentServer.start_agent("a")
 
-      assert {:ok, %{"status" => "failed", "error" => error}} =
+      assert {:ok, %{"status" => "failed", "error" => error, "error_info" => info}} =
                GenAgentServer.ask("a", "provider-error")
 
-      assert error == %{
+      assert error == String.duplicate("x", 256)
+
+      assert info == %{
                "provider" => "claude",
                "kind" => "authentication",
-               "retryable?" => false,
-               "status" => 401,
-               "message" => String.duplicate("x", 256)
+               "retryable" => false,
+               "status" => 401
              }
+    end
+
+    test "job and cancellation errors retain readable details", %{path: path} do
+      boot(path)
+      assert {:ok, "a"} = GenAgentServer.start_agent("a")
+
+      assert {:ok, %{"error" => "CLI exited unexpectedly", "error_info" => nil}} =
+               GenAgentServer.ask("a", "binary-error")
+
+      assert {:ok, id} = GenAgentServer.submit("a", "slow:2000")
+      jobs = Process.whereis(GenAgentServer.Jobs)
+      [{^id, _, %{ref: ref}}] = :ets.lookup(GenAgentServer.Jobs.table(GenAgentServer.Jobs), id)
+
+      tag = make_ref()
+      from = {self(), tag}
+      :sys.replace_state(jobs, fn state -> put_in(state.cancelling[id], [from]) end)
+      send(jobs, {:cancel_result, id, ref, from, {:interrupt, {:error, :not_found}}})
+      assert_receive {^tag, {:ok, %{"cancel_result" => "interrupt: error: not_found"}}}
+
+      send(jobs, {:gen_agent, :admission, "a", ref, {:error, :queue_full}})
+      assert {:ok, %{"error" => "rejected: queue_full"}} = GenAgentServer.await(id, 1000)
     end
 
     test "a struct error settles without restarting Jobs", %{path: path} do
@@ -1040,7 +1062,7 @@ defmodule GenAgentServerTest do
       Process.sleep(50)
       Process.exit(GenAgent.whereis("a"), :kill)
       assert {:ok, %{"status" => "failed", "error" => err}} = GenAgentServer.await(id, 2_000)
-      assert err =~ "agent_down"
+      assert err == "agent_down: killed"
       # A dispatched turn counts even if the agent dies before streaming anything.
       assert %{"jobs" => %{"failed" => 1}, "turns" => 1} = GenAgentServer.usage()["total"]
     end

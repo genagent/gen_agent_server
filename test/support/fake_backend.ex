@@ -91,6 +91,9 @@ defmodule GenAgentServer.FakeBackend do
                 "struct-error" ->
                   Event.new(:error, %{reason: %RuntimeError{message: "fake struct error"}})
 
+                "binary-error" ->
+                  Event.new(:error, %{reason: "CLI exited unexpectedly"})
+
                 "provider-error" ->
                   reason =
                     GenAgent.Backend.Error.new(

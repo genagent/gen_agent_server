@@ -413,6 +413,14 @@ if Code.ensure_loaded?(Snodo.Server) do
     def reply(result, shape \\ & &1)
     def reply(:ok, _shape), do: {:ok, %{"ok" => true}}
     def reply({:ok, value}, shape), do: {:ok, Map.put(to_map(shape.(value)), "ok", true)}
+
+    def reply({:error, %GenAgent.Backend.Error{} = reason}, _shape),
+      do:
+        {:ok,
+         Result.error(PublicError.describe(reason),
+           metadata: %{"error_info" => PublicError.info(reason)}
+         )}
+
     def reply({:error, reason}, _shape), do: {:ok, Result.error(describe(reason))}
 
     def wait_job({:ok, id}, seconds, inst) do

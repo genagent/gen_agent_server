@@ -115,6 +115,10 @@ job reported a cost. Every terminal job exposes top-level `"usage"` and
 `"cost_usd"`, with `nil` for unavailable values. Only completed jobs have a
 `"result"`, which also carries usage and any reported cost.
 
+A failed job exposes a human-readable string in `"error"`. For a provider
+error, `"error_info"` also includes `"provider"`, `"kind"`, `"retryable"`, and
+`"status"`. These fields are null when unavailable.
+
 The Jobs process emits `[:gen_agent_server, :job, :submitted]` on submission,
 `[:gen_agent_server, :job, :started]` on the first stream event, and
 `[:gen_agent_server, :job, :finished]` on settlement. All three carry
