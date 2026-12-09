@@ -426,6 +426,10 @@ if Code.ensure_loaded?(Snodo.Server) do
     defp describe({:unknown_backend, b, known}),
       do: "unknown backend #{inspect(b)}; available: #{Enum.join(known, ", ")}"
 
+    defp describe({:invalid_descendant, name, reason}),
+      do:
+        "this change would break persona #{inspect(name)}, which extends it: #{describe(reason)}"
+
     defp describe(reason), do: inspect(reason)
   end
 

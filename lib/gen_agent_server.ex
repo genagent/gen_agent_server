@@ -99,7 +99,9 @@ defmodule GenAgentServer do
   @doc """
   Create or replace a persona. `attrs` is
   `%{"description", "backend", "options", "extends"}`; see `GenAgentServer.Persona`.
-  The resolved options are validated by the backend before anything is saved.
+  The resolved options are validated by the backend before anything is saved,
+  as are those of every persona extending this one
+  (`{:error, {:invalid_descendant, name, reason}}`).
   Running agents pick up changes on `update_agent/3`.
   """
   def put_persona(name, attrs, opts \\ []),

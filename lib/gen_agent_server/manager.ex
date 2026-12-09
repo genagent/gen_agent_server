@@ -43,12 +43,12 @@ defmodule GenAgentServer.Manager do
     s =
       Enum.reduce(s.agents, s, fn {name, spec}, acc ->
         case launch(name, spec, acc) do
-          {:ok, acc} ->
+          {:ok, acc, spec} ->
             Logger.info(
               "gen_agent_server: started #{name} (session #{spec["session_id"] || "new"})"
             )
 
-            acc
+            store_spec(acc, name, spec)
 
           {:error, reason} ->
             Logger.error("gen_agent_server: could not start #{name}: #{inspect(reason)}")
@@ -82,9 +82,11 @@ defmodule GenAgentServer.Manager do
 
     with :ok <- valid_name(n),
          :ok <- object(persona["options"]),
+         :ok <- valid_extends(persona),
          {:ok, merged} <- Persona.effective(personas, n),
          :ok <- descendants_within_depth(personas, n),
-         {:ok, _} <- validate(s, merged, %{}) do
+         {:ok, _} <- validate(s, merged, %{}),
+         :ok <- valid_descendants(s, personas, n) do
       s = put_in(s.personas[n], persona)
       save(s)
       {:reply, {:ok, %{"persona" => n, "agents_using" => agents_using(s, n)}}, s}
@@ -130,7 +132,7 @@ defmodule GenAgentServer.Manager do
              do: {:error, {:max_agents, s.max_agents}},
              else: :ok
            ),
-         {:ok, s} <- launch(n, spec, s) do
+         {:ok, s, spec} <- launch(n, spec, s) do
       s = if ephemeral?, do: put_in(s.ephemeral[n], spec), else: put_in(s.agents[n], spec)
       save(s)
       {:reply, {:ok, n}, s}
@@ -155,22 +157,22 @@ defmodule GenAgentServer.Manager do
           "options" => opts
       }
 
+      # `launch` drops a session issued by another backend. An agent that has not
+      # launched since backends were recorded gets its current one as the issuer.
       {old_backend, _} = resolve(s, spec)
-      {new_backend, _} = resolve(s, new)
-      # A session id belongs to one backend; switching backends starts fresh.
-      reset? = changes["reset_session"] == true or old_backend != new_backend
-      new = %{new | "session_id" => if(reset?, do: nil, else: spec["session_id"])}
+      new = Map.put_new(new, "session_backend", old_backend)
+      new = if changes["reset_session"] == true, do: %{new | "session_id" => nil}, else: new
 
       with {:ok, _} <- resolve_opts(s, new),
            s <- halt(n, s),
-           {:ok, s} <- launch(n, new, s) do
+           {:ok, s, new} <- launch(n, new, s) do
         s = store_spec(s, n, new)
         save(s)
         {:reply, {:ok, describe(s, n, new)}, s}
       else
         {:error, _} = e ->
           # Keep the agent running on its old definition if the new one failed.
-          s = if Map.has_key?(s.pids, n), do: s, else: elem(launch(n, spec, s), 1)
+          s = if Map.has_key?(s.pids, n), do: s, else: relaunch(n, spec, s)
           {:reply, e, s}
       end
     else
@@ -215,20 +217,15 @@ defmodule GenAgentServer.Manager do
 
   # --------------------------------------------------------------- messages
   @impl true
-  def handle_info({:session, n, sid}, s) do
-    cond do
-      get_in(s.agents, [n, "session_id"]) == sid ->
-        {:noreply, s}
-
-      Map.has_key?(s.agents, n) ->
-        s = put_in(s.agents[n]["session_id"], sid)
+  def handle_info({:session, n, backend, sid}, s) do
+    # A report still queued from before a backend switch is ignored.
+    case fetch_spec(s, n) do
+      {:ok, %{"session_backend" => ^backend, "session_id" => old} = spec} when old != sid ->
+        s = store_spec(s, n, %{spec | "session_id" => sid})
         save(s)
         {:noreply, s}
 
-      Map.has_key?(s.ephemeral, n) ->
-        {:noreply, put_in(s.ephemeral[n]["session_id"], sid)}
-
-      true ->
+      _ ->
         {:noreply, s}
     end
   end
@@ -266,8 +263,13 @@ defmodule GenAgentServer.Manager do
       s = %{s | restarts: Map.put(s.restarts, n, [now | recent])}
 
       case launch(n, spec, s) do
-        {:ok, s} -> {:noreply, s}
-        {:error, _} -> {:noreply, %{s | crashed: MapSet.put(s.crashed, n)}}
+        {:ok, s, spec} ->
+          s = store_spec(s, n, spec)
+          save(s)
+          {:noreply, s}
+
+        {:error, _} ->
+          {:noreply, %{s | crashed: MapSet.put(s.crashed, n)}}
       end
     end
   end
@@ -314,14 +316,61 @@ defmodule GenAgentServer.Manager do
     end)
   end
 
+  defp valid_extends(%{"extends" => parent}) when not is_binary(parent),
+    do: {:error, {:invalid_extends, parent}}
+
+  defp valid_extends(_persona), do: :ok
+
+  # A change to `n` must leave everything that extends it valid. Nearest first.
+  defp valid_descendants(s, personas, n) do
+    descendants =
+      for name <- Map.keys(personas),
+          name != n,
+          {:ok, chain} <- [Persona.chain(personas, name)],
+          n in chain,
+          do: {length(chain), name}
+
+    Enum.reduce_while(Enum.sort(descendants), :ok, fn {_depth, name}, :ok ->
+      {:ok, merged} = Persona.effective(personas, name)
+
+      case validate(s, merged, %{}) do
+        {:ok, _} -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, {:invalid_descendant, name, reason}}}
+      end
+    end)
+  end
+
+  # A session id only means something to the backend that issued it. State saved
+  # without "session_backend" is taken to belong to the backend launching now.
+  defp bind_session(spec, backend) do
+    session_id = if spec["session_backend"] in [nil, backend], do: spec["session_id"]
+    Map.merge(spec, %{"session_id" => session_id, "session_backend" => backend})
+  end
+
+  defp relaunch(n, spec, s) do
+    case launch(n, spec, s) do
+      {:ok, s, spec} ->
+        s = store_spec(s, n, spec)
+        save(s)
+        s
+
+      {:error, _} ->
+        %{s | crashed: MapSet.put(s.crashed, n)}
+    end
+  end
+
+  # Returns the spec as launched, which the caller must store.
   defp launch(n, spec, s) do
     with {:ok, {mod, opts}} <- resolve_opts(s, spec) do
+      {backend, _} = resolve(s, spec)
+      spec = bind_session(spec, backend)
       opts = if sid = spec["session_id"], do: Keyword.put(opts, :__resume__, sid), else: opts
 
       case GenAgent.start_agent(GenAgentServer.Agent,
              name: n,
              backend: Resumable.wrap(mod),
              backend_opts: opts,
+             backend_name: backend,
              agent_name: n,
              manager: self()
            ) do
@@ -334,7 +383,7 @@ defmodule GenAgentServer.Manager do
              | pids: Map.put(s.pids, n, pid),
                monitors: Map.put(s.monitors, mon, n),
                crashed: MapSet.delete(s.crashed, n)
-           }}
+           }, spec}
 
         {:error, {:backend_start_failed, r}} ->
           {:error, r}
