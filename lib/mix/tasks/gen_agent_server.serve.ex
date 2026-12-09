@@ -30,7 +30,9 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
       name a persona, cannot override the backend and may set only options the
       backend describes and does not mark sensitive, internal or secret. Their
       reads redact those options and show full job details only for jobs a
-      runner created. The admin token
+      runner created. They reach only agents with `runner_access: true` (set by
+      an admin; such an agent shares its conversation with everyone who submits
+      to it) and the agents of their own runs. The admin token
       (`--token-file`) can do everything. To bridge as a runner, point
       `--token-file` (or `GEN_AGENT_SERVER_TOKEN_FILE`) of the bridge at the
       runner token file. Tokens readable by the same OS user are not a hard

@@ -82,6 +82,7 @@ defmodule GenAgentServer.MCP.References do
       "Clients with runner access (HTTP runner token) can read, run, submit, wait, cancel and notify using existing personas and agents, " <>
       "but cannot create, update or delete personas or agents. Their run must name a persona (no backend override) and may set only " <>
       "described options not marked [sensitive], internal or secret; backends without an option schema accept no overrides. " <>
-      "Their reads redact those options' values and show full job details only for jobs a runner created."
+      "They can submit to, notify and cancel jobs on only agents with runner_access (plus their own run agents; a runner-accessible agent shares its conversation with everyone who submits to it). " <>
+      "Their reads list only those agents, redact those options' values, show full job details only for jobs a runner created, and never include backend error text."
   end
 end

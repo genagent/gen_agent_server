@@ -203,13 +203,14 @@ personas can grant agents shell access. See `mix help gen_agent_server.serve`.
 
 ### Host and Origin checks
 
-The HTTP listener refuses (403) a request whose `Host` header is not the
-bound address or `localhost` with the bound port, which stops DNS-rebinding
-pages from reaching a loopback server. It also refuses any request carrying an
-`Origin` header unless that origin was allowed with `--allowed-origin ORIGIN`
-(repeatable, none by default, compared exactly including scheme and port;
-IPv6 origins as `http://[::1]:3000`). Zero or several `Host` or `Origin`
-headers are refused. `--allowed-origin` controls admission only: the endpoint
+The HTTP listener refuses (403) a request unless it has exactly one `Host`
+header naming `localhost` or the bound address (IPv6 literals are compared as
+addresses, so `[0:0:0:0:0:0:0:1]` is `::1`) with the bound port, which stops
+DNS-rebinding pages from reaching a loopback server. A request may carry zero
+or one `Origin` header; when present it must have been allowed with
+`--allowed-origin ORIGIN` (repeatable, none by default, compared exactly
+including scheme and port; IPv6 origins as `http://[::1]:3000`), otherwise it
+is refused, as is a repeated `Origin`. `--allowed-origin` controls admission only: the endpoint
 answers no CORS preflight, so it does not make the server usable from a
 browser page. CLI clients and the bridge send no `Origin` and are unaffected.
 The checks run before authentication, also with `--no-token`. A non-loopback
@@ -234,6 +235,17 @@ call `persona_put`, `persona_delete`, `agent_start`, `agent_update`,
 and the admin token must differ, and a runner token without an admin token is
 refused, also when embedding `GenAgentServer.MCP.http_child_spec/1`.
 
+Which agents a runner can reach is an admin decision. Each agent has a
+`runner_access` flag (boolean, default false; set it with `agent_start` or
+`agent_update`, which are admin-only; it is persisted and shown in agent
+reads). A runner may `submit` to, `agent_notify`, and `job_cancel` jobs on only
+agents with `runner_access: true` and the throwaway agents of its own `run`
+calls. Any other target is rejected exactly like an unknown one, and
+`agent_list` / `agent_get` show runners only reachable agents. Conversations
+are shared by design: **a runner-accessible agent shares its conversation with
+every runner and admin who submits to it**, so give runners dedicated agents
+rather than ones that hold admin conversations.
+
 `run` as a runner:
 
 - must name an existing `persona`; the persona's resolved backend is the one
@@ -250,12 +262,16 @@ refused, also when embedding `GenAgentServer.MCP.http_child_spec/1`.
 Reads are projected for runners. `persona_get`, `agent_get` and the lists
 replace the value of every option the backend marks `sensitive`, `internal`
 or `secret`, plus `env`, with `"[redacted]"`; all values are redacted for a
-backend without a schema. Each job records whether an admin or a runner
-created it (`created_by`). A runner gets full details (prompt preview, result,
-error, progress, session id) only for jobs a runner created. For admin-created
-jobs `job_get`, `job_wait`, `job_list` and `job_cancel` return metadata only:
-id, label, agent, status, timestamps, usage totals and `created_by`. Admin
-responses are unchanged.
+backend without a schema. An invalid (quarantined) agent shows runners only a
+stable `"invalid"` status, without the reason. Runners never receive backend
+free text: a launch or validation failure returns a structured code and, where
+the server produced them, the offending option names, never backend messages
+or values (admins keep the full diagnostics). Each job records privately
+whether an admin or a runner created it (not part of any response). A runner
+gets full details (prompt preview, result, error, progress, session id) only
+for jobs a runner created. For admin-created jobs `job_get`, `job_wait`,
+`job_list` and `job_cancel` return metadata only: id, label, agent, status,
+timestamps and usage totals. Admin responses are unchanged.
 
 Recommended setup: the operator keeps the admin token for managing personas
 and agents. Agents and plugin sessions get the runner token. The bridge (and
