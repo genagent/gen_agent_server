@@ -123,7 +123,13 @@ defmodule GenAgentServer.Jobs do
           "submitted_at" => now(),
           "started_at" => nil,
           "finished_at" => nil,
-          "progress" => %{"events" => 0, "tool_calls" => 0, "last_activity" => nil},
+          "progress" => %{
+            "events" => 0,
+            "tool_calls" => 0,
+            "last_activity" => nil,
+            "first_event_at" => nil,
+            "last_event_at" => nil
+          },
           "result" => nil,
           "usage" => nil,
           "cost_usd" => nil,
@@ -140,6 +146,7 @@ defmodule GenAgentServer.Jobs do
           pid: nil,
           mon: nil,
           submitted: System.monotonic_time(),
+          dispatched: nil,
           usage: nil,
           cost_usd: nil
         }
@@ -252,8 +259,17 @@ defmodule GenAgentServer.Jobs do
   def handle_info({:gen_agent, :event, _name, ref, event}, s) do
     with id when is_binary(id) <- s.refs[ref],
          [{_, job, priv}] <- :ets.lookup(s.table, id) do
+      first? = job["progress"]["events"] == 0
+      received = System.monotonic_time()
       job = progress(job, event)
       :ets.insert(s.table, {id, job, capture_usage(priv, event)})
+
+      if first? do
+        emit(:first_event, job, %{
+          duration_ms: elapsed_ms(priv.submitted, received),
+          dispatch_to_first_event_ms: elapsed_ms(priv.dispatched, received)
+        })
+      end
     end
 
     {:noreply, s}
@@ -446,8 +462,15 @@ defmodule GenAgentServer.Jobs do
 
   defp progress(job, event) do
     kind = Map.get(event, :kind)
+    timestamp = now()
     p = job["progress"]
-    p = %{p | "events" => p["events"] + 1}
+
+    p = %{
+      p
+      | "events" => p["events"] + 1,
+        "first_event_at" => p["first_event_at"] || timestamp,
+        "last_event_at" => timestamp
+    }
 
     p =
       case kind do
@@ -629,12 +652,14 @@ defmodule GenAgentServer.Jobs do
   defp dispatch(s, id, agent, %{pid: pid, backend: backend}) do
     [{_, job, priv}] = :ets.lookup(s.table, id)
     mon = Process.monitor(pid)
+    dispatched = System.monotonic_time()
     {:submitted, ref} = Client.submit_with_completion(pid, priv.prompt, self(), stream_to: self())
 
     # The job runs on the backend the agent was launched with, which an update
     # since submission may have changed. The prompt is no longer needed.
     job = %{job | "status" => "running", "started_at" => now(), "backend" => backend}
-    :ets.insert(s.table, {id, job, %{priv | ref: ref, pid: pid, mon: mon, prompt: nil}})
+    priv = %{priv | ref: ref, pid: pid, mon: mon, prompt: nil, dispatched: dispatched}
+    :ets.insert(s.table, {id, job, priv})
     emit(:started, job, %{duration_ms: elapsed_ms(priv.submitted)})
 
     %{
@@ -734,8 +759,8 @@ defmodule GenAgentServer.Jobs do
     })
   end
 
-  defp elapsed_ms(start),
-    do: System.convert_time_unit(System.monotonic_time() - start, :native, :millisecond)
+  defp elapsed_ms(start, stop \\ System.monotonic_time()),
+    do: System.convert_time_unit(stop - start, :native, :millisecond)
 
   defp safe(fun) do
     fun.()
@@ -753,7 +778,16 @@ defmodule GenAgentServer.Jobs do
   defp jsonable(v) when is_atom(v) and not is_boolean(v), do: to_string(v)
   defp jsonable(v), do: v
 
-  defp preview(p) when byte_size(p) > 200, do: binary_part(p, 0, 200) <> "…"
+  defp preview(p) when byte_size(p) > 200 do
+    prefix =
+      case :unicode.characters_to_binary(binary_part(p, 0, 200)) do
+        valid when is_binary(valid) -> valid
+        {_, valid, _rest} -> valid
+      end
+
+    prefix <> "…"
+  end
+
   defp preview(p), do: p
 
   defp now, do: DateTime.utc_now() |> DateTime.to_iso8601()

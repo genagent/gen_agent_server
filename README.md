@@ -209,13 +209,23 @@ A failed job exposes a human-readable string in `"error"`. For a provider
 error, `"error_info"` also includes `"provider"`, `"kind"`, `"retryable"`, and
 `"status"`. These fields are null when unavailable.
 
-The Jobs process emits `[:gen_agent_server, :job, :submitted]` on submission,
-`[:gen_agent_server, :job, :started]` on dispatch to the agent, and
-`[:gen_agent_server, :job, :finished]` on settlement. All three carry
-`:job_id`, `:agent`, `:persona`, `:backend`, `:status`, and `:ephemeral`
-metadata. Submission measures `:system_time` in native units. Start and finish
-measure elapsed `:duration_ms` since submission. Finish also measures
-`:input_tokens`, `:output_tokens`, and `:cost_usd` when reported.
+Job telemetry uses the prefix `[:gen_agent_server, :job]`. Each event carries
+`:job_id`, `:agent`, `:persona`, `:backend`, `:status`, and `:ephemeral` metadata.
+
+| Event | When | Measurements |
+| --- | --- | --- |
+| `:submitted` | Job accepted | `:system_time` in native units |
+| `:started` | Dispatched to the agent | `:duration_ms` since submission |
+| `:first_event` | First stream event received | `:duration_ms` since submission and `:dispatch_to_first_event_ms` since dispatch |
+| `:finished` | Job settled | `:duration_ms` since submission, plus `:input_tokens`, `:output_tokens` and `:cost_usd` when reported |
+
+The first event can be a session update before any text arrives. A job that
+ends without a stream event emits no `:first_event`. Its `progress` fields
+`first_event_at` and `last_event_at` stay null. Otherwise those fields record
+the first and latest event receipt times in UTC. Use the monotonic telemetry
+durations to measure elapsed time. MCP callers can read these timestamps via
+`job_get` and `job_wait` when progress is visible. `job_list` keeps its brief
+progress fields.
 
 ## Standalone MCP server
 
