@@ -409,28 +409,45 @@ if Code.ensure_loaded?(Snodo.Server) do
         "Wait up to wait_seconds (default 60) for a job to finish; returns it either way. Reading never consumes the result." do
       argument("job_id", :string, required: true)
       argument("wait_seconds", :integer, minimum: 0, maximum: 600)
+      argument("view", :string, enum: ["full", "summary"])
       @impl true
-      def call(%{"job_id" => id} = a, ctx),
-        do:
+      def call(%{"wait_seconds" => seconds}, _ctx) when not is_integer(seconds),
+        do: {:ok, Snodo.Result.error("invalid wait_seconds: expected an integer")}
+
+      def call(%{"job_id" => id} = a, ctx) do
+        with {:ok, view} <- GenAgentServer.MCP.Helpers.view(a) do
           GenAgentServer.MCP.Helpers.wait_job(
             {:ok, id},
             Map.get(a, "wait_seconds", 60),
             GenAgentServer.MCP.instance(),
-            ctx
+            ctx,
+            view
           )
+        else
+          {:error, reply} -> {:ok, reply}
+        end
+      end
     end
 
     tool "job_get",
       description:
         "Read a job: status, progress (events, tool calls, last activity), result, error." do
       argument("job_id", :string, required: true)
+      argument("view", :string, enum: ["full", "summary"])
       @impl true
-      def call(%{"job_id" => id}, ctx),
-        do:
-          GenAgentServer.MCP.Helpers.reply(
-            GenAgentServer.get_job(id, server: GenAgentServer.MCP.instance()),
-            &%{"job" => GenAgentServer.MCP.Helpers.project_job(&1, ctx)}
+      def call(%{"job_id" => id} = a, ctx) do
+        with {:ok, view} <- GenAgentServer.MCP.Helpers.view(a) do
+          GenAgentServer.MCP.Helpers.wait_job(
+            {:ok, id},
+            0,
+            GenAgentServer.MCP.instance(),
+            ctx,
+            view
           )
+        else
+          {:error, reply} -> {:ok, reply}
+        end
+      end
     end
 
     tool "job_list", description: "Recent jobs, newest first." do
@@ -441,17 +458,24 @@ if Code.ensure_loaded?(Snodo.Server) do
       )
 
       argument("limit", :integer, minimum: 1, maximum: 200)
+      argument("view", :string, enum: ["full", "summary"])
       @impl true
       def call(a, ctx) do
-        jobs =
-          GenAgentServer.list_jobs(
-            agent: a["agent"],
-            status: a["status"],
-            limit: a["limit"] || 20,
-            server: GenAgentServer.MCP.instance()
-          )
+        with {:ok, view} <- GenAgentServer.MCP.Helpers.view(a),
+             :ok <- GenAgentServer.MCP.Helpers.summary_limit(a, view) do
+          jobs =
+            GenAgentServer.list_jobs(
+              agent: a["agent"],
+              status: a["status"],
+              limit: a["limit"] || 20,
+              server: GenAgentServer.MCP.instance()
+            )
 
-        {:ok, %{"jobs" => Enum.map(jobs, &GenAgentServer.MCP.Helpers.list_entry(&1, ctx))}}
+          {:ok,
+           %{"jobs" => Enum.map(jobs, &GenAgentServer.MCP.Helpers.list_entry(&1, ctx, view))}}
+        else
+          {:error, reply} -> {:ok, reply}
+        end
       end
     end
 
@@ -589,7 +613,34 @@ if Code.ensure_loaded?(Snodo.Server) do
       if runner?(ctx), do: reply({:error, {:admin_only, tool}}), else: fun.()
     end
 
-    def wait_job({:ok, id}, seconds, inst, ctx) do
+    # Parses the optional `view` argument once per request. The error is a
+    # fixed message that never echoes the caller's value.
+    def view(args) do
+      case GenAgentServer.JobView.parse(Map.get(args, "view", "full")) do
+        {:ok, view} ->
+          {:ok, view}
+
+        {:error, :invalid_view} ->
+          {:error, Result.error(~s(invalid view: expected "full" or "summary"))}
+      end
+    end
+
+    # Snodo does not enforce schema bounds at call time; summary lists are
+    # polled, so their limit is checked here.
+    def summary_limit(args, :summary) do
+      case Map.get(args, "limit", 20) do
+        n when is_integer(n) and n in 1..200 -> :ok
+        _ -> {:error, Result.error("invalid limit: expected an integer from 1 to 200")}
+      end
+    end
+
+    def summary_limit(_args, _view), do: :ok
+
+    # The role projection runs first; the optional summary view (already
+    # parsed) then narrows whatever the role may see, so it can never widen it.
+    def wait_job(arg, seconds, inst, ctx, view \\ :full)
+
+    def wait_job({:ok, id}, seconds, inst, ctx, view) do
       seconds = seconds |> max(0) |> min(600)
 
       result =
@@ -597,10 +648,14 @@ if Code.ensure_loaded?(Snodo.Server) do
           do: GenAgentServer.await(id, seconds * 1000, server: inst),
           else: GenAgentServer.get_job(id, server: inst)
 
-      reply(result, &%{"job" => project_job(&1, ctx)}, ctx)
+      reply(
+        result,
+        &%{"job" => GenAgentServer.JobView.apply(project_job(&1, ctx), view)},
+        ctx
+      )
     end
 
-    def wait_job(error, _seconds, _inst, ctx), do: reply(error, & &1, ctx)
+    def wait_job(error, _seconds, _inst, ctx, _view), do: reply(error, & &1, ctx)
 
     defp instance, do: GenAgentServer.MCP.instance()
 
@@ -632,11 +687,18 @@ if Code.ensure_loaded?(Snodo.Server) do
     end
 
     # job_list entry: the metadata projection as is for admin jobs a runner
-    # views, the usual brief shape otherwise.
-    def list_entry(job, ctx) do
-      if runner?(ctx) and GenAgentServer.job_created_by(job["id"], server: instance()) != :runner,
-        do: Map.take(job, @runner_visible),
-        else: brief(job)
+    # views, the usual brief shape otherwise. The summary view starts from the
+    # full job (brief drops started_at) but applies the same role check.
+    def list_entry(job, ctx, view \\ :full) do
+      hidden? =
+        runner?(ctx) and GenAgentServer.job_created_by(job["id"], server: instance()) != :runner
+
+      case {view, hidden?} do
+        {:summary, true} -> job |> Map.take(@runner_visible) |> GenAgentServer.JobView.summary()
+        {:summary, false} -> GenAgentServer.JobView.summary(job)
+        {_, true} -> Map.take(job, @runner_visible)
+        {_, false} -> brief(job)
+      end
     end
 
     def brief(job),
