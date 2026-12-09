@@ -118,6 +118,65 @@ defmodule GenAgentServer.MCPTest do
     assert state.personas["child"]["options"] == claude
   end
 
+  test "redacted options round trip through replacement updates", %{c: c} do
+    original = %{
+      "env" => %{"EXAMPLE" => "private"},
+      "working_dir" => File.cwd!(),
+      "model" => "haiku"
+    }
+
+    assert {false, _} =
+             call(c, "persona_put", %{
+               "persona" => "roundtrip",
+               "backend" => "claude",
+               "options" => original
+             })
+
+    assert {false, %{"persona" => persona}} = call(c, "persona_get", %{"persona" => "roundtrip"})
+    edited = Map.put(persona["options"], "model", "sonnet")
+
+    assert {false, _} =
+             call(c, "persona_put", %{
+               "persona" => "roundtrip",
+               "backend" => "claude",
+               "options" => edited
+             })
+
+    assert {false, _} =
+             call(c, "agent_start", %{
+               "agent" => "roundtrip",
+               "backend" => "claude",
+               "options" => original
+             })
+
+    assert {false, %{"options" => options}} = call(c, "agent_get", %{"agent" => "roundtrip"})
+
+    assert {false, _} =
+             call(c, "agent_update", %{
+               "agent" => "roundtrip",
+               "replace_options" => true,
+               "options" => Map.put(options, "model", "sonnet")
+             })
+
+    state = :sys.get_state(GenAgentServer.Manager)
+    expected = Map.put(original, "model", "sonnet")
+    assert state.personas["roundtrip"]["options"] == expected
+    assert state.agents["roundtrip"]["options"] == expected
+
+    assert {true, message} =
+             call(c, "agent_update", %{
+               "agent" => "roundtrip",
+               "options" => %{"extra_args" => "[redacted]"}
+             })
+
+    assert message =~ ~s(option "extra_args" has no stored value)
+
+    assert {true, message} =
+             call(c, "persona_put", %{"persona" => "new", "options" => %{"env" => "[redacted]"}})
+
+    assert message =~ ~s(option "env" has no stored value)
+  end
+
   @tag :tmp_dir
   test "store write failures reach MCP and leave Manager and Jobs running", %{c: c, path: path} do
     assert {false, _} = call(c, "agent_start", %{"agent" => "a"})

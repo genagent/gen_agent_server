@@ -441,6 +441,9 @@ if Code.ensure_loaded?(Snodo.Server) do
     defp describe({:invalid_option, k, _value}),
       do: "invalid value for option #{PublicError.label(k)} (see options_reference)"
 
+    defp describe({:redacted_option_without_value, key}),
+      do: "option #{inspect(PublicError.label(key))} has no stored value to keep"
+
     defp describe({:reserved_option, k}),
       do: "option #{inspect(PublicError.label(k))} is managed by the server and cannot be set"
 

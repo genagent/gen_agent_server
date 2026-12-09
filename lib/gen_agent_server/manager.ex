@@ -101,10 +101,12 @@ defmodule GenAgentServer.Manager do
       |> Map.reject(fn {k, v} -> k == "extends" and is_nil(v) end)
       |> Map.put_new("options", %{})
 
-    personas = Map.put(s.personas, n, persona)
-
     with :ok <- valid_name(n),
          :ok <- object(persona["options"]),
+         {:ok, options} <-
+           restore_redacted(persona["options"], get_in(s.personas, [n, "options"])),
+         persona = %{persona | "options" => options},
+         personas = Map.put(s.personas, n, persona),
          :ok <- valid_extends(persona),
          {:ok, merged} <- Persona.effective(personas, n),
          :ok <- descendants_within_depth(personas, n),
@@ -154,11 +156,12 @@ defmodule GenAgentServer.Manager do
   def handle_call({:agent_update, n, changes}, _f, s) do
     with {:ok, spec} <- fetch_spec(s, n),
          :ok <- object(changes["options"] || %{}),
+         {:ok, incoming} <- restore_redacted(changes["options"] || %{}, spec["options"]),
          :ok <- idle_or_forced(s, n, changes["force"]) do
       opts =
         if changes["replace_options"],
-          do: changes["options"] || %{},
-          else: Map.merge(spec["options"], changes["options"] || %{})
+          do: incoming,
+          else: Map.merge(spec["options"], incoming)
 
       new = %{
         spec
@@ -675,6 +678,19 @@ defmodule GenAgentServer.Manager do
   defp valid_name(n),
     do:
       if(is_binary(n) and Regex.match?(@name_re, n), do: :ok, else: {:error, {:invalid_name, n}})
+
+  defp restore_redacted(incoming, stored) do
+    Enum.reduce_while(incoming, {:ok, incoming}, fn
+      {key, "[redacted]"}, {:ok, options} ->
+        case Map.fetch(stored || %{}, key) do
+          {:ok, value} -> {:cont, {:ok, Map.put(options, key, value)}}
+          :error -> {:halt, {:error, {:redacted_option_without_value, key}}}
+        end
+
+      _, acc ->
+        {:cont, acc}
+    end)
+  end
 
   defp object(m) when is_map(m), do: :ok
   defp object(_), do: {:error, :options_must_be_an_object}
