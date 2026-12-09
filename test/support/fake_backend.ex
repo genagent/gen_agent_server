@@ -9,7 +9,7 @@ defmodule GenAgentServer.FakeBackend do
   @behaviour GenAgent.Backend
   alias GenAgent.Event
 
-  @known [:persona_tag, :delay_ms, :mode]
+  @known [:persona_tag, :delay_ms, :mode, :env]
 
   def table do
     if :ets.whereis(:fake_conversations) == :undefined,

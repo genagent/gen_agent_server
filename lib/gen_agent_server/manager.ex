@@ -80,10 +80,19 @@ defmodule GenAgentServer.Manager do
 
   def handle_call({:backend_spec, name}, _f, s), do: {:reply, Map.fetch(s.backends, name), s}
 
-  def handle_call(:persona_list, _f, s), do: {:reply, s.personas, s}
+  def handle_call(:persona_list, _f, s) do
+    personas =
+      Map.new(s.personas, fn {name, persona} -> {name, describe_persona(s, name, persona)} end)
 
-  def handle_call({:persona_get, n}, _f, s),
-    do: {:reply, Map.fetch(s.personas, n) |> or_error({:unknown_persona, n}), s}
+    {:reply, personas, s}
+  end
+
+  def handle_call({:persona_get, n}, _f, s) do
+    case Map.fetch(s.personas, n) do
+      {:ok, persona} -> {:reply, {:ok, describe_persona(s, n, persona)}, s}
+      :error -> {:reply, {:error, {:unknown_persona, n}}, s}
+    end
+  end
 
   def handle_call({:persona_put, n, attrs}, _f, s) do
     persona =
@@ -563,13 +572,26 @@ defmodule GenAgentServer.Manager do
     end
   end
 
+  defp describe_persona(s, name, %{"options" => options} = persona) do
+    names =
+      case Persona.chain(s.personas, name) do
+        {:ok, names} -> Enum.reverse(names)
+        {:error, _} -> [name]
+      end
+
+    backend = Enum.find_value(names, &s.personas[&1]["backend"]) || s.base["backend"] || "claude"
+    %{persona | "options" => Backends.redact_options(s.backends[backend], options)}
+  end
+
+  defp describe_persona(_s, _name, persona), do: persona
+
   defp describe(s, n, spec) do
     {backend, options} = resolve(s, spec)
 
     Map.merge(summary(s, n, spec), %{
-      "options" => spec["options"],
+      "options" => Backends.redact_options(s.backends[backend], spec["options"]),
       "backend" => backend,
-      "effective_options" => options,
+      "effective_options" => Backends.redact_options(s.backends[backend], options),
       "session_id" => spec["session_id"]
     })
   end
@@ -656,8 +678,6 @@ defmodule GenAgentServer.Manager do
 
   defp object(m) when is_map(m), do: :ok
   defp object(_), do: {:error, :options_must_be_an_object}
-  defp or_error({:ok, v}, _), do: {:ok, v}
-  defp or_error(:error, e), do: {:error, e}
   defp random_id(bytes), do: :crypto.strong_rand_bytes(bytes) |> Base.encode16(case: :lower)
 
   defp save(%{store: {mod, ref}} = s, reply \\ :ok) do

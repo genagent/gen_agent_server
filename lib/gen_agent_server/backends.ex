@@ -85,6 +85,24 @@ defmodule GenAgentServer.Backends do
     end
   end
 
+  @doc false
+  def redact_options(spec, options) when is_map(options) do
+    schema =
+      case spec do
+        %{module: mod} -> GenAgent.Backend.options_schema(mod) || []
+        nil -> []
+      end
+
+    sensitive = for {key, %{sensitive: true}} <- schema, do: to_string(key)
+    keys = MapSet.new(["env" | sensitive])
+
+    Map.new(options, fn {key, value} ->
+      {key, if(MapSet.member?(keys, key), do: "[redacted]", else: value)}
+    end)
+  end
+
+  def redact_options(_spec, options), do: options
+
   defp maybe_terminate(mod, session) do
     if function_exported?(mod, :terminate_session, 1), do: mod.terminate_session(session)
   rescue

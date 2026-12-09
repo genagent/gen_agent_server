@@ -74,6 +74,50 @@ defmodule GenAgentServer.MCPTest do
     assert {false, %{"jobs" => [%{"id" => ^id}]}} = call(c, "job_list", %{})
   end
 
+  test "reads redact backend-sensitive options and env while preserving saved values", %{c: c} do
+    claude = %{"working_dir" => File.cwd!(), "model" => "haiku"}
+
+    assert {false, _} =
+             call(c, "persona_put", %{
+               "persona" => "parent",
+               "backend" => "claude",
+               "options" => claude
+             })
+
+    assert {false, _} =
+             call(c, "persona_put", %{
+               "persona" => "child",
+               "extends" => "parent",
+               "options" => claude
+             })
+
+    redacted = %{"working_dir" => "[redacted]", "model" => "haiku"}
+    assert {:ok, %{"options" => ^redacted}} = GenAgentServer.get_persona("child")
+    assert %{"child" => %{"options" => ^redacted}} = GenAgentServer.list_personas()
+
+    assert {false, %{"persona" => %{"options" => ^redacted}}} =
+             call(c, "persona_get", %{"persona" => "child"})
+
+    env = %{"FAKE_TOKEN" => "private-example"}
+
+    assert {false, _} =
+             call(c, "agent_start", %{"agent" => "a", "options" => %{"env" => env}})
+
+    assert {false,
+            %{
+              "options" => %{"env" => "[redacted]"},
+              "effective_options" => %{"env" => "[redacted]"}
+            }} =
+             call(c, "agent_get", %{"agent" => "a"})
+
+    assert {false, %{"options" => %{"env" => "[redacted]"}}} =
+             call(c, "agent_update", %{"agent" => "a", "options" => %{"mode" => "loud"}})
+
+    state = :sys.get_state(GenAgentServer.Manager)
+    assert state.agents["a"]["options"]["env"] == env
+    assert state.personas["child"]["options"] == claude
+  end
+
   @tag :tmp_dir
   test "store write failures reach MCP and leave Manager and Jobs running", %{c: c, path: path} do
     assert {false, _} = call(c, "agent_start", %{"agent" => "a"})
