@@ -18,10 +18,28 @@ defmodule GenAgentServer.ExampleConfigTest do
     end
   end
 
-  test "every persona in the cross-review example passes its backend's option check" do
+  test "the shared two-client service exposes only the two reader personas" do
+    config = read("examples/two-client.json")
+    assert Map.keys(config) == ["personas"]
+    assert Enum.sort(Map.keys(config["personas"])) == ["claude-review", "codex-reader"]
+
+    assert %{
+             "backend" => "codex",
+             "options" => %{"sandbox" => "read-only", "ignore_user_config" => true}
+           } =
+             config["personas"]["codex-reader"]
+
+    assert %{"backend" => "claude", "options" => options} = config["personas"]["claude-review"]
+    assert options["hermetic"] == "full"
+    assert options["tools"] == ~w(Read Grep Glob)
+    assert options["allowed_tools"] == options["tools"]
+  end
+
+  test "every example persona passes its backend's option check" do
     backends = Backends.registry()
 
-    for {name, persona} <- read(@example)["personas"] do
+    for path <- [@example, "examples/two-client.json"],
+        {name, persona} <- read(path)["personas"] do
       spec = Map.fetch!(backends, persona["backend"])
       # watchdog_ms is the server's own option, split off before the backend sees the rest.
       options = Map.drop(persona["options"], ["watchdog_ms"])
