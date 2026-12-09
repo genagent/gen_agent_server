@@ -463,16 +463,25 @@ if Code.ensure_loaded?(Snodo.Server) do
       def call(a, ctx) do
         with {:ok, view} <- GenAgentServer.MCP.Helpers.view(a),
              :ok <- GenAgentServer.MCP.Helpers.summary_limit(a, view) do
-          jobs =
-            GenAgentServer.list_jobs(
-              agent: a["agent"],
-              status: a["status"],
-              limit: a["limit"] || 20,
-              server: GenAgentServer.MCP.instance()
-            )
+          opts = [
+            agent: a["agent"],
+            status: a["status"],
+            limit: a["limit"] || 20,
+            server: GenAgentServer.MCP.instance()
+          ]
 
-          {:ok,
-           %{"jobs" => Enum.map(jobs, &GenAgentServer.MCP.Helpers.list_entry(&1, ctx, view))}}
+          jobs =
+            case view do
+              :summary ->
+                GenAgentServer.list_job_summaries(opts, GenAgentServer.MCP.Helpers.actor(ctx))
+
+              :full ->
+                opts
+                |> GenAgentServer.list_jobs()
+                |> Enum.map(&GenAgentServer.MCP.Helpers.list_entry(&1, ctx))
+            end
+
+          {:ok, %{"jobs" => jobs}}
         else
           {:error, reply} -> {:ok, reply}
         end
@@ -687,17 +696,12 @@ if Code.ensure_loaded?(Snodo.Server) do
     end
 
     # job_list entry: the metadata projection as is for admin jobs a runner
-    # views, the usual brief shape otherwise. The summary view starts from the
-    # full job (brief drops started_at) but applies the same role check.
-    def list_entry(job, ctx, view \\ :full) do
-      hidden? =
-        runner?(ctx) and GenAgentServer.job_created_by(job["id"], server: instance()) != :runner
-
-      case {view, hidden?} do
-        {:summary, true} -> job |> Map.take(@runner_visible) |> GenAgentServer.JobView.summary()
-        {:summary, false} -> GenAgentServer.JobView.summary(job)
-        {_, true} -> Map.take(job, @runner_visible)
-        {_, false} -> brief(job)
+    # views, the usual brief shape otherwise.
+    def list_entry(job, ctx) do
+      if runner?(ctx) and GenAgentServer.job_created_by(job["id"], server: instance()) != :runner do
+        Map.take(job, @runner_visible)
+      else
+        brief(job)
       end
     end
 

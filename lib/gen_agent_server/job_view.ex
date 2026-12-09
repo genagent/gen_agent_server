@@ -4,6 +4,8 @@ defmodule GenAgentServer.JobView do
   # fields never leak into it; progress is limited to two integer counters.
 
   @fields ~w(id status submitted_at started_at finished_at)
+  @metadata Enum.zip(@fields, [:"$1", :"$2", :"$3", :"$4", :"$5"]) |> Map.new()
+  @counters %{"events" => :"$6", "tool_calls" => :"$7"}
 
   @spec parse(term) :: {:ok, :full | :summary} | {:error, :invalid_view}
   def parse(v) when v in [:full, "full"], do: {:ok, :full}
@@ -12,6 +14,44 @@ defmodule GenAgentServer.JobView do
 
   def apply(job, :full), do: job
   def apply(job, :summary), do: summary(job)
+
+  def select(table, opts, role) do
+    agent = :"$8"
+    head = Map.put(@metadata, "agent", agent)
+
+    guards =
+      for {opt, var} <- [agent: agent, status: @metadata["status"]],
+          not is_nil(opts[opt]),
+          do: {:==, var, {:const, opts[opt]}}
+
+    :ets.select(table, projection(:_, head, guards, role))
+  end
+
+  # A binary key is literal in a match head and lets ETS look up just that row.
+  def fetch(table, id) when is_binary(id) do
+    case :ets.select(table, projection(id, @metadata, [], :admin)) do
+      [job] -> {:ok, job}
+      [] -> {:error, {:unknown_job, id}}
+    end
+  end
+
+  def fetch(_table, id), do: {:error, {:unknown_job, id}}
+
+  defp projection(key, head, guards, role) do
+    # Authorize counters against the private metadata in the very same ETS row.
+    # Match the progress map in place so even an incomplete map copies only integers.
+    owner = if role == :admin, do: :_, else: %{created_by: :runner}
+
+    counters =
+      for keys <- [~w(events tool_calls), ~w(events), ~w(tool_calls)] do
+        progress = Map.take(@counters, keys)
+        counter_guards = Enum.map(Map.values(progress), &{:is_integer, &1})
+        projected = Map.put(@metadata, "progress", progress)
+        {{key, Map.put(head, "progress", progress), owner}, guards ++ counter_guards, [projected]}
+      end
+
+    counters ++ [{{key, head, :_}, guards, [@metadata]}]
+  end
 
   def summary(job) do
     base = Map.take(job, @fields)
