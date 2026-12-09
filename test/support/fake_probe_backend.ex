@@ -18,6 +18,9 @@ defmodule GenAgentServer.FakeProbeBackend do
     # A backend error whose text carries a value from the options.
     case opts[:env] do
       %{"FAIL" => msg} when is_binary(msg) -> {:error, {:cli_failed, "cannot start: " <> msg}}
+      # A backend error shaped like a server-generated option error, with a
+      # private value where the option name would be.
+      %{"FAIL2" => msg} when is_binary(msg) -> {:error, {:invalid_option, msg, :invalid}}
       _ -> {:ok, %{opts: opts, session_id: nil}}
     end
   end

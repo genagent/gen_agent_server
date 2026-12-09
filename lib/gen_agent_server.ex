@@ -137,9 +137,14 @@ defmodule GenAgentServer do
     attrs = %{
       "persona" => opts[:persona],
       "backend" => opts[:backend],
-      "options" => stringify(opts[:options] || %{}),
-      "runner_access" => Keyword.get(opts, :runner_access, false)
+      "options" => stringify(opts[:options] || %{})
     }
+
+    # Defaults to false in the manager when absent; a supplied value must be a boolean.
+    attrs =
+      if Keyword.has_key?(opts, :runner_access),
+        do: Map.put(attrs, "runner_access", opts[:runner_access]),
+        else: attrs
 
     GenServer.call(manager(opts), {:agent_start, name, attrs}, @call)
   end
@@ -165,25 +170,28 @@ defmodule GenAgentServer do
   def list_agents(opts \\ []),
     do: GenServer.call(manager(opts), {:agent_list, Keyword.get(opts, :role, :admin)})
 
-  @doc """
-  May a runner client reach this agent (`runner_access: true`, or the throwaway
-  agent of a runner's `run`)? False for unknown agents too.
-  """
-  def runner_agent?(name, opts \\ []),
-    do: GenServer.call(manager(opts), {:runner_agent?, name})
-
   @doc false
   # Who created the job (`:admin` or `:runner`); kept out of the job map.
-  def job_created_by(job_id, opts \\ []) do
+  def job_created_by(job_id, opts \\ []), do: job_private(job_id, :created_by, opts)
+
+  @doc false
+  # A server-defined code for a failed job (never backend text).
+  def job_error_code(job_id, opts \\ []), do: job_private(job_id, :error_code, opts)
+
+  defp job_private(job_id, key, opts) do
     case :ets.lookup(GenAgentServer.Jobs.table(jobs(opts)), job_id) do
-      [{_, _, priv}] -> Map.get(priv, :created_by)
+      [{_, _, priv}] -> Map.get(priv, key)
       [] -> nil
     end
   end
 
   @doc "Push an external event into an agent (`handle_event/2` turns it into a turn)."
   def notify(name, event, opts \\ []) do
-    case GenServer.call(manager(opts), {:whereis, name}) do
+    # With `actor: :runner` the access check and the pid lookup are one
+    # manager operation: the notify goes to the instance that was checked.
+    msg = if opts[:actor] == :runner, do: {:whereis, name, :runner}, else: {:whereis, name}
+
+    case GenServer.call(manager(opts), msg) do
       nil -> {:error, {:unknown_agent, name}}
       pid -> GenAgent.Client.notify(pid, event)
     end
@@ -280,7 +288,10 @@ defmodule GenAgentServer do
   def capacity(opts \\ []), do: GenServer.call(jobs(opts), :capacity)
 
   @doc "Cancel a queued job or interrupt a running one."
-  def cancel(job_id, opts \\ []), do: GenServer.call(jobs(opts), {:cancel, job_id}, @call)
+  def cancel(job_id, opts \\ []) do
+    msg = if opts[:actor] == :runner, do: {:cancel, job_id, :runner}, else: {:cancel, job_id}
+    GenServer.call(jobs(opts), msg, @call)
+  end
 
   @doc """
   Return in-memory usage totals for settled jobs, broken down by agent, persona,

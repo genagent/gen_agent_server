@@ -100,6 +100,11 @@ defmodule GenAgentServer.Jobs do
       is_nil(target) or (looked_up && looked_up.incarnation != target.incarnation) ->
         {:reply, {:error, {:unknown_agent, agent}}, s}
 
+      # Runner access is checked here, against the target this operation acts
+      # on, and again at dispatch.
+      meta[:actor] == :runner and target.runner_access != true ->
+        {:reply, {:error, {:unknown_agent, agent}}, s}
+
       length(s.pending) >= s.max_pending ->
         {:reply, {:error, {:queue_full, s.max_pending}}, s}
 
@@ -171,6 +176,28 @@ defmodule GenAgentServer.Jobs do
 
         {:noreply,
          %{s | waiters: Map.update(s.waiters, id, [{from, timer}], &[{from, timer} | &1])}}
+    end
+  end
+
+  # A runner may cancel only jobs of agents it can reach, decided here against
+  # the current target; anything else looks like an unknown job.
+  def handle_call({:cancel, id, :runner}, from, s) do
+    case :ets.lookup(s.table, id) do
+      [{_, %{"agent" => agent, "status" => st}, _}] ->
+        # A live agent the runner cannot reach hides its jobs, finished or not.
+        # An agent that is gone (a finished run) has nothing left to protect.
+        reachable? =
+          case s.targets[agent] do
+            nil -> st in @terminal
+            target -> target.runner_access == true
+          end
+
+        if reachable?,
+          do: handle_call({:cancel, id}, from, s),
+          else: {:reply, {:error, {:unknown_job, id}}, s}
+
+      _ ->
+        handle_call({:cancel, id}, from, s)
     end
   end
 
@@ -505,6 +532,10 @@ defmodule GenAgentServer.Jobs do
               is_nil(t.pid) ->
                 {complete(s, id, "failed", nil, {:agent_not_running, agent}), keep, held}
 
+              # Queued by a runner, but the agent is no longer runner-reachable.
+              priv[:created_by] == :runner and t.runner_access != true ->
+                {complete(s, id, "failed", nil, :not_permitted), keep, held}
+
               MapSet.member?(held, agent) or MapSet.member?(s.busy, agent) or
                 not is_pid(t.pid) or not Process.alive?(t.pid) or
                 not room?(s.limit, map_size(s.inflight)) or
@@ -530,9 +561,30 @@ defmodule GenAgentServer.Jobs do
     # already applied; installing it could strand jobs as :restarting.
     dead? = is_pid(t.pid) and not Process.alive?(t.pid)
 
-    if newer?(s, n, t.seq) and not dead?,
-      do: put_target(%{s | tombstones: Map.delete(s.tombstones, n)}, n, t),
-      else: s
+    if newer?(s, n, t.seq) and not dead? do
+      s = put_target(%{s | tombstones: Map.delete(s.tombstones, n)}, n, t)
+      revoke_runner_jobs(s, n, t)
+    else
+      s
+    end
+  end
+
+  # Revoking runner access fails the agent's queued runner-created jobs
+  # instead of letting them run on the new definition.
+  defp revoke_runner_jobs(s, _n, %{runner_access: true}), do: s
+
+  defp revoke_runner_jobs(s, n, _t) do
+    {revoked, keep} =
+      Enum.split_with(s.pending, fn id ->
+        match?(
+          [{_, %{"agent" => ^n, "status" => "queued"}, %{created_by: :runner}}],
+          :ets.lookup(s.table, id)
+        )
+      end)
+
+    Enum.reduce(revoked, %{s | pending: keep}, fn id, s ->
+      complete(s, id, "failed", nil, :not_permitted)
+    end)
   end
 
   defp newer?(s, n, seq) do
@@ -618,9 +670,45 @@ defmodule GenAgentServer.Jobs do
     measurements = if cost, do: Map.put(measurements, :cost_usd, cost), else: measurements
 
     :ok = Usage.record(s.usage, job)
-    :ets.insert(s.table, {id, job, %{priv | prompt: nil}})
+    priv = Map.put(%{priv | prompt: nil}, :error_code, error_code(status, error))
+    :ets.insert(s.table, {id, job, priv})
     emit(:finished, job, measurements)
     job
+  end
+
+  # A server-defined code for a failed job, safe to show a runner: derived
+  # from the shape of the reason, never from backend text.
+  defp error_code(_status, nil), do: nil
+  defp error_code("cancelled", _), do: "cancelled"
+  defp error_code("interrupted", _), do: "interrupted"
+  defp error_code(_, :cancelled), do: "cancelled"
+  defp error_code(_, :interrupted), do: "interrupted"
+  defp error_code(_, :not_permitted), do: "not_permitted"
+
+  defp error_code(_, {tag, _}) when tag in [:agent_gone, :agent_not_running, :agent_down],
+    do: "agent_unavailable"
+
+  defp error_code(_, {:rejected, _}), do: "rejected"
+
+  defp error_code(_, reason) do
+    tag =
+      case reason do
+        a when is_atom(a) ->
+          Atom.to_string(a)
+
+        t when is_tuple(t) and tuple_size(t) > 0 and is_atom(elem(t, 0)) ->
+          Atom.to_string(elem(t, 0))
+
+        _ ->
+          ""
+      end
+
+    cond do
+      tag =~ "watchdog" -> "watchdog"
+      tag =~ "timeout" -> "timeout"
+      tag in ["invalid_option", "unknown_option", "invalid_options"] -> "invalid_options"
+      true -> "backend_error"
+    end
   end
 
   defp emit(event, job, measurements) do

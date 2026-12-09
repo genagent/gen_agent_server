@@ -220,6 +220,15 @@ because Host is pinned to the bound port.
 
 ### Admin and runner tokens
 
+**Threat model.** The runner tier is defense in depth against accidental or
+prompted escalation by agents and plugin sessions that call back into the
+server. It is not a hard boundary: those clients run as the same OS user as the
+server, so they can read the same files and processes. There is exactly one
+runner principal. Everyone holding the runner token is the same subject; the
+server keeps no per-client identity. Runner clients can therefore see, notify,
+cancel and interrupt each other's `run` agents and jobs. The throwaway agents
+of `run` stay runner-reachable for that reason.
+
 The bearer token (`--token-file`) is the admin token. Add a second, restricted
 token with `--runner-token-file PATH` (created with mode 0600 when missing,
 like the admin one; it must differ from the admin token):
@@ -246,6 +255,15 @@ are shared by design: **a runner-accessible agent shares its conversation with
 every runner and admin who submits to it**, so give runners dedicated agents
 rather than ones that hold admin conversations.
 
+`runner_access` must be a boolean wherever it is supplied (`agent_start`,
+`agent_update`, the Elixir API and quarantine repair); `null` and strings are
+rejected. When absent, `agent_start` defaults it to false and `agent_update`
+leaves it unchanged. Access is checked and acted on in a single manager
+operation for `submit`, `agent_notify` and `job_cancel`, and checked again at
+dispatch: a runner-created job that is queued when access is revoked, or when
+the agent is replaced by an update, fails with the code `not_permitted` and
+never runs on the new definition.
+
 `run` as a runner:
 
 - must name an existing `persona`; the persona's resolved backend is the one
@@ -271,7 +289,13 @@ whether an admin or a runner created it (not part of any response). A runner
 gets full details (prompt preview, result, error, progress, session id) only
 for jobs a runner created. For admin-created jobs `job_get`, `job_wait`,
 `job_list` and `job_cancel` return metadata only: id, label, agent, status,
-timestamps and usage totals. Admin responses are unchanged.
+timestamps and usage totals. Job errors a runner sees, including on its own
+jobs, are server-defined codes only (`backend_error`, `timeout`, `watchdog`,
+`cancelled`, `not_permitted`, `invalid_options`, ...), never backend text. Only
+errors the server itself generated may name options, from the runner's request
+or the schema; anything a backend returned, also inside
+`backend_start_failed`, maps to a generic code. Admin responses, job errors
+included, are unchanged.
 
 Recommended setup: the operator keeps the admin token for managing personas
 and agents. Agents and plugin sessions get the runner token. The bridge (and

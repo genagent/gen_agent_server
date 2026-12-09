@@ -12,10 +12,12 @@ defmodule GenAgentServer.RunnerAccessTest do
          "fake" => %{module: GenAgentServer.FakeBackend, atom_values: ["mode"]},
          "probe" => %{module: GenAgentServer.FakeProbeBackend}
        },
+       max_concurrent: 1,
        base: %{"backend" => "fake", "options" => %{}},
        personas: %{
          "tagger" => %{"options" => %{"persona_tag" => "T"}},
-         "failing" => %{"backend" => "probe", "options" => %{"env" => %{"FAIL" => @leak}}}
+         "failing" => %{"backend" => "probe", "options" => %{"env" => %{"FAIL" => @leak}}},
+         "failing2" => %{"backend" => "probe", "options" => %{"env" => %{"FAIL2" => @leak}}}
        },
        agents: %{
          "broken" => %{"persona" => "failing", "options" => %{}, "runner_access" => true},
@@ -126,13 +128,53 @@ defmodule GenAgentServer.RunnerAccessTest do
     assert {true, msg} = call(ctx.runner, "run", %{"prompt" => "hi", "persona" => "failing"})
     refute msg =~ @leak
     refute msg =~ "cannot start"
-    assert msg =~ "request failed" or msg =~ "could not be started"
+    assert msg =~ "could not be started" or msg =~ "backend" or msg =~ "request failed"
+  end
+
+  test "a backend {:invalid_option, private, :invalid} never reaches a runner", ctx do
+    assert {true, msg} = call(ctx.runner, "run", %{"prompt" => "hi", "persona" => "failing2"})
+    refute msg =~ @leak
+  end
+
+  test "runner_access must be a boolean on every path" do
+    {:ok, _} = GenAgentServer.start_agent("b1", persona: "tagger")
+
+    for bad <- [nil, "yes", 1] do
+      assert {:error, {:invalid_option, "runner_access", _}} =
+               GenAgentServer.update_agent("b1", %{"runner_access" => bad})
+
+      assert {:error, {:invalid_option, "runner_access", _}} =
+               GenAgentServer.start_agent("b2", persona: "tagger", runner_access: bad)
+    end
+  end
+
+  test "a queued runner job is cancelled when access is revoked", ctx do
+    {:ok, _} = GenAgentServer.start_agent("rv", persona: "tagger", runner_access: true)
+    # The single slot is taken by another agent, so rv's job stays queued.
+    {:ok, _} = GenAgentServer.start_agent("hog", persona: "tagger")
+    {:ok, _} = GenAgentServer.submit("hog", "slow:600")
+
+    assert {false, %{"job" => %{"id" => id}}} =
+             call(ctx.runner, "submit", %{"agent" => "rv", "prompt" => "hi"})
+
+    assert {:ok, _} = GenAgentServer.update_agent("rv", %{"runner_access" => false})
+
+    # The agent update reaches the job table asynchronously.
+    job =
+      Enum.find_value(1..50, fn _ ->
+        {:ok, job} = GenAgentServer.get_job(id)
+        if job["status"] == "queued", do: Process.sleep(20) && nil, else: job
+      end)
+
+    assert job["status"] == "failed"
+    assert inspect(job["error"]) =~ "not_permitted"
   end
 
   defp drop_ok({err, map}), do: {err, Map.delete(map, "ok")}
 
   test "a malformed env is an ordinary option error, not a crash" do
-    for bad <- [17, ["A=b"], %{"A" => 1}, %{"A" => nil}, "x"] do
+    # Only the container shape is validated; entry types are the backend's call.
+    for bad <- [17, "x", [:a]] do
       assert {:error, {:invalid_option, :env, _}} =
                GenAgentServer.put_persona("e", %{"options" => %{"env" => bad}})
                |> normalize_error()

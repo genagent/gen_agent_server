@@ -8,7 +8,8 @@ ipv6_exclude =
       :gen_tcp.close(sock)
       []
 
-    {:error, reason} when reason in [:eafnosupport, :eaddrnotavail, :einval, :enoprotoopt] ->
+    # Only errors that establish IPv6 (or its loopback address) is unavailable.
+    {:error, reason} when reason in [:eafnosupport, :eaddrnotavail, :eprotonosupport] ->
       [:ipv6]
 
     {:error, reason} ->

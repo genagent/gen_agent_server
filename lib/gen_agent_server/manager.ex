@@ -205,6 +205,7 @@ defmodule GenAgentServer.Manager do
          else: definition
 
     with {:ok, spec} <- normalize_spec(n, definition),
+         :ok <- valid_flag(changes),
          :ok <- object(changes["options"] || %{}),
          {:ok, incoming} <- restore_redacted(changes["options"] || %{}, spec["options"]) do
       new = apply_changes(spec, changes, incoming)
@@ -341,18 +342,19 @@ defmodule GenAgentServer.Manager do
     {:reply, Enum.sort_by(active ++ invalid, & &1["name"]), s}
   end
 
-  # May a runner submit to, notify or cancel jobs on this agent?
-  def handle_call({:runner_agent?, n}, _f, s) do
+  def handle_call({:whereis, n}, _f, s), do: {:reply, Map.get(s.pids, n), s}
+
+  # For a runner the pid is returned only if the agent is runner-reachable now;
+  # acting on that pid binds the operation to the instance that was checked.
+  def handle_call({:whereis, n, :runner}, _f, s) do
     reply =
       case fetch_spec(s, n) do
-        {:ok, spec} -> runner_access?(spec)
-        _ -> false
+        {:ok, spec} -> if runner_access?(spec), do: Map.get(s.pids, n)
+        _ -> nil
       end
 
     {:reply, reply, s}
   end
-
-  def handle_call({:whereis, n}, _f, s), do: {:reply, Map.get(s.pids, n), s}
 
   # Jobs subscribes once and gets every known agent's target; after that the
   # manager pushes changes, so Jobs never blocks on the manager to dispatch.
@@ -366,14 +368,20 @@ defmodule GenAgentServer.Manager do
     # The throwaway agent of a runner's own run is reachable by runners.
     attrs = if runner? == true, do: Map.put(attrs, "runner_access", true), else: attrs
 
-    with :ok <- if(runner? == true, do: runner_policy(s, attrs), else: :ok),
-         {:reply, {:ok, n}, s} <-
-           handle_call({:agent_start, nil, Map.put(attrs, "ephemeral", true)}, f, s) do
-      {:reply, {:ok, n, s.incarnations[n]}, s}
-    else
-      {:error, _} = e -> {:reply, e, s}
-      other -> other
+    start = fn ->
+      with :ok <- if(runner? == true, do: runner_policy(s, attrs), else: :ok),
+           {:reply, {:ok, n}, s} <-
+             handle_call({:agent_start, nil, Map.put(attrs, "ephemeral", true)}, f, s) do
+        {:reply, {:ok, n, s.incarnations[n]}, s}
+      else
+        {:error, _} = e -> {:reply, e, s}
+        other -> other
+      end
     end
+
+    # A runner's validation errors are tagged by origin (server or backend) so
+    # the MCP layer can avoid passing backend text on.
+    if runner? == true, do: Backends.with_tagged_errors(start), else: start.()
   end
 
   def handle_call({:job_target, n}, _f, s) do
@@ -693,6 +701,7 @@ defmodule GenAgentServer.Manager do
       persona: spec["persona"],
       ephemeral: Map.has_key?(s.ephemeral, n),
       incarnation: s.incarnations[n],
+      runner_access: runner_access?(spec),
       seq: s.seq
     }
   end
@@ -985,7 +994,7 @@ defmodule GenAgentServer.Manager do
 
   defp valid_flag(attrs) do
     case Map.fetch(attrs, "runner_access") do
-      {:ok, v} when not is_boolean(v) and not is_nil(v) ->
+      {:ok, v} when not is_boolean(v) ->
         {:error, {:invalid_option, "runner_access", :not_a_boolean}}
 
       _ ->

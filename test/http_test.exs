@@ -74,6 +74,31 @@ defmodule GenAgentServer.HTTPTest do
     end
   end
 
+  test "malformed Host values are refused with 403, never a crash", %{url: url} do
+    port = URI.parse(url).port
+
+    for host <- [
+          "::1:#{port}",
+          "[::1]]:#{port}",
+          "[[::1]]:#{port}",
+          "[::1:#{port}",
+          "",
+          "garbage",
+          ":",
+          ":#{port}",
+          "[]:#{port}",
+          "127.0.0.1:",
+          "127.0.0.1:#{port}x",
+          "127.0.0.1:99999999999999999999",
+          "a b:#{port}"
+        ] do
+      assert raw(url, host) == 403, "Host #{inspect(host)} should be refused"
+    end
+
+    # The listener is still healthy afterwards.
+    assert raw(url, "127.0.0.1:#{port}") == 200
+  end
+
   test "Origin is refused unless explicitly allowed; no Origin is fine", %{url: url} do
     port = URI.parse(url).port
     host = "127.0.0.1:#{port}"

@@ -25,6 +25,8 @@ defmodule GenAgentServer.Backends do
     "codex" => %{module: GenAgent.Backends.Codex}
   }
 
+  @tag_key :gen_agent_server_tag_errors
+
   @type spec :: %{module: module(), atom_values: [String.t()], reserved: [String.t()]}
 
   @doc "Built-in backends whose modules are available, merged with `extra`."
@@ -61,12 +63,25 @@ defmodule GenAgentServer.Backends do
   def scrub_env(spec, opts, extra \\ []) do
     if scrubs_env?(spec) do
       scrub = Map.new(@scrubbed_env ++ extra, &{&1, false})
-      explicit = Map.new(opts[:env] || [], fn {k, v} -> {to_string(k), v} end)
+      explicit = Map.new(opts[:env] || [], fn {k, v} -> {env_name(k), v} end)
       Keyword.put(opts, :env, Map.merge(scrub, explicit))
     else
       opts
     end
   end
+
+  # Names are compared as strings where that is possible (strings, atoms,
+  # charlists); any other term is kept as is for the backend to reject.
+  defp env_name(k) when is_binary(k), do: k
+  defp env_name(k) when is_atom(k), do: Atom.to_string(k)
+
+  defp env_name(k) when is_list(k) do
+    List.to_string(k)
+  rescue
+    _ -> k
+  end
+
+  defp env_name(k), do: k
 
   @doc "The backend's option schema (`GenAgent.Backend.options_schema/1`), or nil."
   @spec schema(spec()) :: GenAgent.Backend.options_schema() | nil
@@ -131,12 +146,34 @@ defmodule GenAgentServer.Backends do
   def validate(spec, map, scrub \\ []) do
     # Scrub first: the probe below calls the backend's start_session/1, which
     # can spawn its CLI.
-    with {:ok, opts} <- to_opts(spec, map),
-         :ok <- check_env_shape(opts),
+    tag? = Process.get(@tag_key) == true
+
+    with {:ok, opts} <- tagged(to_opts(spec, map), tag?, :server_error),
+         :ok <- tagged(check_env_shape(opts), tag?, :server_error),
          opts = scrub_env(spec, opts, scrub),
-         :ok <- check(spec.module, opts),
+         :ok <- tagged(check(spec.module, opts), tag?, :backend_error),
          do: {:ok, opts}
   end
+
+  @doc """
+  Runs `fun` (in the calling process) with validation errors tagged by origin,
+  for callers that must not leak backend text: errors the server created from
+  the request or schema become `{:server_error, reason}`, anything returned by
+  a backend (`validate_options/2`, `start_session/1`) becomes
+  `{:backend_error, reason}`. Without it errors keep their plain shapes.
+  """
+  def with_tagged_errors(fun) do
+    Process.put(@tag_key, true)
+
+    try do
+      fun.()
+    after
+      Process.delete(@tag_key)
+    end
+  end
+
+  defp tagged({:error, reason}, true, label), do: {:error, {label, reason}}
+  defp tagged(result, _tag?, _label), do: result
 
   # `env` is a map, or a list of {name, value} pairs, of string/atom names and
   # string or `false` values (what the adapters accept). Checked before the
@@ -155,19 +192,17 @@ defmodule GenAgentServer.Backends do
             true -> :error
           end
 
+        # Only the container is checked here (a map, or a list of 2-tuples).
+        # Names and values are the backend's to validate, so inputs it accepts
+        # (charlists, for Codex) are not rejected.
         with {:ok, list} <- entries,
-             true <- Enum.all?(list, &env_entry?/1) do
+             true <- Enum.all?(list, &match?({_, _}, &1)) do
           :ok
         else
           _ -> {:error, {:invalid_option, :env, :invalid}}
         end
     end
   end
-
-  defp env_entry?({name, value}),
-    do: (is_binary(name) or is_atom(name)) and (is_binary(value) or value == false)
-
-  defp env_entry?(_), do: false
 
   @doc """
   True when the backend can honor the scrub: its schema has an `env` option

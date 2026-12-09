@@ -1434,6 +1434,24 @@ defmodule GenAgentServerTest do
       assert GenAgentServer.Backends.scrub_env(spec, a: 1) == [a: 1]
     end
 
+    test "the merge does not crash on entry types the backend accepts" do
+      spec = GenAgentServer.Backends.registry()["codex"]
+
+      if spec do
+        # Charlist names and values (as Codex's env option allows), an atom
+        # name and a charlist overriding a scrubbed name.
+        env = [{~c"A", ~c"b"}, {:B, "c"}, {~c"GEN_AGENT_SERVER_TOKEN", ~c"explicit"}]
+        opts = GenAgentServer.Backends.scrub_env(spec, [env: env], ["X"])
+
+        assert opts[:env]["A"] == ~c"b"
+        assert opts[:env]["B"] == "c"
+        assert opts[:env]["GEN_AGENT_SERVER_TOKEN"] == ~c"explicit"
+        assert opts[:env]["GEN_AGENT_SERVER_RUNNER_TOKEN"] == false
+        assert opts[:env]["X"] == false
+        assert :ok = GenAgent.Backend.validate_options(spec.module, opts)
+      end
+    end
+
     test "CLI adapters accept the scrubbed env" do
       for name <- ["claude", "codex"],
           spec = GenAgentServer.Backends.registry()[name],

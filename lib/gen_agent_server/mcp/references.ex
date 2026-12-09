@@ -83,6 +83,8 @@ defmodule GenAgentServer.MCP.References do
       "but cannot create, update or delete personas or agents. Their run must name a persona (no backend override) and may set only " <>
       "described options not marked [sensitive], internal or secret; backends without an option schema accept no overrides. " <>
       "They can submit to, notify and cancel jobs on only agents with runner_access (plus their own run agents; a runner-accessible agent shares its conversation with everyone who submits to it). " <>
-      "Their reads list only those agents, redact those options' values, show full job details only for jobs a runner created, and never include backend error text."
+      "Their reads list only those agents, redact those options' values, show full job details only for jobs a runner created, and give job errors as server-defined codes, never backend error text. " <>
+      "Runner clients share one principal (they can see and notify each other's run agents); this is defense in depth, not a hard boundary. " <>
+      "A runner-created job queued when runner_access is revoked fails with not_permitted."
   end
 end

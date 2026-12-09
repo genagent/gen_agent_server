@@ -244,12 +244,21 @@ if Code.ensure_loaded?(Snodo.Server) do
       def call(%{"agent" => n} = a, ctx) do
         GenAgentServer.MCP.Helpers.admin(ctx, "agent_start", fn ->
           GenAgentServer.MCP.Helpers.reply(
-            GenAgentServer.start_agent(n,
-              runner_access: a["runner_access"] == true,
-              persona: a["persona"],
-              backend: a["backend"],
-              options: a["options"] || %{},
-              server: GenAgentServer.MCP.instance()
+            GenAgentServer.start_agent(
+              n,
+              Keyword.merge(
+                [
+                  persona: a["persona"],
+                  backend: a["backend"],
+                  options: a["options"] || %{},
+                  server: GenAgentServer.MCP.instance()
+                ],
+                # Absent: the manager defaults it to false. Present: it must be a boolean.
+                if(Map.has_key?(a, "runner_access"),
+                  do: [runner_access: a["runner_access"]],
+                  else: []
+                )
+              )
             ),
             &%{"agent" => &1}
           )
@@ -324,9 +333,10 @@ if Code.ensure_loaded?(Snodo.Server) do
       def call(%{"agent" => n, "event" => e}, ctx),
         do:
           GenAgentServer.MCP.Helpers.reply(
-            GenAgentServer.MCP.Helpers.if_reachable(ctx, n, fn ->
-              GenAgentServer.notify(n, e, server: GenAgentServer.MCP.instance())
-            end),
+            GenAgentServer.notify(n, e,
+              actor: GenAgentServer.MCP.Helpers.actor(ctx),
+              server: GenAgentServer.MCP.instance()
+            ),
             & &1,
             ctx
           )
@@ -382,13 +392,11 @@ if Code.ensure_loaded?(Snodo.Server) do
         inst = GenAgentServer.MCP.instance()
 
         GenAgentServer.MCP.Helpers.wait_job(
-          GenAgentServer.MCP.Helpers.if_reachable(ctx, n, fn ->
-            GenAgentServer.submit(n, p,
-              label: a["label"],
-              actor: GenAgentServer.MCP.Helpers.actor(ctx),
-              server: inst
-            )
-          end),
+          GenAgentServer.submit(n, p,
+            label: a["label"],
+            actor: GenAgentServer.MCP.Helpers.actor(ctx),
+            server: inst
+          ),
           Map.get(a, "wait_seconds", 0),
           inst,
           ctx
@@ -472,9 +480,10 @@ if Code.ensure_loaded?(Snodo.Server) do
       def call(%{"job_id" => id}, ctx),
         do:
           GenAgentServer.MCP.Helpers.reply(
-            GenAgentServer.MCP.Helpers.if_job_reachable(ctx, id, fn ->
-              GenAgentServer.cancel(id, server: GenAgentServer.MCP.instance())
-            end),
+            GenAgentServer.cancel(id,
+              actor: GenAgentServer.MCP.Helpers.actor(ctx),
+              server: GenAgentServer.MCP.instance()
+            ),
             &%{"job" => GenAgentServer.MCP.Helpers.project_job(&1, ctx)},
             ctx
           )
@@ -515,10 +524,12 @@ if Code.ensure_loaded?(Snodo.Server) do
 
     def reply(result, shape, _ctx), do: reply(result, shape)
 
+    # Only errors the server produced may name an option, and only a name it
+    # took from the runner's request or the schema: those arrive wrapped as
+    # `{:server_error, reason}` (see `GenAgentServer.Backends.validate/3`).
+    # Everything a backend returned, tagged `{:backend_error, _}` or inside
+    # `:backend_start_failed`, and anything unrecognized, maps to a generic code.
     @safe_tags [
-      :unknown_option,
-      :invalid_option,
-      :reserved_option,
       :unknown_backend,
       :unknown_persona,
       :unknown_agent,
@@ -526,42 +537,37 @@ if Code.ensure_loaded?(Snodo.Server) do
       :admin_only,
       :runner_forbidden_options,
       :runner_options_without_schema,
-      :queue_full,
-      :already_exists
+      :queue_full
     ]
     @safe_atoms [:runner_persona_required, :runner_backend_override]
 
-    defp runner_describe({:backend_start_failed, inner}) do
-      case inner do
-        {tag, key, _value} when tag in [:invalid_option, :unknown_option, :reserved_option] ->
-          "agent could not be started: " <> runner_describe({tag, key, nil})
+    defp runner_describe({:server_error, {tag, _} = inner})
+         when tag in [:unknown_option, :reserved_option],
+         do: describe(inner)
 
-        {tag, _key} when tag in [:unknown_option, :reserved_option] ->
-          "agent could not be started: " <> runner_describe(inner)
-
-        _ ->
-          "agent could not be started (backend_start_failed#{code(inner)})"
-      end
-    end
-
-    defp runner_describe({:invalid_option, k, _value}),
+    defp runner_describe({:server_error, {:invalid_option, k, _value}}),
       do: "invalid value for option #{inspect(PublicError.label(k))} (see options_reference)"
 
-    defp runner_describe({:unknown_agent, n}), do: describe({:unknown_agent, n})
+    defp runner_describe({:backend_error, _}),
+      do: "the backend rejected the options (invalid_options)"
+
+    defp runner_describe({:backend_start_failed, _}),
+      do: "agent could not be started (backend_start_failed)"
+
     defp runner_describe(r) when r in @safe_atoms, do: describe(r)
 
     defp runner_describe(r) when is_tuple(r) and tuple_size(r) > 0 do
-      if elem(r, 0) in @safe_tags and elem(r, 0) != :already_exists,
-        do: describe(r),
-        else: "request failed#{code(r)}"
+      if elem(r, 0) in @safe_tags, do: describe(r), else: "request failed#{code(r)}"
     end
 
     defp runner_describe(r), do: "request failed#{code(r)}"
 
     # A stable, value-free code: the atom, or a tuple's leading atom.
     defp code(r) when is_atom(r), do: " (#{r})"
-    defp code({tag, _}) when is_atom(tag), do: " (#{tag})"
-    defp code({tag, _, _}) when is_atom(tag), do: " (#{tag})"
+
+    defp code(r) when is_tuple(r) and tuple_size(r) > 0 and is_atom(elem(r, 0)),
+      do: " (#{elem(r, 0)})"
+
     defp code(_), do: ""
 
     @doc false
@@ -587,24 +593,6 @@ if Code.ensure_loaded?(Snodo.Server) do
 
     def wait_job(error, _seconds, _inst, ctx), do: reply(error, & &1, ctx)
 
-    # Runners reach only agents with runner_access (and the throwaway agents
-    # of runner runs). Anything else looks the same as an unknown agent.
-    def if_reachable(ctx, agent, fun) do
-      if not runner?(ctx) or GenAgentServer.runner_agent?(agent, server: instance()),
-        do: fun.(),
-        else: {:error, {:unknown_agent, agent}}
-    end
-
-    def if_job_reachable(ctx, job_id, fun) do
-      with true <- runner?(ctx),
-           {:ok, job} <- GenAgentServer.get_job(job_id, server: instance()),
-           false <- GenAgentServer.runner_agent?(job["agent"], server: instance()) do
-        {:error, {:unknown_job, job_id}}
-      else
-        _ -> fun.()
-      end
-    end
-
     defp instance, do: GenAgentServer.MCP.instance()
 
     @doc false
@@ -618,19 +606,28 @@ if Code.ensure_loaded?(Snodo.Server) do
     # jobs it gets metadata and usage totals, no prompt, result, error,
     # progress or session id. Admin responses are unchanged.
     @runner_visible ~w(id label agent status submitted_at started_at finished_at usage cost_usd)
+    # For a runner-created job a runner still never sees backend text: `error`
+    # becomes a server-defined code and `error_info` is dropped.
     def project_job(job, ctx) do
-      if runner?(ctx) and GenAgentServer.job_created_by(job["id"], server: instance()) != :runner,
-        do: Map.take(job, @runner_visible),
-        else: job
+      cond do
+        not runner?(ctx) ->
+          job
+
+        GenAgentServer.job_created_by(job["id"], server: instance()) != :runner ->
+          Map.take(job, @runner_visible)
+
+        true ->
+          code = GenAgentServer.job_error_code(job["id"], server: instance())
+          %{job | "error" => job["error"] && (code || "backend_error"), "error_info" => nil}
+      end
     end
 
     # job_list entry: the metadata projection as is for admin jobs a runner
     # views, the usual brief shape otherwise.
     def list_entry(job, ctx) do
-      case project_job(job, ctx) do
-        ^job -> brief(job)
-        projected -> projected
-      end
+      if runner?(ctx) and GenAgentServer.job_created_by(job["id"], server: instance()) != :runner,
+        do: Map.take(job, @runner_visible),
+        else: brief(job)
     end
 
     def brief(job),
@@ -765,16 +762,15 @@ if Code.ensure_loaded?(Snodo.Server) do
       do: for({k, v} <- request.headers, String.downcase(k) == name, do: v)
 
     defp check_host([host], %{ip: ip, port: port}) do
-      {name, given_port} =
-        case Regex.run(~r/^(\[[^\]]*\]|[^:]*)(?::(\d+))?$/, String.trim(host)) do
-          [_, name] -> {name, nil}
-          [_, name, p] -> {name, String.to_integer(p)}
-          _ -> {nil, nil}
-        end
-
-      if (name && host_name_ok?(name, ip)) and given_port == port,
-        do: :ok,
-        else: :forbidden
+      # Anything that does not parse is refused, never an exception.
+      with [_, name, p] <-
+             Regex.run(~r/^(\[[^\[\]]*\]|[^:\[\]]*):(\d{1,5})$/, String.trim(host)),
+           true <- String.to_integer(p) == port,
+           true <- host_name_ok?(name, ip) do
+        :ok
+      else
+        _ -> :forbidden
+      end
     end
 
     # Missing or repeated Host headers are ambiguous.
