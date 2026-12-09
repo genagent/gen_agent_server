@@ -37,11 +37,11 @@ server validates options before saving and returns precise errors. Inline
 
 A subagent has **no** access to this conversation. Its prompt must contain
 everything: the goal, relevant paths, constraints, and the exact shape of the
-answer you want back (e.g. "reply with a list of file:line findings"). An
-agent's working directory comes from its options (`working_dir`) or, failing
-that, the server's base directory. With the default private runner that is
-this session's directory. On a shared server it is wherever the server or the
-persona says, not necessarily yours, so name absolute paths in the prompt.
+answer you want back (e.g. "reply with a list of file:line findings"). The
+working directory comes from the agent's options and the server's
+configuration. With the default private runner it is usually this session's
+directory. On a shared server it may not be yours, so name absolute paths in
+the prompt.
 
 ## Results
 
@@ -61,10 +61,11 @@ ask the user.
 - `run` must name an existing persona and leave out `backend`, even one that
   matches the persona's. Overrides are limited to options that
   `options_reference` lists for that backend without the `sensitive` or
-  `secret` flag, other than `watchdog_ms`: for example `model`, `effort`,
-  `max_turns` or `max_budget_usd`. A backend with no option reference accepts
-  no overrides. Tools, permissions, sandbox, working directory and `env` come
-  from the persona or the server.
+  `secret` flag, other than `env` and `watchdog_ms`: for example `model`,
+  `effort`, `max_turns` or `max_budget_usd`. A backend with no option
+  reference accepts no overrides. With the Claude and Codex backends, tools,
+  permissions, sandbox and working directory come from the persona or the
+  server.
 - `submit`, `agent_notify` and `job_cancel` work only on agents the operator
   opened to runners, plus agents that runner clients created with `run`.
   `agent_list` shows only those agents. All runner clients count as one: other

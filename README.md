@@ -267,8 +267,8 @@ Which agents a runner can reach is an admin decision. Each agent has a
 `runner_access` flag (boolean, default false; set it with `agent_start` or
 `agent_update`, which are admin-only; it is persisted and shown in agent
 reads). A runner may `submit` to, `agent_notify`, and `job_cancel` jobs on only
-agents with `runner_access: true` and the throwaway agents of its own `run`
-calls. Any other target is rejected exactly like an unknown one, and
+agents with `runner_access: true` and the throwaway agents of runner `run`
+calls (any runner's, since runners share one principal). Any other target is rejected exactly like an unknown one, and
 `agent_list` / `agent_get` show runners only reachable agents. Conversations
 are shared by design: **a runner-accessible agent shares its conversation with
 every runner and admin who submits to it**, so give runners dedicated agents
