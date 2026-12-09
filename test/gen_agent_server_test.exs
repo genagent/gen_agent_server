@@ -631,6 +631,90 @@ defmodule GenAgentServerTest do
       assert next["result"]["text"] =~ "history=0"
     end
 
+    # Queue `changes` ahead of the old agent's missing-session report, so the
+    # update's drains are what see it. `flip` runs once the job has failed,
+    # just before the manager gets to work.
+    defp update_behind_missing_session(path, start_opts, changes, flip \\ fn -> :ok end) do
+      boot(path,
+        backends: Map.put(@backends, "probe", %{module: GenAgentServer.FakeProbeBackend}),
+        base: %{"backend" => "fake", "options" => %{}}
+      )
+
+      {:ok, _} = GenAgentServer.start_agent("a", start_opts)
+      {:ok, ok} = GenAgentServer.ask("a", "hello", timeout: 2_000)
+      sid = ok["result"]["session_id"]
+      Process.sleep(50)
+      assert saved_session(path, "a") == sid
+
+      manager = Process.whereis(GenAgentServer.Manager)
+      :sys.suspend(manager)
+      update = Task.async(fn -> GenAgentServer.update_agent("a", changes) end)
+      Process.sleep(100)
+      {:ok, job} = GenAgentServer.ask("a", "session-missing", timeout: 2_000)
+      assert job["status"] == "failed"
+      flip.()
+      :sys.resume(manager)
+      Task.await(update, 5_000)
+    end
+
+    test "a confirmed clear is saved when the update is rejected by validation", %{path: path} do
+      assert {:error, _} =
+               update_behind_missing_session(path, [], %{"options" => %{"no_such_option" => 1}})
+
+      assert saved_session(path, "a") == nil
+    end
+
+    test "a confirmed clear is saved when the replacement fails and the rollback works",
+         %{path: path} do
+      :persistent_term.erase({GenAgentServer.FakeProbeBackend, :calls, "k-b"})
+
+      # Fails at launch (after passing validation), not in validation.
+      assert {:error, {:unknown_agent, "k-b"}} =
+               update_behind_missing_session(path, [], %{
+                 "backend" => "probe",
+                 "options" => %{"env" => %{"FAIL_AT_START" => "k-b"}}
+               })
+
+      assert saved_session(path, "a") == nil
+      assert {:ok, %{"backend" => "fake", "has_session" => false}} = GenAgentServer.get_agent("a")
+    end
+
+    test "a confirmed clear is saved when the replacement and the rollback both fail",
+         %{path: path} do
+      :persistent_term.erase({GenAgentServer.FakeProbeBackend, :calls, "k-c2"})
+      key = {GenAgentServer.FakeProbeBackend, :fail_when, "k-c"}
+      :persistent_term.put(key, false)
+      on_exit(fn -> :persistent_term.erase(key) end)
+
+      assert {:error, {:unknown_agent, "k-c2"}} =
+               update_behind_missing_session(
+                 path,
+                 [backend: "probe", options: %{"env" => %{"FAIL_WHEN" => "k-c"}}],
+                 %{"options" => %{"env" => %{"FAIL_AT_START" => "k-c2"}}},
+                 fn -> :persistent_term.put(key, true) end
+               )
+
+      assert saved_session(path, "a") == nil
+    end
+
+    test "a malformed normalized error payload never raises in the error callback" do
+      for raw <- [%URI{}, %{session_id: 5}, %{"session_id" => ""}, "text", nil] do
+        err = GenAgent.Backend.Error.new(:claude, :session_not_found, raw)
+        assert GenAgentServer.Backends.missing_session_id(err) == nil
+
+        assert {:noreply, %{}} =
+                 GenAgentServer.Agent.handle_error(make_ref(), err, %{
+                   agent: "a",
+                   manager: self(),
+                   backend: "fake",
+                   launch: "l",
+                   turns: 0
+                 })
+
+        refute_received {:session_missing, _, _, _, _}
+      end
+    end
+
     test "a missing-session report for a stale launch or newer id is ignored", %{path: path} do
       boot(path)
       {:ok, _} = GenAgentServer.start_agent("a")

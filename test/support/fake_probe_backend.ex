@@ -25,6 +25,12 @@ defmodule GenAgentServer.FakeProbeBackend do
       %{"FAIL2" => msg} when is_binary(msg) ->
         {:error, {:invalid_option, msg, :invalid}}
 
+      # Fails while the test has flipped the switch for this value.
+      %{"FAIL_WHEN" => msg} when is_binary(msg) ->
+        if :persistent_term.get({__MODULE__, :fail_when, msg}, false),
+          do: {:error, {:cli_failed, "switched off"}},
+          else: {:ok, %{opts: opts, session_id: nil}}
+
       # Passes validation (the first start_session call is the probe), then
       # fails when the agent really starts, with a server-looking error.
       %{"FAIL_AT_START" => msg} when is_binary(msg) ->

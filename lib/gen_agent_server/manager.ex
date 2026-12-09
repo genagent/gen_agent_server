@@ -237,8 +237,11 @@ defmodule GenAgentServer.Manager do
   end
 
   def handle_call({:agent_update, n, changes}, _f, s) do
-    # Commit any session id the running agent has already reported.
-    s = drain_sessions(s, n)
+    # Commit any session change the running agent has already reported, and
+    # persist it now: whether the update then validates, launches or rolls
+    # back must not decide if a confirmed clear reaches the disk.
+    before = session_of(s, n)
+    s = s |> drain_sessions(n) |> persist_session_change(n, before)
 
     with {:ok, spec} <- fetch_spec(s, n),
          :ok <- object(changes["options"] || %{}),
@@ -256,7 +259,12 @@ defmodule GenAgentServer.Manager do
       case resolve_opts(s, new) do
         {:ok, _} ->
           old_launch = s.launches[n]
-          halted = s |> then(&halt(n, &1)) |> final_drain(n, old_launch)
+          stopped = halt(n, s)
+
+          halted =
+            stopped
+            |> final_drain(n, old_launch)
+            |> persist_session_change(n, session_of(stopped, n))
 
           # The drains may have advanced or cleared the stored session: build
           # the replacement's resume target from what is stored now.
@@ -276,13 +284,9 @@ defmodule GenAgentServer.Manager do
               {:reply, reply, notify(s, n)}
 
             {:error, _} = e ->
-              # Keep the agent on its old definition if the new one failed, and
-              # persist a session clear the drains confirmed.
+              # Keep the agent on its old definition if the new one failed; any
+              # session change the drains confirmed is already saved.
               s = relaunch(n, current, halted)
-
-              if current["session_id"] != spec["session_id"] and Map.has_key?(s.agents, n),
-                do: save(s)
-
               {:reply, e, notify(s, n)}
           end
 
@@ -557,6 +561,18 @@ defmodule GenAgentServer.Manager do
     else
       _ -> s
     end
+  end
+
+  defp session_of(s, n) do
+    case fetch_spec(s, n) do
+      {:ok, spec} -> spec["session_id"]
+      _ -> nil
+    end
+  end
+
+  defp persist_session_change(s, n, before) do
+    if session_of(s, n) != before and Map.has_key?(s.agents, n), do: save(s)
+    s
   end
 
   defp apply_session_missing(s, n, backend, launch, sid, save?) do
@@ -990,7 +1006,10 @@ defmodule GenAgentServer.Manager do
     {backend, options} = resolve(s, spec)
     # Classify options with the schema of the backend the agent runs, not the
     # one its persona resolves to now.
-    schema_spec = s.backends[Map.get(s.active_backends, n) || backend]
+    # A key is hidden if either schema hides it: options accepted under the
+    # running backend, and options inherited from the persona's current one.
+    schema_spec =
+      Enum.uniq([s.backends[Map.get(s.active_backends, n)], s.backends[backend]])
 
     Map.merge(summary(s, n, spec), %{
       "options" => Backends.redact_options(schema_spec, spec["options"], role),

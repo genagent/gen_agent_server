@@ -10,7 +10,8 @@ defmodule GenAgentServer.RunnerAccessTest do
       {GenAgentServer,
        backends: %{
          "fake" => %{module: GenAgentServer.FakeBackend, atom_values: ["mode"]},
-         "probe" => %{module: GenAgentServer.FakeProbeBackend}
+         "probe" => %{module: GenAgentServer.FakeProbeBackend},
+         "sectag" => %{module: GenAgentServer.FakeSecretTagBackend, atom_values: ["mode"]}
        },
        max_concurrent: 1,
        base: %{"backend" => "fake", "options" => %{}},
@@ -201,6 +202,30 @@ defmodule GenAgentServer.RunnerAccessTest do
     assert {false, %{"options" => opts}} = call(ctx.admin, "agent_get", %{"agent" => "shifty"})
     assert opts["token_note"] == "[redacted]"
     assert opts["scope"] == "read-only"
+  end
+
+  test "an option the persona's new backend marks secret is hidden in every projection", ctx do
+    {:ok, _} = GenAgentServer.put_persona("inh", %{"options" => %{"persona_tag" => "INHERITED"}})
+    {:ok, _} = GenAgentServer.start_agent("inheritor", persona: "inh", runner_access: true)
+
+    # Public on the running backend, so visible for now.
+    assert {false, %{"effective_options" => %{"persona_tag" => "INHERITED"}}} =
+             call(ctx.admin, "agent_get", %{"agent" => "inheritor"})
+
+    # The persona moves to a backend where the same key is a secret.
+    assert {:ok, _} =
+             GenAgentServer.put_persona("inh", %{
+               "backend" => "sectag",
+               "options" => %{"persona_tag" => "INHERITED"}
+             })
+
+    for role <- [ctx.admin, ctx.runner] do
+      {_, body} = call(role, "agent_get", %{"agent" => "inheritor"})
+      refute inspect(body) =~ "INHERITED"
+    end
+
+    assert {false, %{"effective_options" => %{"persona_tag" => "[redacted]"}}} =
+             call(ctx.admin, "agent_get", %{"agent" => "inheritor"})
   end
 
   test "persona reads redact keys the persona's backend does not describe", ctx do
