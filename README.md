@@ -201,6 +201,35 @@ token file is `~/.config/gen_agent_server/token`, created with mode 0600.
 Binding to anything else is refused without `--allow-remote`, because
 personas can grant agents shell access. See `mix help gen_agent_server.serve`.
 
+### Admin and runner tokens
+
+The bearer token (`--token-file`) is the admin token. Add a second, restricted
+token with `--runner-token-file PATH` (created with mode 0600 when missing,
+like the admin one; it must differ from the admin token):
+
+```sh
+mix gen_agent_server.serve --http --runner-token-file ~/.config/gen_agent_server/runner-token
+```
+
+A client presenting the runner token can read (lists and gets, already
+redacted), `run`, `submit`, `job_wait`, `job_cancel` and `agent_notify`, using
+existing personas and agents. It cannot call `persona_put`, `persona_delete`,
+`agent_start`, `agent_update`, `agent_stop` or `agent_delete`, and in `run` it
+cannot set any option the backend marks `sensitive` or `internal` (setting one
+to `null` counts). For a backend without an option schema it can set no
+options. The MCP error names the option, never its value. stdio mode is
+always admin.
+
+Recommended setup: the operator keeps the admin token for managing personas
+and agents. Agents and plugin sessions get the runner token. The bridge (and
+so the plugin launcher) uses whichever file `--token-file` /
+`GEN_AGENT_SERVER_TOKEN_FILE` points at, so for plugin sessions set
+`GEN_AGENT_SERVER_TOKEN_FILE` to the runner token file. Both token variables
+are scrubbed from agent environments. Tokens that the same OS user can read
+are not a hard boundary: an agent running as that user with shell access can
+read the admin token file. Use separate OS users or sandboxing where that
+matters.
+
 Agents do not inherit the server's own credentials. Every agent launch (CLI
 backends with an `env` option) unsets `GEN_AGENT_SERVER_TOKEN`,
 `GEN_AGENT_SERVER_TOKEN_FILE`, `GEN_AGENT_SERVER_RUNNER_TOKEN` and

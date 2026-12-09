@@ -2,6 +2,9 @@
 # Launches the gen_agent_server MCP endpoint for Claude Code (or any MCP client).
 #   default:                    private stdio runner for this session (in-memory)
 #   GEN_AGENT_SERVER_URL=...    stdio bridge to a shared HTTP runner (persistent agents)
+# The bridge sends the token in GEN_AGENT_SERVER_TOKEN_FILE (default
+# ~/.config/gen_agent_server/token). Point it at the runner token file for
+# sessions that should not manage personas and agents.
 # Agents work in the directory the client started us in, unless
 # GEN_AGENT_SERVER_WORKDIR says otherwise. stdout is the MCP wire: everything
 # else goes to stderr.

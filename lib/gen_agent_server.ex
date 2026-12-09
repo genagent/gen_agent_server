@@ -107,6 +107,10 @@ defmodule GenAgentServer do
   @doc "The registered spec (`%{module: ..}`) for a backend name."
   def backend_spec(name, opts \\ []), do: GenServer.call(manager(opts), {:backend_spec, name})
 
+  @doc false
+  def effective_backend(persona, backend, opts \\ []),
+    do: GenServer.call(manager(opts), {:effective_backend, persona, backend})
+
   @doc "All personas as `%{name => persona}`."
   def list_personas(opts \\ []), do: GenServer.call(manager(opts), :persona_list)
 

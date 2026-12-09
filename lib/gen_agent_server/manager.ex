@@ -94,6 +94,21 @@ defmodule GenAgentServer.Manager do
 
   def handle_call({:backend_spec, name}, _f, s), do: {:reply, Map.fetch(s.backends, name), s}
 
+  # The backend a run/start with this persona and backend override would use.
+  def handle_call({:effective_backend, persona, backend}, _f, s) do
+    reply =
+      with {:ok, p} <- Persona.effective(s.personas, persona) do
+        {name, _} = Persona.resolve(s.base, p, %{"backend" => backend})
+
+        case Map.fetch(s.backends, name) do
+          {:ok, spec} -> {:ok, name, spec}
+          :error -> {:error, {:unknown_backend, name, Map.keys(s.backends)}}
+        end
+      end
+
+    {:reply, reply, s}
+  end
+
   def handle_call(:persona_list, _f, s) do
     personas =
       Map.new(s.personas, fn {name, persona} -> {name, describe_persona(s, name, persona)} end)

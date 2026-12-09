@@ -21,6 +21,16 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
       `$GEN_AGENT_SERVER_WORKDIR` or the current directory).
     * `--token-file PATH` — bearer token for HTTP (served and bridged). Default
       `~/.config/gen_agent_server/token`, created with mode 0600 when serving.
+    * `--runner-token-file PATH` — also accept a second, restricted bearer
+      token for HTTP, created with mode 0600 like the admin one when missing
+      (also `GEN_AGENT_SERVER_RUNNER_TOKEN_FILE`). Runner clients can read,
+      run, submit, wait, cancel and notify using existing personas and agents,
+      but cannot create, update or delete personas or agents, and cannot set
+      options a backend marks sensitive or internal. The admin token
+      (`--token-file`) can do everything. To bridge as a runner, point
+      `--token-file` (or `GEN_AGENT_SERVER_TOKEN_FILE`) of the bridge at the
+      runner token file. Tokens readable by the same OS user are not a hard
+      boundary. stdio mode is always admin.
     * `--no-token` — serve HTTP without authentication (loopback only).
     * `--scrub-env NAME` — also remove NAME from every agent's CLI environment
       (repeatable; also `GEN_AGENT_SERVER_SCRUB_ENV`, comma separated). The
@@ -42,6 +52,7 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
     config: :string,
     workdir: :string,
     token_file: :string,
+    runner_token_file: :string,
     no_token: :boolean,
     connect: :string,
     allow_remote: :boolean,
@@ -110,15 +121,34 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
     if opts[:no_token] && not loopback?(ip),
       do: Mix.raise("--no-token is only allowed on loopback")
 
+    runner_path = opts[:runner_token_file] || env("GEN_AGENT_SERVER_RUNNER_TOKEN_FILE")
+
+    if opts[:no_token] && runner_path,
+      do: Mix.raise("--runner-token-file cannot be combined with --no-token")
+
     token = if opts[:no_token], do: nil, else: read_token(token_file(opts), true)
+
+    runner_token = if runner_path, do: read_token(Path.expand(runner_path), true)
+
+    if runner_token && runner_token == token,
+      do: Mix.raise("the runner token must differ from the admin token")
+
     start_runner(opts, state)
     port = opts[:port] || 4790
-    {mod, args} = GenAgentServer.MCP.http_child_spec(ip: ip, port: port, token: token)
+
+    {mod, args} =
+      GenAgentServer.MCP.http_child_spec(
+        ip: ip,
+        port: port,
+        token: token,
+        runner_token: runner_token
+      )
+
     {:ok, _} = Supervisor.start_link([{mod, args}], strategy: :one_for_one)
 
     Mix.shell().info(
       "gen_agent_server: MCP on http://#{opts[:host] || "127.0.0.1"}:#{port}/mcp " <>
-        "(state #{state}, auth #{if token, do: "bearer token", else: "none"})"
+        "(state #{state}, auth #{if token, do: "bearer token", else: "none"}#{if runner_token, do: " + runner token", else: ""})"
     )
 
     Process.sleep(:infinity)
