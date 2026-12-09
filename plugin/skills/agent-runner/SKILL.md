@@ -1,91 +1,74 @@
 ---
 name: agent-runner
-description: Delegate work to other agents through the gen-agent-runner MCP tools (run, submit, job_wait, persona_*, agent_*). Use when a task splits into independent parts that can run in parallel, needs a second opinion from another model (Codex), needs a different permission level than this session, or needs a long-lived specialist agent that keeps its own conversation.
+description: Use the gen-agent-runner MCP tools to delegate a bounded task or an independent review to Claude Code or Codex, coordinate parallel work, follow up with a named agent, or check an existing job.
 ---
 
 # Running other agents
 
-The `agents` MCP server runs agents you can delegate to. Each is a separate
-Claude Code or Codex process with its own context, tools and permissions.
+The `agents` MCP server runs Claude Code and Codex workers. Delegate only
+within the user's authorization. If you are already a delegated worker,
+do the assignment yourself unless it explicitly allows further delegation.
+Never use another agent to bypass a permission restriction.
 
-## Pick the primitive
+## Choose a worker
+
+Start with `persona_list` to discover the configured workers and their
+backends. Use `persona_get` for details. Pick the least powerful persona
+that can do the task. The bundled read-only choices are `"reader"` for
+Claude Code and `"codex-reader"` for Codex. For an independent review,
+choose a fresh worker and specify the exact revision or diff to inspect.
+With admin access, check `options_reference` for the backend before
+creating a new persona with `persona_put` if none fits.
 
 | Need | Tool |
 |---|---|
-| One self-contained task, result back | `run` (throwaway agent, disposed after) |
-| Several independent tasks at once | `run` each with `wait_seconds: 0`, then `job_wait` each |
-| A specialist that remembers across many prompts | `agent_start` once, then `submit` |
-| Check on long work without blocking | `job_get` (progress: events, tool calls, last activity) |
-| Stop something | `job_cancel` |
+| One self-contained task | `run` with a persona and a prompt. The worker is disposed of when done. |
+| Independent tasks in parallel | `run` each with `wait_seconds: 0`, then `job_wait` for each ID. |
+| Continue a conversation | Find a named agent with `agent_list`, then `submit` a prompt to it. |
+| Create a named agent | `agent_start` once with admin access, then `submit` for each turn. |
+| Check progress or stop work | `job_get` or `job_cancel` with the job ID. |
 
-## Personas
+A fresh worker cannot see this conversation. Include the goal, paths,
+constraints, permitted tools and expected result in its prompt. A shared
+server may use a different workspace. Confirm the server-side paths before
+requesting edits and keep parallel writers in separate worktrees.
 
-`persona_list` shows ready-made definitions (`reader`, `researcher`,
-`planner`, `coder`, `codex-reader`, `codex-coder` by default). Choose the least
-powerful persona that can do the task: read-only work → `reader`; edits →
-`coder`; a second opinion from another model family → `codex-reader`.
+## Track results
 
-When none fits, make one with `persona_put` (admin access only; see below).
-Call `options_reference` with the
-backend first: options are the backend's own (Claude: `model`, `tools`,
-`allowed_tools`, `permission_mode`, `max_budget_usd`, `working_dir`,
-`mcp_config`, ...; Codex: `sandbox`, `approval_policy`, `model`, ...). The
-server validates options before saving and returns precise errors. Inline
-`options` on `run`/`agent_start` override a persona for one agent.
+Save `job.id` from each `run` or `submit` response. Pass it as the
+`job_id` argument to `job_wait`. A wait can return a queued or running
+job. Wait again on the same ID to avoid duplicating work. Check
+`job.status` before using `job.result.text` or any reported
+`job.result.usage`. Verify the relevant changes and tests independently.
+Reading a job never consumes it. Collect results before a server restart,
+which clears the in-memory job history.
 
-## Writing the prompt
+## Shared runner access
 
-A subagent has **no** access to this conversation. Its prompt must contain
-everything: the goal, relevant paths, constraints, and the exact shape of the
-answer you want back (e.g. "reply with a list of file:line findings"). The
-working directory comes from the agent's options and the server's
-configuration. With the default private runner it is usually this session's
-directory. On a shared server it may not be yours, so name absolute paths in
-the prompt.
+Use the restricted runner token for shared client sessions. If a call
+requires admin access, ask the operator for help. Never read or switch to
+the admin token.
 
-## Results
-
-Every call returns a job: `status` is `queued`, `running`, `completed`,
-`failed`, `cancelled` or `interrupted`; `result.text` holds the answer and
-`result.usage` the token counts. Reading a job never consumes it. Treat a
-subagent's claims like any other unverified input: check what matters before
-relying on it.
-
-## Runner access
-
-A shared server can give sessions a restricted runner token instead of the
-admin token. Any admin-only call then fails with "requires the admin token;
-this client has runner access". Don't retry it: work within these limits, or
-ask the user.
-
-- `run` must name an existing persona and leave out `backend`, even one that
-  matches the persona's. Overrides are limited to options that
-  `options_reference` lists for that backend without the `sensitive` or
-  `secret` flag, other than `env` and `watchdog_ms`: for example `model`,
-  `effort`, `max_turns` or `max_budget_usd`. A backend with no option
-  reference accepts no overrides. With the Claude and Codex backends, tools,
-  permissions, sandbox and working directory come from the persona or the
-  server.
-- `submit`, `agent_notify` and `job_cancel` work only on agents the operator
-  opened to runners, plus agents that runner clients created with `run`.
-  `agent_list` shows only those agents. All runner clients count as one: other
-  sessions with the runner token can see, use and cancel the same agents and
-  jobs, so don't put anything in a prompt that they shouldn't see.
+- `run` must name an existing persona. Omit the backend override. Runner
+  access can select any configured persona, including writable ones.
+- Check `options_reference` for the persona's backend before supplying
+  overrides. Only schema options without sensitive, internal or secret
+  flags are eligible. The server always refuses `options.env` and
+  `options.watchdog_ms`. A backend without a schema allows no overrides.
+- `submit`, `agent_notify` and `job_cancel` can reach only agents shared
+  with runners and one-off agents created by runners. All runner clients
+  share one identity and can see each other's jobs and conversations.
+  Keep secrets and private prompts out of shared work.
 - `persona_put`, `persona_delete`, `agent_start`, `agent_update`,
-  `agent_stop` and `agent_delete` are admin only. For a new persona or a
-  long-lived agent, ask the user.
-- Reads show `"[redacted]"` for security-relevant and secret option values.
-  Job errors are short codes (`backend_error`, `timeout`, `not_permitted`,
-  ...), not backend messages.
-- Jobs an admin created show only metadata (status, timestamps, usage), never
-  their prompt, result or error, even on an agent you can reach.
+  `agent_stop` and `agent_delete` require admin access. Sensitive option
+  values are redacted for runners. Jobs created by an admin expose only
+  metadata to runners.
 
-## Persistence
+## Connection modes
 
-By default this session gets a private runner: agents and jobs end with the
-session. To share persistent agents across sessions, run
-`mix gen_agent_server.serve --http` somewhere and set `GEN_AGENT_SERVER_URL`
-(and `GEN_AGENT_SERVER_TOKEN_FILE` if not the default) before starting
-Claude Code; the plugin then bridges to it. For runner access, start the
-server with `--runner-token-file PATH` and point `GEN_AGENT_SERVER_TOKEN_FILE`
-at that file.
+The default private stdio server gives the session admin access and uses
+in-memory state. For shared agents, the operator can start a persistent
+server with `mix gen_agent_server.serve --http --runner-token-file PATH`
+and install the plugin for Claude Code or Codex with
+`mix gen_agent_server.init --connect URL --token-file PATH`. Use the
+runner file path, keeping the token itself out of prompts and configs.
