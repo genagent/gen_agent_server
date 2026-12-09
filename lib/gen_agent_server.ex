@@ -108,9 +108,11 @@ defmodule GenAgentServer do
   def backend_spec(name, opts \\ []), do: GenServer.call(manager(opts), {:backend_spec, name})
 
   @doc "All personas as `%{name => persona}`."
-  def list_personas(opts \\ []), do: GenServer.call(manager(opts), :persona_list)
+  def list_personas(opts \\ []),
+    do: GenServer.call(manager(opts), {:persona_list, Keyword.get(opts, :role, :admin)})
 
-  def get_persona(name, opts \\ []), do: GenServer.call(manager(opts), {:persona_get, name})
+  def get_persona(name, opts \\ []),
+    do: GenServer.call(manager(opts), {:persona_get, name, Keyword.get(opts, :role, :admin)})
 
   @doc """
   Create or replace a persona. `attrs` is
@@ -138,6 +140,12 @@ defmodule GenAgentServer do
       "options" => stringify(opts[:options] || %{})
     }
 
+    # Defaults to false in the manager when absent; a supplied value must be a boolean.
+    attrs =
+      if Keyword.has_key?(opts, :runner_access),
+        do: Map.put(attrs, "runner_access", opts[:runner_access]),
+        else: attrs
+
     GenServer.call(manager(opts), {:agent_start, name, attrs}, @call)
   end
 
@@ -156,12 +164,34 @@ defmodule GenAgentServer do
   @doc "Delete an agent, including a quarantined definition."
   def delete_agent(name, opts \\ []), do: stop_agent(name, opts)
 
-  def get_agent(name, opts \\ []), do: GenServer.call(manager(opts), {:agent_get, name})
-  def list_agents(opts \\ []), do: GenServer.call(manager(opts), :agent_list)
+  def get_agent(name, opts \\ []),
+    do: GenServer.call(manager(opts), {:agent_get, name, Keyword.get(opts, :role, :admin)})
+
+  def list_agents(opts \\ []),
+    do: GenServer.call(manager(opts), {:agent_list, Keyword.get(opts, :role, :admin)})
+
+  @doc false
+  # Who created the job (`:admin` or `:runner`); kept out of the job map.
+  def job_created_by(job_id, opts \\ []), do: job_private(job_id, :created_by, opts)
+
+  @doc false
+  # A server-defined code for a failed job (never backend text).
+  def job_error_code(job_id, opts \\ []), do: job_private(job_id, :error_code, opts)
+
+  defp job_private(job_id, key, opts) do
+    case :ets.lookup(GenAgentServer.Jobs.table(jobs(opts)), job_id) do
+      [{_, _, priv}] -> Map.get(priv, key)
+      [] -> nil
+    end
+  end
 
   @doc "Push an external event into an agent (`handle_event/2` turns it into a turn)."
   def notify(name, event, opts \\ []) do
-    case GenServer.call(manager(opts), {:whereis, name}) do
+    # With `actor: :runner` the access check and the pid lookup are one
+    # manager operation: the notify goes to the instance that was checked.
+    msg = if opts[:actor] == :runner, do: {:whereis, name, :runner}, else: {:whereis, name}
+
+    case GenServer.call(manager(opts), msg) do
       nil -> {:error, {:unknown_agent, name}}
       pid -> GenAgent.Client.notify(pid, event)
     end
@@ -171,7 +201,7 @@ defmodule GenAgentServer do
 
   @doc "Queue a prompt on an agent. Returns a job id immediately."
   def submit(agent, prompt, opts \\ []) when is_binary(prompt) do
-    meta = Map.new(Keyword.take(opts, [:label, :ephemeral]))
+    meta = Map.new(Keyword.take(opts, [:label, :ephemeral, :actor]))
 
     # Jobs never waits on the manager: for an agent it has not heard of yet, we
     # look it up and resubmit with what we found.
@@ -215,7 +245,8 @@ defmodule GenAgentServer do
       "persona" => opts[:persona],
       "backend" => opts[:backend],
       "options" => stringify(opts[:options] || %{}),
-      "ephemeral" => true
+      "ephemeral" => true,
+      "runner" => opts[:actor] == :runner
     }
 
     with {:ok, agent, inc} <- GenServer.call(manager(opts), {:agent_start_run, attrs}, @call) do
@@ -257,7 +288,10 @@ defmodule GenAgentServer do
   def capacity(opts \\ []), do: GenServer.call(jobs(opts), :capacity)
 
   @doc "Cancel a queued job or interrupt a running one."
-  def cancel(job_id, opts \\ []), do: GenServer.call(jobs(opts), {:cancel, job_id}, @call)
+  def cancel(job_id, opts \\ []) do
+    msg = if opts[:actor] == :runner, do: {:cancel, job_id, :runner}, else: {:cancel, job_id}
+    GenServer.call(jobs(opts), msg, @call)
+  end
 
   @doc """
   Return in-memory usage totals for settled jobs, broken down by agent, persona,

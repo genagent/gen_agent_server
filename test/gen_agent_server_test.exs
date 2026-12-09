@@ -1345,4 +1345,121 @@ defmodule GenAgentServerTest do
       assert %{"jobs" => %{"failed" => 1}, "turns" => 1} = GenAgentServer.usage()["total"]
     end
   end
+
+  describe "agent environment scrubbing" do
+    test "server credentials and configured names are unset in the agent env", %{path: path} do
+      boot(path, scrub_env: ["MY_SECRET"])
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, job} = GenAgentServer.ask("a", "env")
+
+      for name <- ["GEN_AGENT_SERVER_TOKEN", "GEN_AGENT_SERVER_TOKEN_FILE", "MY_SECRET"],
+          do: assert(text(job) =~ ~s("#{name}" => false))
+    end
+
+    test "explicit persona and agent env still applies", %{path: path} do
+      boot(path,
+        scrub_env: ["MY_SECRET"],
+        personas: %{"p" => %{"options" => %{"env" => %{"MY_SECRET" => "kept"}}}},
+        agents: %{}
+      )
+
+      {:ok, _} = GenAgentServer.start_agent("a", persona: "p")
+      {:ok, job} = GenAgentServer.ask("a", "env")
+      assert text(job) =~ ~s("MY_SECRET" => "kept")
+      assert text(job) =~ ~s("GEN_AGENT_SERVER_TOKEN" => false)
+
+      {:ok, _} =
+        GenAgentServer.start_agent("b",
+          options: %{"env" => %{"GEN_AGENT_SERVER_TOKEN" => "explicit"}}
+        )
+
+      {:ok, job} = GenAgentServer.ask("b", "env")
+      assert text(job) =~ ~s("GEN_AGENT_SERVER_TOKEN" => "explicit")
+      assert text(job) =~ ~s("GEN_AGENT_SERVER_TOKEN_FILE" => false)
+
+      # The scrub is not stored: reads show only what was configured.
+      assert {:ok, %{"effective_options" => %{"env" => "[redacted]"}}} =
+               GenAgentServer.get_agent("a")
+    end
+
+    test "the scrub is in place before the validation probe can spawn", %{path: path} do
+      Application.put_env(:gen_agent_server, :probe_pid, self())
+      on_exit(fn -> Application.delete_env(:gen_agent_server, :probe_pid) end)
+
+      boot(path,
+        scrub_env: ["MY_SECRET"],
+        backends: %{"probe" => %{module: GenAgentServer.FakeProbeBackend}},
+        base: %{"backend" => "probe"}
+      )
+
+      # Every start_session/1 call, including the validation probe, sees it.
+      assert {:ok, _} = GenAgentServer.put_persona("p", %{"options" => %{}})
+      assert_receive {:probe_env, env}
+      assert env["GEN_AGENT_SERVER_TOKEN"] == false
+      assert env["MY_SECRET"] == false
+
+      {:ok, _} = GenAgentServer.start_agent("a", persona: "p")
+      assert_receive {:probe_env, %{"GEN_AGENT_SERVER_TOKEN_FILE" => false}}
+      flush_probes()
+
+      assert {:ok, _} =
+               GenAgentServer.run("hi", persona: "p") |> then(&GenAgentServer.await(elem(&1, 1)))
+
+      assert_receive {:probe_env, %{"MY_SECRET" => false}}
+    end
+
+    defp flush_probes do
+      receive do
+        {:probe_env, _} -> flush_probes()
+      after
+        50 -> :ok
+      end
+    end
+
+    test "a backend without an env option warns that agents inherit the environment", %{
+      path: path
+    } do
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          boot(path, backends: %{"plain" => %{module: GenAgentServer.FakeSchemalessBackend}})
+        end)
+
+      assert log =~ ~s(backend "plain" has no env option)
+      assert log =~ "inherit the server environment"
+      refute log =~ ~s(backend "fake")
+    end
+
+    test "backends without an env option are left alone" do
+      spec = GenAgentServer.Backends.registry(%{"s" => GenAgentServer.FakeSchemalessBackend})["s"]
+      assert GenAgentServer.Backends.scrub_env(spec, a: 1) == [a: 1]
+    end
+
+    test "the merge does not crash on entry types the backend accepts" do
+      spec = GenAgentServer.Backends.registry()["codex"]
+
+      if spec do
+        # Charlist names and values (as Codex's env option allows), an atom
+        # name and a charlist overriding a scrubbed name.
+        env = [{~c"A", ~c"b"}, {:B, "c"}, {~c"GEN_AGENT_SERVER_TOKEN", ~c"explicit"}]
+        opts = GenAgentServer.Backends.scrub_env(spec, [env: env], ["X"])
+
+        assert opts[:env]["A"] == ~c"b"
+        assert opts[:env]["B"] == "c"
+        assert opts[:env]["GEN_AGENT_SERVER_TOKEN"] == ~c"explicit"
+        assert opts[:env]["GEN_AGENT_SERVER_RUNNER_TOKEN"] == false
+        assert opts[:env]["X"] == false
+        assert :ok = GenAgent.Backend.validate_options(spec.module, opts)
+      end
+    end
+
+    test "CLI adapters accept the scrubbed env" do
+      for name <- ["claude", "codex"],
+          spec = GenAgentServer.Backends.registry()[name],
+          spec != nil do
+        opts = GenAgentServer.Backends.scrub_env(spec, [], ["X"])
+        assert opts[:env]["GEN_AGENT_SERVER_TOKEN"] == false
+        assert :ok = GenAgent.Backend.validate_options(spec.module, opts)
+      end
+    end
+  end
 end

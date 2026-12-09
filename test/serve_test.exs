@@ -69,6 +69,58 @@ defmodule GenAgentServer.ServeTest do
     assert {:ok, 200, _, _} = initialize(url, [{"authorization", "Bearer " <> token}])
   end
 
+  @tag :tmp_dir
+  test "--runner-token-file creates a second private token that also authenticates", %{
+    tmp_dir: dir
+  } do
+    admin = Path.join(dir, "admin")
+    runner = Path.join([dir, "r", "runner"])
+    url = serve(dir, admin, ["--runner-token-file", runner])
+
+    assert {:ok, %{mode: mode}} = File.stat(runner)
+    assert Bitwise.band(mode, 0o777) == 0o600
+    refute File.read!(runner) == File.read!(admin)
+
+    assert {:ok, 200, _, _} =
+             initialize(url, [{"authorization", "Bearer " <> File.read!(runner)}])
+
+    assert {:ok, 200, _, _} = initialize(url, [{"authorization", "Bearer " <> File.read!(admin)}])
+    assert {:ok, 401, _, _} = initialize(url)
+  end
+
+  @tag :tmp_dir
+  test "--allowed-origin is repeatable and wired to the listener", %{tmp_dir: dir} do
+    url =
+      serve(dir, dir, [
+        "--no-token",
+        "--allowed-origin",
+        "http://one.example",
+        "--allowed-origin",
+        "http://two.example:8080"
+      ])
+
+    origin = fn o -> initialize(url, [{"origin", o}]) end
+    assert {:ok, 200, _, _} = origin.("http://one.example")
+    assert {:ok, 200, _, _} = origin.("http://two.example:8080")
+    assert {:ok, 403, _, _} = origin.("http://three.example")
+    assert {:ok, 200, _, _} = initialize(url)
+  end
+
+  @tag :tmp_dir
+  test "the runner token must differ from the admin token and needs auth", %{tmp_dir: dir} do
+    same = Path.join(dir, "same")
+    File.write!(same, "one-token")
+
+    for args <- [
+          ["--token-file", same, "--runner-token-file", same],
+          ["--no-token", "--runner-token-file", Path.join(dir, "r")]
+        ] do
+      assert_raise Mix.Error, ~r/runner token|runner-token-file/, fn ->
+        Serve.run(["--http", "--port", "0", "--state", Path.join(dir, "s")] ++ args)
+      end
+    end
+  end
+
   defp serve(dir, token, extra) do
     cfg = Path.join(dir, "config.json")
     File.write!(cfg, "{}")
@@ -77,7 +129,7 @@ defmodule GenAgentServer.ServeTest do
       [
         "--http",
         "--port",
-        "0",
+        Integer.to_string(40_000 + :rand.uniform(20_000)),
         "--config",
         cfg,
         "--state",

@@ -10,7 +10,8 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
   ## Options
 
     * `--stdio` / `--http` — transport (default stdio).
-    * `--port N`, `--host IP` — HTTP listener (default 127.0.0.1:4790). Binding
+    * `--port N`, `--host IP` — HTTP listener (default 127.0.0.1:4790; N must be
+      a fixed port, 0 is refused). Binding
       beyond loopback is refused unless `--allow-remote` is given.
     * `--state PATH` — persist personas/agents to a JSON file. Default for
       `--http`: `~/.local/share/gen_agent_server/state.json`; stdio is in-memory
@@ -21,7 +22,33 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
       `$GEN_AGENT_SERVER_WORKDIR` or the current directory).
     * `--token-file PATH` — bearer token for HTTP (served and bridged). Default
       `~/.config/gen_agent_server/token`, created with mode 0600 when serving.
+    * `--runner-token-file PATH` — also accept a second, restricted bearer
+      token for HTTP, created with mode 0600 like the admin one when missing
+      (also `GEN_AGENT_SERVER_RUNNER_TOKEN_FILE`). Runner clients can read,
+      run, submit, wait, cancel and notify using existing personas and agents,
+      but cannot create, update or delete personas or agents. Their `run` must
+      name a persona, cannot override the backend and may set only options the
+      backend describes and does not mark sensitive, internal or secret. Their
+      reads redact those options and show full job details only for jobs a
+      runner created. They reach only agents with `runner_access: true` (set by
+      an admin; such an agent shares its conversation with everyone who submits
+      to it) and the agents of their own runs. The admin token
+      (`--token-file`) can do everything. To bridge as a runner, point
+      `--token-file` (or `GEN_AGENT_SERVER_TOKEN_FILE`) of the bridge at the
+      runner token file. Tokens readable by the same OS user are not a hard
+      boundary. stdio mode is always admin.
+    * `--allowed-origin ORIGIN` — accept browser requests from ORIGIN (for
+      example `http://localhost:3000`; repeatable, none by default). Requests
+      with any other `Origin` header get 403. Requests without an `Origin`
+      header (CLI clients, the bridge) are unaffected. This is admission
+      only; the endpoint answers no CORS preflight. Independently, HTTP
+      requests whose `Host` is not the bound address or `localhost` with the
+      bound port are refused (DNS rebinding), so reach a non-loopback bind
+      through its bound IP.
     * `--no-token` — serve HTTP without authentication (loopback only).
+    * `--scrub-env NAME` — also remove NAME from every agent's CLI environment
+      (repeatable; also `GEN_AGENT_SERVER_SCRUB_ENV`, comma separated). The
+      server's own token variables are always removed.
     * `--connect URL` — bridge stdio to an HTTP server instead of running one.
 
   Environment fallbacks: `GEN_AGENT_SERVER_URL` (as --connect),
@@ -39,9 +66,12 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
     config: :string,
     workdir: :string,
     token_file: :string,
+    runner_token_file: :string,
     no_token: :boolean,
     connect: :string,
-    allow_remote: :boolean
+    allow_remote: :boolean,
+    scrub_env: :keep,
+    allowed_origin: :keep
   ]
 
   # The default claude_wrapper runner abandons the CLI process when a turn is
@@ -106,15 +136,42 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
     if opts[:no_token] && not loopback?(ip),
       do: Mix.raise("--no-token is only allowed on loopback")
 
+    runner_path = opts[:runner_token_file] || env("GEN_AGENT_SERVER_RUNNER_TOKEN_FILE")
+
+    if opts[:no_token] && runner_path,
+      do: Mix.raise("--runner-token-file cannot be combined with --no-token")
+
     token = if opts[:no_token], do: nil, else: read_token(token_file(opts), true)
-    start_runner(opts, state)
+
+    runner_token = if runner_path, do: read_token(Path.expand(runner_path), true)
+
+    if runner_token && runner_token == token,
+      do: Mix.raise("the runner token must differ from the admin token")
+
     port = opts[:port] || 4790
-    {mod, args} = GenAgentServer.MCP.http_child_spec(ip: ip, port: port, token: token)
+
+    if port not in 1..65_535,
+      do:
+        Mix.raise(
+          "--port must be a fixed port in 1..65535 (0 is not supported: Host is pinned to it)"
+        )
+
+    start_runner(opts, state)
+
+    {mod, args} =
+      GenAgentServer.MCP.http_child_spec(
+        ip: ip,
+        port: port,
+        token: token,
+        runner_token: runner_token,
+        allowed_origins: Keyword.get_values(opts, :allowed_origin)
+      )
+
     {:ok, _} = Supervisor.start_link([{mod, args}], strategy: :one_for_one)
 
     Mix.shell().info(
       "gen_agent_server: MCP on http://#{opts[:host] || "127.0.0.1"}:#{port}/mcp " <>
-        "(state #{state}, auth #{if token, do: "bearer token", else: "none"})"
+        "(state #{state}, auth #{if token, do: "bearer token", else: "none"}#{if runner_token, do: " + runner token", else: ""})"
     )
 
     Process.sleep(:infinity)
@@ -141,8 +198,14 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
         store: store,
         base: base,
         personas: config["personas"] || %{},
-        agents: config["agents"] || %{}
+        agents: config["agents"] || %{},
+        scrub_env: scrub_env(opts)
       )
+  end
+
+  defp scrub_env(opts) do
+    from_env = String.split(env("GEN_AGENT_SERVER_SCRUB_ENV") || "", ",", trim: true)
+    Enum.uniq(from_env ++ Keyword.get_values(opts, :scrub_env))
   end
 
   defp load_config(nil),

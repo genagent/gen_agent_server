@@ -201,6 +201,129 @@ token file is `~/.config/gen_agent_server/token`, created with mode 0600.
 Binding to anything else is refused without `--allow-remote`, because
 personas can grant agents shell access. See `mix help gen_agent_server.serve`.
 
+### Host and Origin checks
+
+The HTTP listener refuses (403) a request unless it has exactly one `Host`
+header naming `localhost` or the bound address (IPv6 literals are compared as
+addresses, so `[0:0:0:0:0:0:0:1]` is `::1`) with the bound port, which stops
+DNS-rebinding pages from reaching a loopback server. A request may carry zero
+or one `Origin` header; when present it must have been allowed with
+`--allowed-origin ORIGIN` (repeatable, none by default, compared exactly
+including scheme and port; IPv6 origins as `http://[::1]:3000`), otherwise it
+is refused, as is a repeated `Origin`. `--allowed-origin` controls admission only: the endpoint
+answers no CORS preflight, so it does not make the server usable from a
+browser page. CLI clients and the bridge send no `Origin` and are unaffected.
+The checks run before authentication, also with `--no-token`. A non-loopback
+bind (`--allow-remote`) must therefore be reached through its bound IP. The
+port must be fixed: `--port 0` (and a port-0 library listener) is refused,
+because Host is pinned to the bound port.
+
+### Admin and runner tokens
+
+**Threat model.** The runner tier is defense in depth against accidental or
+prompted escalation by agents and plugin sessions that call back into the
+server. It is not a hard boundary: those clients run as the same OS user as the
+server, so they can read the same files and processes. There is exactly one
+runner principal. Everyone holding the runner token is the same subject; the
+server keeps no per-client identity. Runner clients can therefore see, notify,
+cancel and interrupt each other's `run` agents and jobs. The throwaway agents
+of `run` stay runner-reachable for that reason.
+
+The bearer token (`--token-file`) is the admin token. Add a second, restricted
+token with `--runner-token-file PATH` (created with mode 0600 when missing,
+like the admin one; it must differ from the admin token):
+
+```sh
+mix gen_agent_server.serve --http --runner-token-file ~/.config/gen_agent_server/runner-token
+```
+
+A client presenting the runner token can read, `run`, `submit`, `job_wait`,
+`job_cancel` and `agent_notify`, using existing personas and agents. It cannot
+call `persona_put`, `persona_delete`, `agent_start`, `agent_update`,
+`agent_stop` or `agent_delete`. stdio mode is always admin. The runner token
+and the admin token must differ, and a runner token without an admin token is
+refused, also when embedding `GenAgentServer.MCP.http_child_spec/1`.
+
+Which agents a runner can reach is an admin decision. Each agent has a
+`runner_access` flag (boolean, default false; set it with `agent_start` or
+`agent_update`, which are admin-only; it is persisted and shown in agent
+reads). A runner may `submit` to, `agent_notify`, and `job_cancel` jobs on only
+agents with `runner_access: true` and the throwaway agents of its own `run`
+calls. Any other target is rejected exactly like an unknown one, and
+`agent_list` / `agent_get` show runners only reachable agents. Conversations
+are shared by design: **a runner-accessible agent shares its conversation with
+every runner and admin who submits to it**, so give runners dedicated agents
+rather than ones that hold admin conversations.
+
+`runner_access` must be a boolean wherever it is supplied (`agent_start`,
+`agent_update`, the Elixir API and quarantine repair); `null` and strings are
+rejected. When absent, `agent_start` defaults it to false and `agent_update`
+leaves it unchanged. Access is checked and acted on in a single manager
+operation for `submit`, `agent_notify` and `job_cancel`, and checked again at
+dispatch: a runner-created job that is queued when access is revoked, or when
+the agent is replaced by an update, fails with the code `not_permitted` and
+never runs on the new definition.
+
+`run` as a runner:
+
+- must name an existing `persona`; the persona's resolved backend is the one
+  checked and launched. There is no default persona: to offer one, configure
+  a persona for runners. The top-level `backend` override is refused.
+- may set only option keys that exist in that backend's schema and are
+  neither `sensitive` nor `internal` (nor `secret`, which arrives with
+  gen_agent 0.14 and is honored when present). Unknown keys, including
+  `watchdog_ms`, and any key set to `null`, are checked the same way. For a
+  backend without a schema every override is refused. The check runs in the
+  same manager operation that resolves the persona and launches the agent,
+  on the raw override keys. The MCP error names the keys, never their values.
+
+Reads are projected for runners. `persona_get`, `agent_get` and the lists
+replace the value of every option the backend marks `sensitive`, `internal`
+or `secret`, plus `env`, with `"[redacted]"`; all values are redacted for a
+backend without a schema. An invalid (quarantined) agent shows runners only a
+stable `"invalid"` status, without the reason. Runners never receive backend
+free text: a launch or validation failure returns a structured code and, where
+the server produced them, the offending option names, never backend messages
+or values (admins keep the full diagnostics). Each job records privately
+whether an admin or a runner created it (not part of any response). A runner
+gets full details (prompt preview, result, error, progress, session id) only
+for jobs a runner created. For admin-created jobs `job_get`, `job_wait`,
+`job_list` and `job_cancel` return metadata only: id, label, agent, status,
+timestamps and usage totals. Job errors a runner sees, including on its own
+jobs, are server-defined codes only (`backend_error`, `timeout`, `watchdog`,
+`cancelled`, `not_permitted`, `invalid_options`, ...), never backend text. Only
+errors the server itself generated may name options, from the runner's request
+or the schema; anything a backend returned, also inside
+`backend_start_failed`, maps to a generic code. Admin responses, job errors
+included, are unchanged.
+
+Recommended setup: the operator keeps the admin token for managing personas
+and agents. Agents and plugin sessions get the runner token. The bridge (and
+so the plugin launcher) uses whichever file `--token-file` /
+`GEN_AGENT_SERVER_TOKEN_FILE` points at, so for plugin sessions set
+`GEN_AGENT_SERVER_TOKEN_FILE` to the runner token file. Both token variables
+are scrubbed from agent environments. Tokens that the same OS user can read
+are not a hard boundary: an agent running as that user with shell access can
+read the admin token file. Use separate OS users or sandboxing where that
+matters.
+
+Agents do not inherit the server's own credentials. Every agent launch (CLI
+backends with an `env` option) unsets `GEN_AGENT_SERVER_TOKEN`,
+`GEN_AGENT_SERVER_TOKEN_FILE`, `GEN_AGENT_SERVER_RUNNER_TOKEN` and
+`GEN_AGENT_SERVER_RUNNER_TOKEN_FILE` in the CLI's environment, plus any names
+given with `--scrub-env NAME` (repeatable, or `GEN_AGENT_SERVER_SCRUB_ENV`,
+comma separated; library option `scrub_env: [...]`). The adapters do this by
+passing `false` for the variable in `env`. Explicit persona or agent `env`
+still wins, so an operator can deliberately pass one through. The scrub is
+applied at launch, before the option validation probe (`start_session/1`),
+and is not stored or shown in reads.
+
+Contract for custom CLI backends: declare an `env` option in the schema and
+treat a `false` value as "unset this inherited variable" when starting the
+child. A backend whose schema has no `env` option (for example an HTTP
+backend that spawns nothing) is not failed: the manager logs one warning at
+start that agents of that backend inherit the server environment.
+
 Tools: `backends_list`, `options_reference`, `persona_list/get/put/delete`,
 `agent_list/get/start/update/stop/delete/notify`, `run`, `submit`, `job_wait`,
 `job_get`, `job_list`, `job_cancel`, `usage`.

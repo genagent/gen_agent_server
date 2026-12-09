@@ -31,6 +31,202 @@ defmodule GenAgentServer.HTTPTest do
     assert %{"result" => %{"serverInfo" => %{"name" => "gen-agent-server"}}} = JSON.decode!(body)
   end
 
+  # A raw request, so Host and Origin can be set freely.
+  defp raw(url, host, extra \\ []) do
+    %URI{port: port} = URI.parse(url)
+    {:ok, sock} = :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false])
+
+    request =
+      [
+        "POST /mcp HTTP/1.1\r\n",
+        for(h <- List.wrap(host), do: "host: #{h}\r\n"),
+        "content-type: application/json\r\naccept: application/json, text/event-stream\r\n",
+        "authorization: Bearer s3cret\r\n",
+        Enum.map(extra, fn {k, v} -> "#{k}: #{v}\r\n" end),
+        "content-length: #{byte_size(@init)}\r\nconnection: close\r\n\r\n",
+        @init
+      ]
+
+    :ok = :gen_tcp.send(sock, request)
+    {:ok, data} = :gen_tcp.recv(sock, 0, 5_000)
+    :gen_tcp.close(sock)
+    [_, status] = Regex.run(~r{^HTTP/1.1 (\d+)}, data)
+    String.to_integer(status)
+  end
+
+  test "Host must be the bound address or localhost with the bound port", %{url: url} do
+    port = URI.parse(url).port
+    assert raw(url, "127.0.0.1:#{port}") == 200
+    assert raw(url, "localhost:#{port}") == 200
+    assert raw(url, "LocalHost:#{port}") == 200
+
+    for host <- [
+          "evil.example:#{port}",
+          "evil.example",
+          "127.0.0.1",
+          "localhost",
+          "127.0.0.1:#{port + 1}",
+          "localhost:#{port + 1}",
+          "127.0.0.1.evil.example:#{port}",
+          nil
+        ] do
+      assert raw(url, host) == 403, "Host #{inspect(host)} should be refused"
+    end
+  end
+
+  test "malformed Host values are refused with 403, never a crash", %{url: url} do
+    port = URI.parse(url).port
+
+    for host <- [
+          "::1:#{port}",
+          "[::1]]:#{port}",
+          "[[::1]]:#{port}",
+          "[::1:#{port}",
+          "",
+          "garbage",
+          ":",
+          ":#{port}",
+          "[]:#{port}",
+          "127.0.0.1:",
+          "127.0.0.1:#{port}x",
+          "127.0.0.1:99999999999999999999",
+          "a b:#{port}",
+          <<0xFF>> <> "127.0.0.1:#{port}",
+          "127.0.0.1" <> <<0xFF>> <> ":#{port}",
+          "[" <> <<0xFF>> <> "::1]:#{port}",
+          "localhost" <> <<0xC3>> <> ":#{port}"
+        ] do
+      assert raw(url, host) == 403, "Host #{inspect(host)} should be refused"
+    end
+
+    # Hostile bytes in Origin are refused too.
+    assert raw(url, "127.0.0.1:#{port}", [{"origin", "http://" <> <<0xFF>>}]) == 403
+
+    # The listener is still healthy afterwards.
+    assert raw(url, "127.0.0.1:#{port}") == 200
+  end
+
+  test "Origin is refused unless explicitly allowed; no Origin is fine", %{url: url} do
+    port = URI.parse(url).port
+    host = "127.0.0.1:#{port}"
+    assert raw(url, host) == 200
+    assert raw(url, host, [{"origin", "http://evil.example"}]) == 403
+    assert raw(url, host, [{"origin", "null"}]) == 403
+    assert raw(url, host, [{"origin", "http://localhost:#{port}"}]) == 403
+  end
+
+  test "an allowed origin passes, others still fail, and the token is still required" do
+    port = 40_000 + :rand.uniform(9_000)
+
+    {mod, args} =
+      GenAgentServer.MCP.http_child_spec(
+        port: port,
+        token: "s3cret",
+        allowed_origins: ["http://app.example:3000"]
+      )
+
+    start_supervised!({mod, args}, id: :origin_listener)
+    url = "http://127.0.0.1:#{port}/mcp"
+    host = "127.0.0.1:#{port}"
+    assert raw(url, host, [{"origin", "http://app.example:3000"}]) == 200
+    assert raw(url, host, [{"origin", "HTTP://APP.example:3000"}]) == 200
+    assert raw(url, host, [{"origin", "http://other.example"}]) == 403
+
+    # A single allowed Origin is admitted; the same Origin twice is ambiguous.
+    one = {"origin", "http://app.example:3000"}
+    assert raw(url, host, [one]) == 200
+    assert raw(url, host, [one, one]) == 403
+
+    accept = {"accept", "application/json, text/event-stream"}
+
+    assert {:ok, 401, _, _} = HTTPPost.post(url, [accept], @init, 5_000)
+  end
+
+  test "an unauthenticated listener still checks Host and Origin" do
+    port = 40_000 + :rand.uniform(9_000)
+    {mod, args} = GenAgentServer.MCP.http_child_spec(port: port)
+    start_supervised!({mod, args}, id: :open_listener)
+    url = "http://127.0.0.1:#{port}/mcp"
+    accept = {"accept", "application/json, text/event-stream"}
+    assert {:ok, 200, _, _} = HTTPPost.post(url, [accept], @init, 5_000)
+    assert raw(url, "evil.example:#{port}") == 403
+  end
+
+  test "exactly one Host header is required", %{url: url} do
+    port = URI.parse(url).port
+    good = "127.0.0.1:#{port}"
+    assert raw(url, [good, good]) == 403
+    assert raw(url, [good, "evil.example"]) == 403
+    assert raw(url, ["evil.example", good]) == 403
+  end
+
+  test "token combinations are validated for every entry point" do
+    base = [port: 40_000 + :rand.uniform(9_000)]
+
+    assert_raise ArgumentError, ~r/requires token/, fn ->
+      GenAgentServer.MCP.http_child_spec(base ++ [runner_token: "r"])
+    end
+
+    assert_raise ArgumentError, ~r/must differ/, fn ->
+      GenAgentServer.MCP.http_child_spec(base ++ [token: "x", runner_token: "x"])
+    end
+
+    # The gate initializer enforces the same rules when used directly.
+    assert_raise ArgumentError, ~r/requires token/, fn ->
+      GenAgentServer.MCP.RequestGate.init([port: 1, runner_token: "r"], %{path: "/mcp"})
+    end
+
+    assert_raise ArgumentError, ~r/must differ/, fn ->
+      GenAgentServer.MCP.RequestGate.init(
+        [port: 1, token: "x", runner_token: "x"],
+        %{path: "/mcp"}
+      )
+    end
+  end
+
+  test "an ephemeral port is refused" do
+    assert_raise ArgumentError, ~r/fixed port/, fn ->
+      GenAgentServer.MCP.http_child_spec(port: 0, token: "x")
+    end
+  end
+
+  describe "IPv6 loopback" do
+    # Excluded by test_helper.exs only when the host has no IPv6 loopback.
+    @describetag :ipv6
+
+    test "the bridge client connects, equivalent Host spellings match, IPv6 origins are allowed" do
+      port = 40_000 + :rand.uniform(9_000)
+
+      {mod, args} =
+        GenAgentServer.MCP.http_child_spec(
+          ip: {0, 0, 0, 0, 0, 0, 0, 1},
+          port: port,
+          token: "s3cret",
+          allowed_origins: ["http://[::1]:3000"]
+        )
+
+      start_supervised!({mod, args}, id: :v6_listener)
+      url = "http://[::1]:#{port}/mcp"
+
+      headers = [
+        {"accept", "application/json, text/event-stream"},
+        {"authorization", "Bearer s3cret"}
+      ]
+
+      assert {:ok, 200, _, _} = HTTPPost.post(url, headers, @init, 5_000)
+
+      # The same address spelled out in full (compared as an address).
+      expanded = "http://[0:0:0:0:0:0:0:1]:#{port}/mcp"
+      assert {:ok, 200, _, _} = HTTPPost.post(expanded, headers, @init, 5_000)
+
+      assert {:ok, 200, _, _} =
+               HTTPPost.post(url, [{"origin", "http://[::1]:3000"} | headers], @init, 5_000)
+
+      assert {:ok, 403, _, _} =
+               HTTPPost.post(url, [{"origin", "http://[::1]:3001"} | headers], @init, 5_000)
+    end
+  end
+
   test "unreachable server is an error, not a crash" do
     assert {:error, _} = HTTPPost.post("http://127.0.0.1:1/mcp", [], "{}", 2_000)
   end

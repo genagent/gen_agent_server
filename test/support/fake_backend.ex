@@ -9,7 +9,7 @@ defmodule GenAgentServer.FakeBackend do
   @behaviour GenAgent.Backend
   alias GenAgent.Event
 
-  @known [:persona_tag, :delay_ms, :mode, :env]
+  @known [:persona_tag, :delay_ms, :mode, :env, :token_note]
 
   @impl true
   def options_schema do
@@ -18,7 +18,8 @@ defmodule GenAgentServer.FakeBackend do
       delay_ms: %{type: :integer},
       mode: %{type: :atom, values: [:normal, :loud], doc: "text casing"},
       legacy_flag: %{type: :boolean, internal: true, doc: "managed by the backend"},
-      env: %{type: :map, sensitive: true}
+      env: %{type: :map, sensitive: true},
+      token_note: %{type: :string, secret: true}
     ]
   end
 
@@ -92,6 +93,9 @@ defmodule GenAgentServer.FakeBackend do
 
             text =
               "[#{tag}] #{prompt} | history=#{length(history)} | first=#{List.first(history) || "-"}"
+
+            text =
+              if prompt == "env", do: text <> " | env=#{inspect(session.opts[:env])}", else: text
 
             text = if session.opts[:mode] == :loud, do: String.upcase(text), else: text
 

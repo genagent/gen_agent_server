@@ -31,20 +31,50 @@ if Code.ensure_loaded?(Snodo.Server) do
       )
     end
 
-    @doc "Child spec for the Streamable HTTP listener. Loopback by default; pass `token:` to require a bearer token."
+    @doc """
+    Child spec for the Streamable HTTP listener. Loopback by default.
+
+    Options: `token:` requires a bearer token (the admin token),
+    `runner_token:` adds the restricted runner token, `allowed_origins:` lists
+    the `Origin` values accepted (none by default; requests without an
+    `Origin` header are fine). Requests whose `Host` is not the bound address
+    or `localhost` with the bound port are refused (DNS rebinding), and so are
+    requests with zero or several `Host` headers. The port must be fixed (port 0
+    is refused, since the listener cannot report it to the gate). `runner_token`
+    without `token`, or equal to it, raises `ArgumentError`.
+    """
     def http_child_spec(opts) do
-      gate =
-        if t = opts[:token],
-          do: [request_gate: {GenAgentServer.MCP.BearerGate, token: t}],
-          else: []
+      ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
+      port = Keyword.get(opts, :port, 4790)
+
+      gate_opts = [
+        token: opts[:token],
+        runner_token: opts[:runner_token],
+        ip: ip,
+        port: port,
+        allowed_origins: Keyword.get(opts, :allowed_origins, [])
+      ]
+
+      GenAgentServer.MCP.RequestGate.validate!(gate_opts)
+      gate = {GenAgentServer.MCP.RequestGate, gate_opts}
+
+      # Snodo checks Origin again (by default it accepts any local origin);
+      # allow only the hosts of the explicitly allowed origins. IPv6 literals
+      # are bracketed.
+      origin_hosts =
+        for o <- Keyword.get(opts, :allowed_origins, []),
+            %URI{host: h, port: p} when is_binary(h) <- [URI.parse(o)],
+            do: "#{if String.contains?(h, ":"), do: "[#{h}]", else: h}:#{p}"
 
       {Snodo.Transport.StreamableHTTP.Server,
        [
          runtime: runtime(),
-         ip: Keyword.get(opts, :ip, {127, 0, 0, 1}),
-         port: Keyword.get(opts, :port, 4790),
-         request_timeout: @request_timeout
-       ] ++ gate}
+         ip: ip,
+         port: port,
+         request_timeout: @request_timeout,
+         request_gate: gate,
+         allowed_origin_hosts: origin_hosts
+       ]}
     end
 
     # ------------------------------------------------------------- discovery
@@ -85,8 +115,8 @@ if Code.ensure_loaded?(Snodo.Server) do
     tool "persona_list",
       description: "Saved personas: reusable agent definitions (backend + options)." do
       @impl true
-      def call(_args, _ctx) do
-        personas = GenAgentServer.list_personas(server: GenAgentServer.MCP.instance())
+      def call(_args, ctx) do
+        personas = GenAgentServer.list_personas(GenAgentServer.MCP.Helpers.read_opts(ctx))
 
         {:ok,
          %{
@@ -107,10 +137,10 @@ if Code.ensure_loaded?(Snodo.Server) do
     tool "persona_get", description: "A persona's full definition." do
       argument("persona", :string, required: true)
       @impl true
-      def call(%{"persona" => p}, _ctx),
+      def call(%{"persona" => p}, ctx),
         do:
           GenAgentServer.MCP.Helpers.reply(
-            GenAgentServer.get_persona(p, server: GenAgentServer.MCP.instance()),
+            GenAgentServer.get_persona(p, GenAgentServer.MCP.Helpers.read_opts(ctx)),
             &%{"name" => p, "persona" => &1}
           )
     end
@@ -145,45 +175,50 @@ if Code.ensure_loaded?(Snodo.Server) do
       )
 
       @impl true
-      def call(%{"persona" => p} = a, _ctx),
+      def call(%{"persona" => p} = a, ctx),
         do:
-          GenAgentServer.MCP.Helpers.reply(
-            GenAgentServer.put_persona(
-              p,
-              Map.take(a, ["description", "backend", "options", "extends"]),
-              server: GenAgentServer.MCP.instance()
+          GenAgentServer.MCP.Helpers.admin(ctx, "persona_put", fn ->
+            GenAgentServer.MCP.Helpers.reply(
+              GenAgentServer.put_persona(
+                p,
+                Map.take(a, ["description", "backend", "options", "extends"]),
+                server: GenAgentServer.MCP.instance()
+              )
             )
-          )
+          end)
     end
 
     tool "persona_delete",
       description: "Delete a persona no agent uses and no persona extends." do
       argument("persona", :string, required: true)
       @impl true
-      def call(%{"persona" => p}, _ctx),
+      def call(%{"persona" => p}, ctx),
         do:
-          GenAgentServer.MCP.Helpers.reply(
-            GenAgentServer.delete_persona(p, server: GenAgentServer.MCP.instance())
-          )
+          GenAgentServer.MCP.Helpers.admin(ctx, "persona_delete", fn ->
+            GenAgentServer.MCP.Helpers.reply(
+              GenAgentServer.delete_persona(p, server: GenAgentServer.MCP.instance())
+            )
+          end)
     end
 
     # ---------------------------------------------------------------- agents
     tool "agent_list",
       description: "Persistent and ephemeral agents: persona, backend, state, queue, turns." do
       @impl true
-      def call(_args, _ctx),
+      def call(_args, ctx),
         do:
-          {:ok, %{"agents" => GenAgentServer.list_agents(server: GenAgentServer.MCP.instance())}}
+          {:ok,
+           %{"agents" => GenAgentServer.list_agents(GenAgentServer.MCP.Helpers.read_opts(ctx))}}
     end
 
     tool "agent_get",
       description: "An agent's persona, overrides, effective options, and session id." do
       argument("agent", :string, required: true)
       @impl true
-      def call(%{"agent" => n}, _ctx),
+      def call(%{"agent" => n}, ctx),
         do:
           GenAgentServer.MCP.Helpers.reply(
-            GenAgentServer.get_agent(n, server: GenAgentServer.MCP.instance())
+            GenAgentServer.get_agent(n, GenAgentServer.MCP.Helpers.read_opts(ctx))
           )
     end
 
@@ -200,17 +235,34 @@ if Code.ensure_loaded?(Snodo.Server) do
         "description" => "Option overrides; null unsets."
       })
 
+      argument("runner_access", :boolean,
+        description:
+          "Let runner clients submit to and notify this agent (default false). It then shares its conversation with every runner and admin who submits to it."
+      )
+
       @impl true
-      def call(%{"agent" => n} = a, _ctx) do
-        GenAgentServer.MCP.Helpers.reply(
-          GenAgentServer.start_agent(n,
-            persona: a["persona"],
-            backend: a["backend"],
-            options: a["options"] || %{},
-            server: GenAgentServer.MCP.instance()
-          ),
-          &%{"agent" => &1}
-        )
+      def call(%{"agent" => n} = a, ctx) do
+        GenAgentServer.MCP.Helpers.admin(ctx, "agent_start", fn ->
+          GenAgentServer.MCP.Helpers.reply(
+            GenAgentServer.start_agent(
+              n,
+              Keyword.merge(
+                [
+                  persona: a["persona"],
+                  backend: a["backend"],
+                  options: a["options"] || %{},
+                  server: GenAgentServer.MCP.instance()
+                ],
+                # Absent: the manager defaults it to false. Present: it must be a boolean.
+                if(Map.has_key?(a, "runner_access"),
+                  do: [runner_access: a["runner_access"]],
+                  else: []
+                )
+              )
+            ),
+            &%{"agent" => &1}
+          )
+        end)
       end
     end
 
@@ -231,36 +283,46 @@ if Code.ensure_loaded?(Snodo.Server) do
         description: "Replace all overrides instead of merging."
       )
 
+      argument("runner_access", :boolean,
+        description: "Allow or revoke runner clients' access (submit, notify, job_cancel)."
+      )
+
       argument("reset_session", :boolean, description: "Start a fresh conversation.")
       argument("force", :boolean, description: "Interrupt an in-flight turn if busy.")
       @impl true
-      def call(%{"agent" => n} = a, _ctx),
+      def call(%{"agent" => n} = a, ctx),
         do:
-          GenAgentServer.MCP.Helpers.reply(
-            GenAgentServer.update_agent(n, Map.delete(a, "agent"),
-              server: GenAgentServer.MCP.instance()
+          GenAgentServer.MCP.Helpers.admin(ctx, "agent_update", fn ->
+            GenAgentServer.MCP.Helpers.reply(
+              GenAgentServer.update_agent(n, Map.delete(a, "agent"),
+                server: GenAgentServer.MCP.instance()
+              )
             )
-          )
+          end)
     end
 
     tool "agent_stop", description: "Stop and delete an agent." do
       argument("agent", :string, required: true)
       @impl true
-      def call(%{"agent" => n}, _ctx),
+      def call(%{"agent" => n}, ctx),
         do:
-          GenAgentServer.MCP.Helpers.reply(
-            GenAgentServer.stop_agent(n, server: GenAgentServer.MCP.instance())
-          )
+          GenAgentServer.MCP.Helpers.admin(ctx, "agent_stop", fn ->
+            GenAgentServer.MCP.Helpers.reply(
+              GenAgentServer.stop_agent(n, server: GenAgentServer.MCP.instance())
+            )
+          end)
     end
 
     tool "agent_delete", description: "Delete an agent, including an invalid saved definition." do
       argument("agent", :string, required: true)
       @impl true
-      def call(%{"agent" => n}, _ctx),
+      def call(%{"agent" => n}, ctx),
         do:
-          GenAgentServer.MCP.Helpers.reply(
-            GenAgentServer.delete_agent(n, server: GenAgentServer.MCP.instance())
-          )
+          GenAgentServer.MCP.Helpers.admin(ctx, "agent_delete", fn ->
+            GenAgentServer.MCP.Helpers.reply(
+              GenAgentServer.delete_agent(n, server: GenAgentServer.MCP.instance())
+            )
+          end)
     end
 
     tool "agent_notify",
@@ -268,10 +330,15 @@ if Code.ensure_loaded?(Snodo.Server) do
       argument("agent", :string, required: true)
       argument("event", :string, required: true)
       @impl true
-      def call(%{"agent" => n, "event" => e}, _ctx),
+      def call(%{"agent" => n, "event" => e}, ctx),
         do:
           GenAgentServer.MCP.Helpers.reply(
-            GenAgentServer.notify(n, e, server: GenAgentServer.MCP.instance())
+            GenAgentServer.notify(n, e,
+              actor: GenAgentServer.MCP.Helpers.actor(ctx),
+              server: GenAgentServer.MCP.instance()
+            ),
+            & &1,
+            ctx
           )
     end
 
@@ -296,7 +363,7 @@ if Code.ensure_loaded?(Snodo.Server) do
       argument("wait_seconds", :integer, minimum: 0, maximum: 600)
       argument("label", :string, description: "Short label to recognize the job later.")
       @impl true
-      def call(%{"prompt" => p} = a, _ctx) do
+      def call(%{"prompt" => p} = a, ctx) do
         inst = GenAgentServer.MCP.instance()
 
         res =
@@ -305,10 +372,11 @@ if Code.ensure_loaded?(Snodo.Server) do
             backend: a["backend"],
             options: a["options"] || %{},
             label: a["label"],
+            actor: GenAgentServer.MCP.Helpers.actor(ctx),
             server: inst
           )
 
-        GenAgentServer.MCP.Helpers.wait_job(res, Map.get(a, "wait_seconds", 120), inst)
+        GenAgentServer.MCP.Helpers.wait_job(res, Map.get(a, "wait_seconds", 120), inst, ctx)
       end
     end
 
@@ -320,13 +388,18 @@ if Code.ensure_loaded?(Snodo.Server) do
       argument("wait_seconds", :integer, minimum: 0, maximum: 600)
       argument("label", :string)
       @impl true
-      def call(%{"agent" => n, "prompt" => p} = a, _ctx) do
+      def call(%{"agent" => n, "prompt" => p} = a, ctx) do
         inst = GenAgentServer.MCP.instance()
 
         GenAgentServer.MCP.Helpers.wait_job(
-          GenAgentServer.submit(n, p, label: a["label"], server: inst),
+          GenAgentServer.submit(n, p,
+            label: a["label"],
+            actor: GenAgentServer.MCP.Helpers.actor(ctx),
+            server: inst
+          ),
           Map.get(a, "wait_seconds", 0),
-          inst
+          inst,
+          ctx
         )
       end
     end
@@ -337,12 +410,13 @@ if Code.ensure_loaded?(Snodo.Server) do
       argument("job_id", :string, required: true)
       argument("wait_seconds", :integer, minimum: 0, maximum: 600)
       @impl true
-      def call(%{"job_id" => id} = a, _ctx),
+      def call(%{"job_id" => id} = a, ctx),
         do:
           GenAgentServer.MCP.Helpers.wait_job(
             {:ok, id},
             Map.get(a, "wait_seconds", 60),
-            GenAgentServer.MCP.instance()
+            GenAgentServer.MCP.instance(),
+            ctx
           )
     end
 
@@ -351,11 +425,11 @@ if Code.ensure_loaded?(Snodo.Server) do
         "Read a job: status, progress (events, tool calls, last activity), result, error." do
       argument("job_id", :string, required: true)
       @impl true
-      def call(%{"job_id" => id}, _ctx),
+      def call(%{"job_id" => id}, ctx),
         do:
           GenAgentServer.MCP.Helpers.reply(
             GenAgentServer.get_job(id, server: GenAgentServer.MCP.instance()),
-            &%{"job" => &1}
+            &%{"job" => GenAgentServer.MCP.Helpers.project_job(&1, ctx)}
           )
     end
 
@@ -368,7 +442,7 @@ if Code.ensure_loaded?(Snodo.Server) do
 
       argument("limit", :integer, minimum: 1, maximum: 200)
       @impl true
-      def call(a, _ctx) do
+      def call(a, ctx) do
         jobs =
           GenAgentServer.list_jobs(
             agent: a["agent"],
@@ -377,7 +451,7 @@ if Code.ensure_loaded?(Snodo.Server) do
             server: GenAgentServer.MCP.instance()
           )
 
-        {:ok, %{"jobs" => Enum.map(jobs, &GenAgentServer.MCP.Helpers.brief/1)}}
+        {:ok, %{"jobs" => Enum.map(jobs, &GenAgentServer.MCP.Helpers.list_entry(&1, ctx))}}
       end
     end
 
@@ -403,11 +477,15 @@ if Code.ensure_loaded?(Snodo.Server) do
     tool "job_cancel", description: "Cancel a queued job or interrupt a running one." do
       argument("job_id", :string, required: true)
       @impl true
-      def call(%{"job_id" => id}, _ctx),
+      def call(%{"job_id" => id}, ctx),
         do:
           GenAgentServer.MCP.Helpers.reply(
-            GenAgentServer.cancel(id, server: GenAgentServer.MCP.instance()),
-            &%{"job" => &1}
+            GenAgentServer.cancel(id,
+              actor: GenAgentServer.MCP.Helpers.actor(ctx),
+              server: GenAgentServer.MCP.instance()
+            ),
+            &%{"job" => GenAgentServer.MCP.Helpers.project_job(&1, ctx)},
+            ctx
           )
     end
   end
@@ -436,7 +514,82 @@ if Code.ensure_loaded?(Snodo.Server) do
 
     def reply({:error, reason}, _shape), do: {:ok, Result.error(describe(reason))}
 
-    def wait_job({:ok, id}, seconds, inst) do
+    # For tools runners can call: a runner never receives backend free text,
+    # only structured codes and the option names this server produced.
+    def reply({:error, reason}, shape, ctx) do
+      if runner?(ctx),
+        do: {:ok, Result.error(runner_describe(reason))},
+        else: reply({:error, reason}, shape)
+    end
+
+    def reply(result, shape, _ctx), do: reply(result, shape)
+
+    # Only errors the server produced may name an option, and only a name it
+    # took from the runner's request or the schema: those arrive wrapped as
+    # `{:server_error, reason}` (see `GenAgentServer.Backends.validate/3`).
+    # Everything a backend returned, tagged `{:backend_error, _}` or inside
+    # `:backend_start_failed`, and anything unrecognized, maps to a generic code.
+    @safe_tags [
+      :unknown_backend,
+      :unknown_persona,
+      :unknown_agent,
+      :unknown_job,
+      :admin_only,
+      :runner_forbidden_options,
+      :runner_options_without_schema,
+      :queue_full
+    ]
+    @safe_atoms [:runner_persona_required, :runner_backend_override]
+
+    # Default deny: the runner formatter renders only `{:runner_safe, code,
+    # names}`, built by `runner_safe/1` from errors the server itself detected
+    # (never from backend-originated terms, which arrive as `{:backend_error,
+    # _}` or `{:backend_start_failed, _}` and become a fixed generic code).
+    defp runner_describe(reason), do: reason |> runner_safe() |> render_safe()
+
+    defp runner_safe({:server_error, {tag, _} = inner})
+         when tag in [:unknown_option, :reserved_option],
+         do: {:runner_safe, :server, inner}
+
+    defp runner_safe({:server_error, {:invalid_option, k, _value}}),
+      do: {:runner_safe, :invalid_option, PublicError.label(k)}
+
+    defp runner_safe({:backend_error, _}), do: {:runner_safe, :invalid_options, nil}
+    defp runner_safe({:backend_start_failed, _}), do: {:runner_safe, :backend_start_failed, nil}
+    defp runner_safe(r) when r in @safe_atoms, do: {:runner_safe, :server, r}
+
+    defp runner_safe(r) when is_tuple(r) and tuple_size(r) > 0 do
+      if elem(r, 0) in @safe_tags,
+        do: {:runner_safe, :server, r},
+        else: {:runner_safe, :request_failed, nil}
+    end
+
+    defp runner_safe(_), do: {:runner_safe, :request_failed, nil}
+
+    defp render_safe({:runner_safe, :server, err}), do: describe(err)
+
+    defp render_safe({:runner_safe, :invalid_option, name}),
+      do: "invalid value for option #{inspect(name)} (see options_reference)"
+
+    defp render_safe({:runner_safe, :invalid_options, _}),
+      do: "the backend rejected the options (invalid_options)"
+
+    defp render_safe({:runner_safe, :backend_start_failed, _}),
+      do: "agent could not be started (backend_start_failed)"
+
+    defp render_safe({:runner_safe, :request_failed, _}), do: "request failed (request_failed)"
+
+    @doc false
+    # Clients authenticated with the runner token carry `%{role: :runner}`.
+    # Everything else (stdio, the admin token, no auth) is admin.
+    def runner?(%{auth: %{role: :runner}}), do: true
+    def runner?(_ctx), do: false
+
+    def admin(ctx, tool, fun) do
+      if runner?(ctx), do: reply({:error, {:admin_only, tool}}), else: fun.()
+    end
+
+    def wait_job({:ok, id}, seconds, inst, ctx) do
       seconds = seconds |> max(0) |> min(600)
 
       result =
@@ -444,10 +597,47 @@ if Code.ensure_loaded?(Snodo.Server) do
           do: GenAgentServer.await(id, seconds * 1000, server: inst),
           else: GenAgentServer.get_job(id, server: inst)
 
-      reply(result, &%{"job" => &1})
+      reply(result, &%{"job" => project_job(&1, ctx)}, ctx)
     end
 
-    def wait_job(error, _seconds, _inst), do: reply(error)
+    def wait_job(error, _seconds, _inst, ctx), do: reply(error, & &1, ctx)
+
+    defp instance, do: GenAgentServer.MCP.instance()
+
+    @doc false
+    def actor(ctx), do: if(runner?(ctx), do: :runner, else: :admin)
+
+    @doc false
+    def read_opts(ctx),
+      do: [server: GenAgentServer.MCP.instance(), role: actor(ctx)]
+
+    # A runner sees full details only for jobs a runner created. For other
+    # jobs it gets metadata and usage totals, no prompt, result, error,
+    # progress or session id. Admin responses are unchanged.
+    @runner_visible ~w(id label agent status submitted_at started_at finished_at usage cost_usd)
+    # For a runner-created job a runner still never sees backend text: `error`
+    # becomes a server-defined code and `error_info` is dropped.
+    def project_job(job, ctx) do
+      cond do
+        not runner?(ctx) ->
+          job
+
+        GenAgentServer.job_created_by(job["id"], server: instance()) != :runner ->
+          Map.take(job, @runner_visible)
+
+        true ->
+          code = GenAgentServer.job_error_code(job["id"], server: instance())
+          %{job | "error" => job["error"] && (code || "backend_error"), "error_info" => nil}
+      end
+    end
+
+    # job_list entry: the metadata projection as is for admin jobs a runner
+    # views, the usual brief shape otherwise.
+    def list_entry(job, ctx) do
+      if runner?(ctx) and GenAgentServer.job_created_by(job["id"], server: instance()) != :runner,
+        do: Map.take(job, @runner_visible),
+        else: brief(job)
+    end
 
     def brief(job),
       do:
@@ -464,6 +654,25 @@ if Code.ensure_loaded?(Snodo.Server) do
 
     defp to_map(m) when is_map(m), do: m
     defp to_map(v), do: %{"value" => v}
+
+    defp describe({:admin_only, tool}),
+      do: "#{tool} requires the admin token; this client has runner access"
+
+    defp describe({:runner_forbidden_options, keys}),
+      do:
+        "option(s) #{labels(keys)} cannot be set with runner access: only options the backend " <>
+          "describes and does not mark sensitive or internal are allowed (see options_reference)"
+
+    defp describe({:runner_options_without_schema, keys}),
+      do:
+        "option(s) #{labels(keys)} cannot be set with runner access: this backend has no option schema, " <>
+          "so runners cannot override any option"
+
+    defp describe(:runner_persona_required),
+      do: "runner access requires an existing persona; name one (see persona_list)"
+
+    defp describe(:runner_backend_override),
+      do: "runner access cannot override the backend; the persona's backend is used"
 
     defp describe({:unknown_option, k}),
       do:
@@ -486,30 +695,161 @@ if Code.ensure_loaded?(Snodo.Server) do
         "this change would break persona #{inspect(PublicError.label(name))}, which extends it: #{describe(reason)}"
 
     defp describe(reason), do: PublicError.describe(reason)
+
+    defp labels(keys), do: Enum.map_join(keys, ", ", &inspect(PublicError.label(&1)))
   end
 
-  defmodule GenAgentServer.MCP.BearerGate do
-    @moduledoc "Snodo request gate requiring `Authorization: Bearer <token>`."
+  defmodule GenAgentServer.MCP.RequestGate do
+    @moduledoc """
+    Snodo request gate for the HTTP listener, in this order:
+
+      1. Exactly one `Host` header, naming `localhost` or the bound address
+         (compared as an address, so equivalent IPv6 spellings match), with
+         the bound port, which must be fixed (DNS rebinding protection).
+         Otherwise 403.
+      2. Zero or one `Origin` header. When present it must be listed in
+         `:allowed_origins` (none by default); a request without one (CLI
+         clients) passes. Otherwise 403.
+      3. With a `:token`, `Authorization: Bearer <token>` is required (admin);
+         the optional `:runner_token` grants the restricted `:runner` role.
+         Without a token the request is admin (loopback, `--no-token`).
+    """
     @behaviour Snodo.Transport.StreamableHTTP.RequestGate
     alias Snodo.Transport.StreamableHTTP.Response
 
     @impl true
-    def init(opts, _ctx), do: Keyword.fetch!(opts, :token)
+    def init(opts, _ctx) do
+      validate!(opts)
+      ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
 
-    @impl true
-    def check(request, token) do
-      presented =
-        Enum.find_value(request.headers, fn {k, v} ->
-          String.downcase(k) == "authorization" && v
-        end)
+      %{
+        token: opts[:token],
+        runner_token: opts[:runner_token],
+        ip: ip,
+        port: Keyword.fetch!(opts, :port),
+        origins: opts |> Keyword.get(:allowed_origins, []) |> Enum.map(&normalize_origin/1)
+      }
+    end
 
-      with "Bearer " <> given <- presented || "",
-           true <- byte_size(given) == byte_size(token) and :crypto.hash_equals(given, token) do
-        {:ok, %{subject: "gen-agent-server-client"}}
-      else
-        _ ->
-          {:response, %Response{status: 401, headers: [{"www-authenticate", "Bearer"}], body: ""}}
+    @doc """
+    Raises `ArgumentError` for combinations that would silently weaken access:
+    a runner token without an admin token (the listener would be open), equal
+    tokens (the runner token would be admin), and a port that is not fixed
+    (Host cannot be pinned to an ephemeral port).
+    """
+    def validate!(opts) do
+      token = opts[:token]
+      runner = opts[:runner_token]
+
+      cond do
+        runner && is_nil(token) ->
+          raise ArgumentError, "runner_token requires token (the admin token)"
+
+        runner && runner == token ->
+          raise ArgumentError, "runner_token must differ from token"
+
+        not (is_integer(opts[:port]) and opts[:port] in 1..65_535) ->
+          raise ArgumentError,
+                "the HTTP listener needs a fixed port (1..65535): Host is checked against it"
+
+        true ->
+          :ok
       end
     end
+
+    @impl true
+    def check(request, state) do
+      with :ok <- check_host(values(request, "host"), state),
+           :ok <- check_origin(values(request, "origin"), state) do
+        authenticate(values(request, "authorization") |> List.first(), state)
+      else
+        :forbidden -> forbidden()
+      end
+    rescue
+      # Whatever a hostile header does to the parsers, the answer is a 403,
+      # never a dropped connection.
+      _ -> forbidden()
+    end
+
+    defp forbidden, do: {:response, %Response{status: 403, headers: [], body: ""}}
+
+    defp values(request, name),
+      do: for({k, v} <- request.headers, String.downcase(k) == name, do: v)
+
+    defp check_host([host], %{ip: ip, port: port}) do
+      # Anything that does not parse is refused, never an exception.
+      with true <- visible_ascii?(String.trim(host)),
+           [_, name, p] <-
+             Regex.run(~r/^(\[[^\[\]]*\]|[^:\[\]]*):(\d{1,5})$/, String.trim(host)),
+           true <- String.to_integer(p) == port,
+           true <- host_name_ok?(name, ip) do
+        :ok
+      else
+        _ -> :forbidden
+      end
+    end
+
+    # Missing or repeated Host headers are ambiguous.
+    defp check_host(_other, _state), do: :forbidden
+
+    # Checked before any charlist or address conversion.
+    defp visible_ascii?(bin),
+      do: bin != "" and for(<<b <- bin>>, b not in 0x21..0x7E, do: b) == []
+
+    # `localhost`, or an address literal equal to the bound one as an address
+    # (so `[0:0:0:0:0:0:0:1]` is `::1`).
+    defp host_name_ok?(name, ip) do
+      name = String.downcase(name)
+
+      parsed =
+        case name do
+          "[" <> rest ->
+            :inet.parse_ipv6strict_address(String.to_charlist(String.trim_trailing(rest, "]")))
+
+          _ ->
+            :inet.parse_ipv4strict_address(String.to_charlist(name))
+        end
+
+      name == "localhost" or parsed == {:ok, ip}
+    end
+
+    defp check_origin([], _state), do: :ok
+
+    defp check_origin([origin], %{origins: origins}),
+      do: if(normalize_origin(origin) in origins, do: :ok, else: :forbidden)
+
+    defp check_origin(_repeated, _state), do: :forbidden
+
+    defp normalize_origin(origin), do: origin |> String.trim() |> String.downcase()
+
+    # The admin token grants everything; the optional runner token grants the
+    # restricted `:runner` role (see `GenAgentServer.MCP.Helpers.runner?/1`).
+    defp authenticate(_presented, %{token: nil}),
+      do: {:ok, %{subject: "gen-agent-server-client", role: :admin}}
+
+    defp authenticate(presented, %{token: token, runner_token: runner_token}) do
+      case presented do
+        "Bearer " <> given ->
+          cond do
+            same?(given, token) ->
+              {:ok, %{subject: "gen-agent-server-client", role: :admin}}
+
+            runner_token && same?(given, runner_token) ->
+              {:ok, %{subject: "gen-agent-server-runner", role: :runner}}
+
+            true ->
+              unauthorized()
+          end
+
+        _ ->
+          unauthorized()
+      end
+    end
+
+    defp same?(given, token),
+      do: byte_size(given) == byte_size(token) and :crypto.hash_equals(given, token)
+
+    defp unauthorized,
+      do: {:response, %Response{status: 401, headers: [{"www-authenticate", "Bearer"}], body: ""}}
   end
 end

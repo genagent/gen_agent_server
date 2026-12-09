@@ -25,6 +25,8 @@ defmodule GenAgentServer.Backends do
     "codex" => %{module: GenAgent.Backends.Codex}
   }
 
+  @tag_key :gen_agent_server_tag_errors
+
   @type spec :: %{module: module(), atom_values: [String.t()], reserved: [String.t()]}
 
   @doc "Built-in backends whose modules are available, merged with `extra`."
@@ -38,6 +40,48 @@ defmodule GenAgentServer.Backends do
 
   defp normalize(mod) when is_atom(mod), do: %{module: mod, atom_values: [], reserved: []}
   defp normalize(%{module: _} = spec), do: Map.merge(%{atom_values: [], reserved: []}, spec)
+
+  # The server's own credentials: agents must not inherit them.
+  @scrubbed_env [
+    "GEN_AGENT_SERVER_TOKEN",
+    "GEN_AGENT_SERVER_TOKEN_FILE",
+    "GEN_AGENT_SERVER_RUNNER_TOKEN",
+    "GEN_AGENT_SERVER_RUNNER_TOKEN_FILE"
+  ]
+
+  @doc "Variables always removed from agent CLI environments."
+  def scrubbed_env, do: @scrubbed_env
+
+  @doc """
+  Unsets the server's credential variables (plus `extra` names) in the `:env`
+  of backend options, for backends whose schema has an `:env` option. The
+  adapters unset an inherited variable whose value is `false`. Explicit `:env`
+  entries (a map or `{name, value}` list) win. The server's own environment is
+  not changed.
+  """
+  @spec scrub_env(spec(), keyword(), [String.t()]) :: keyword()
+  def scrub_env(spec, opts, extra \\ []) do
+    if scrubs_env?(spec) do
+      scrub = Map.new(@scrubbed_env ++ extra, &{&1, false})
+      explicit = Map.new(opts[:env] || [], fn {k, v} -> {env_name(k), v} end)
+      Keyword.put(opts, :env, Map.merge(scrub, explicit))
+    else
+      opts
+    end
+  end
+
+  # Names are compared as strings where that is possible (strings, atoms,
+  # charlists); any other term is kept as is for the backend to reject.
+  defp env_name(k) when is_binary(k), do: k
+  defp env_name(k) when is_atom(k), do: Atom.to_string(k)
+
+  defp env_name(k) when is_list(k) do
+    List.to_string(k)
+  rescue
+    _ -> k
+  end
+
+  defp env_name(k), do: k
 
   @doc "The backend's option schema (`GenAgent.Backend.options_schema/1`), or nil."
   @spec schema(spec()) :: GenAgent.Backend.options_schema() | nil
@@ -99,11 +143,76 @@ defmodule GenAgentServer.Backends do
   is one that has only a schema, since a schema cannot express every rule.
   """
   @spec validate(spec(), map()) :: {:ok, keyword()} | {:error, term()}
-  def validate(spec, map) do
-    with {:ok, opts} <- to_opts(spec, map),
-         :ok <- check(spec.module, opts),
+  def validate(spec, map, scrub \\ []) do
+    # Scrub first: the probe below calls the backend's start_session/1, which
+    # can spawn its CLI.
+    tag? = Process.get(@tag_key) == true
+
+    with {:ok, opts} <- tagged(to_opts(spec, map), tag?, :server_error),
+         :ok <- tagged(check_env_shape(opts), tag?, :server_error),
+         opts = scrub_env(spec, opts, scrub),
+         :ok <- tagged(check(spec.module, opts), tag?, :backend_error),
          do: {:ok, opts}
   end
+
+  @doc """
+  Runs `fun` (in the calling process) with validation errors tagged by origin,
+  for callers that must not leak backend text: errors the server created from
+  the request or schema become `{:server_error, reason}`, anything returned by
+  a backend (`validate_options/2`, `start_session/1`) becomes
+  `{:backend_error, reason}`. Without it errors keep their plain shapes.
+  """
+  def with_tagged_errors(fun) do
+    Process.put(@tag_key, true)
+
+    try do
+      fun.()
+    after
+      Process.delete(@tag_key)
+    end
+  end
+
+  @doc false
+  def tagging?, do: Process.get(@tag_key) == true
+
+  defp tagged({:error, reason}, true, label), do: {:error, {label, reason}}
+  defp tagged(result, _tag?, _label), do: result
+
+  # `env` is a map, or a list of {name, value} pairs, of string/atom names and
+  # string or `false` values (what the adapters accept). Checked before the
+  # scrub merge so a malformed container is an ordinary option error, with no
+  # value in it.
+  defp check_env_shape(opts) do
+    case Keyword.fetch(opts, :env) do
+      :error ->
+        :ok
+
+      {:ok, env} ->
+        entries =
+          cond do
+            is_map(env) and not is_struct(env) -> {:ok, Map.to_list(env)}
+            is_list(env) and not List.improper?(env) -> {:ok, env}
+            true -> :error
+          end
+
+        # Only the container is checked here (a map, or a list of 2-tuples).
+        # Names and values are the backend's to validate, so inputs it accepts
+        # (charlists, for Codex) are not rejected.
+        with {:ok, list} <- entries,
+             true <- Enum.all?(list, &match?({_, _}, &1)) do
+          :ok
+        else
+          _ -> {:error, {:invalid_option, :env, :invalid}}
+        end
+    end
+  end
+
+  @doc """
+  True when the backend can honor the scrub: its schema has an `env` option
+  where `false` means unset. Backends without one (for example HTTP backends)
+  inherit the server environment.
+  """
+  def scrubs_env?(spec), do: Keyword.has_key?(schema(spec) || [], :env)
 
   defp check(mod, opts) do
     case GenAgent.Backend.validate_options(mod, opts) do
@@ -133,7 +242,27 @@ defmodule GenAgentServer.Backends do
   end
 
   @doc false
-  def redact_options(spec, options) when is_map(options) do
+  def redact_options(spec, options, role \\ :admin)
+
+  # A runner sees only the values of options the backend describes and marks
+  # neither sensitive, internal nor secret (`secret` arrives with gen_agent
+  # 0.14; it is read when present). `env` is always hidden. Everything is
+  # hidden for an unknown or schemaless backend and for keys the schema lacks.
+  def redact_options(spec, options, :runner) when is_map(options) do
+    schema = (spec && GenAgent.Backend.options_schema(spec.module)) || []
+
+    Map.new(options, fn {key, value} ->
+      meta = Enum.find_value(schema, fn {k, m} -> Atom.to_string(k) == to_string(key) && m end)
+
+      visible? =
+        is_map(meta) and to_string(key) != "env" and
+          not Enum.any?([:sensitive, :internal, :secret], &(meta[&1] == true))
+
+      {key, if(visible?, do: value, else: "[redacted]")}
+    end)
+  end
+
+  def redact_options(spec, options, _admin) when is_map(options) do
     schema = if spec, do: GenAgent.Backend.options_schema(spec.module)
 
     case schema do
@@ -152,7 +281,34 @@ defmodule GenAgentServer.Backends do
     end
   end
 
-  def redact_options(_spec, options), do: options
+  def redact_options(_spec, options, _role), do: options
+
+  @doc """
+  Checks the raw override keys of a runner client against the backend: each
+  must exist in the schema and be neither sensitive nor internal. Without a
+  schema every override is refused. Values are never part of the error.
+  """
+  def check_runner_overrides(_spec, overrides) when overrides == %{}, do: :ok
+
+  def check_runner_overrides(spec, overrides) when is_map(overrides) do
+    keys = overrides |> Map.keys() |> Enum.map(&to_string/1) |> Enum.sort()
+
+    case schema(spec) do
+      nil ->
+        {:error, {:runner_options_without_schema, keys}}
+
+      schema ->
+        allowed =
+          for {k, m} <- schema,
+              m[:sensitive] != true and m[:internal] != true and m[:secret] != true,
+              do: Atom.to_string(k)
+
+        case Enum.reject(keys, &(&1 in allowed and &1 != "env")) do
+          [] -> :ok
+          bad -> {:error, {:runner_forbidden_options, bad}}
+        end
+    end
+  end
 
   defp maybe_terminate(mod, session) do
     if function_exported?(mod, :terminate_session, 1), do: mod.terminate_session(session)

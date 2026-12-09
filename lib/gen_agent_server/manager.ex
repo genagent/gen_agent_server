@@ -25,10 +25,20 @@ defmodule GenAgentServer.Manager do
     deleted_seeds = saved["deleted_agent_seeds"] || []
     definitions = Map.merge(Map.drop(seeds, deleted_seeds), saved["agents"] || %{})
 
+    backends = Backends.registry(Keyword.get(opts, :backends, %{}))
+
+    for {name, spec} <- backends, not Backends.scrubs_env?(spec) do
+      Logger.warning(
+        "gen_agent_server: backend #{inspect(name)} has no env option, so the server cannot " <>
+          "scrub its credentials from agents of that backend: they inherit the server environment"
+      )
+    end
+
     state = %{
       store: {store_mod, store},
-      backends: Backends.registry(Keyword.get(opts, :backends, %{})),
+      backends: backends,
       base: Keyword.get(opts, :base, %{}),
+      scrub_env: Keyword.get(opts, :scrub_env, []),
       max_agents: Keyword.get(opts, :max_agents, 32),
       max_ephemeral: Keyword.get(opts, :max_ephemeral, 256),
       personas: Map.merge(Keyword.get(opts, :personas, %{}), saved["personas"] || %{}),
@@ -47,6 +57,10 @@ defmodule GenAgentServer.Manager do
       # A fresh id per agent definition: kept across crash restarts and
       # updates, new when a name is stopped and created again.
       incarnations: %{},
+      # Bumped by every successful agent_update, which replaces the running
+      # agent. Queued runner jobs are bound to the revision they were admitted
+      # under.
+      revisions: %{},
       # The Jobs process, which gets {:agent_target, ...} pushes, and a counter
       # that orders them against lookups.
       listener: nil,
@@ -93,16 +107,22 @@ defmodule GenAgentServer.Manager do
 
   def handle_call({:backend_spec, name}, _f, s), do: {:reply, Map.fetch(s.backends, name), s}
 
-  def handle_call(:persona_list, _f, s) do
+  def handle_call(:persona_list, f, s), do: handle_call({:persona_list, :admin}, f, s)
+
+  def handle_call({:persona_list, role}, _f, s) do
     personas =
-      Map.new(s.personas, fn {name, persona} -> {name, describe_persona(s, name, persona)} end)
+      Map.new(s.personas, fn {name, persona} ->
+        {name, describe_persona(s, name, persona, role)}
+      end)
 
     {:reply, personas, s}
   end
 
-  def handle_call({:persona_get, n}, _f, s) do
+  def handle_call({:persona_get, n}, f, s), do: handle_call({:persona_get, n, :admin}, f, s)
+
+  def handle_call({:persona_get, n, role}, _f, s) do
     case Map.fetch(s.personas, n) do
-      {:ok, persona} -> {:reply, {:ok, describe_persona(s, n, persona)}, s}
+      {:ok, persona} -> {:reply, {:ok, describe_persona(s, n, persona, role)}, s}
       :error -> {:reply, {:error, {:unknown_persona, n}}, s}
     end
   end
@@ -154,7 +174,16 @@ defmodule GenAgentServer.Manager do
     ephemeral? = attrs["ephemeral"] == true
     n = if ephemeral? and is_nil(n), do: "run-" <> random_id(4), else: n
 
-    with {:ok, spec} <- normalize_spec(n, Map.take(attrs, ["persona", "backend", "options"])),
+    with :ok <- valid_flag(attrs),
+         {:ok, spec} <-
+           normalize_spec(
+             n,
+             Map.put(
+               Map.take(attrs, ["persona", "backend", "options"]),
+               "runner_access",
+               attrs["runner_access"] == true
+             )
+           ),
          :ok <- if(known?(s, n), do: {:error, {:already_exists, n}}, else: :ok),
          :ok <- capacity(s, ephemeral?),
          {:ok, s, spec} <- launch(n, spec, put_in(s.incarnations[n], random_id(6))) do
@@ -180,6 +209,7 @@ defmodule GenAgentServer.Manager do
          else: definition
 
     with {:ok, spec} <- normalize_spec(n, definition),
+         :ok <- valid_flag(changes),
          :ok <- object(changes["options"] || %{}),
          {:ok, incoming} <- restore_redacted(changes["options"] || %{}, spec["options"]) do
       new = apply_changes(spec, changes, incoming)
@@ -212,6 +242,7 @@ defmodule GenAgentServer.Manager do
     with {:ok, spec} <- fetch_spec(s, n),
          :ok <- object(changes["options"] || %{}),
          {:ok, incoming} <- restore_redacted(changes["options"] || %{}, spec["options"]),
+         :ok <- valid_flag(changes),
          :ok <- idle_or_forced(s, n, changes["force"]) do
       new = apply_changes(spec, changes, incoming)
 
@@ -224,6 +255,7 @@ defmodule GenAgentServer.Manager do
       with {:ok, _} <- resolve_opts(s, new),
            s <- halt(n, s),
            {:ok, s, new} <- launch(n, new, s) do
+        s = %{s | revisions: Map.update(s.revisions, n, 1, &(&1 + 1))}
         s = store_spec(s, n, new)
         reply = {:ok, describe(s, n, new)}
         reply = if Map.has_key?(s.agents, n), do: save(s, reply), else: reply
@@ -270,33 +302,91 @@ defmodule GenAgentServer.Manager do
     end
   end
 
-  def handle_call({:agent_get, n}, _f, s) when is_map_key(s.quarantined, n),
-    do: {:reply, {:ok, invalid_summary(n, s.quarantined[n])}, s}
+  def handle_call({:agent_get, n}, f, s), do: handle_call({:agent_get, n, :admin}, f, s)
 
-  def handle_call({:agent_get, n}, _f, s) do
+  # A runner cannot tell an agent it may not reach from one that does not exist.
+  def handle_call({:agent_get, n, :runner}, _f, s) do
+    cond do
+      is_map_key(s.quarantined, n) and runner_access?(s.quarantined[n].definition) ->
+        {:reply, {:ok, invalid_summary(n, s.quarantined[n], :runner)}, s}
+
+      match?({:ok, spec} when is_map(spec), fetch_spec(s, n)) and
+          runner_access?(elem(fetch_spec(s, n), 1)) ->
+        {:ok, spec} = fetch_spec(s, n)
+        {:reply, {:ok, describe(s, n, spec, :runner)}, s}
+
+      true ->
+        {:reply, {:error, {:unknown_agent, n}}, s}
+    end
+  end
+
+  def handle_call({:agent_get, n, role}, _f, s) when is_map_key(s.quarantined, n),
+    do: {:reply, {:ok, invalid_summary(n, s.quarantined[n], role)}, s}
+
+  def handle_call({:agent_get, n, role}, _f, s) do
     case fetch_spec(s, n) do
-      {:ok, spec} -> {:reply, {:ok, describe(s, n, spec)}, s}
+      {:ok, spec} -> {:reply, {:ok, describe(s, n, spec, role)}, s}
       e -> {:reply, e, s}
     end
   end
 
-  def handle_call(:agent_list, _f, s) do
+  def handle_call(:agent_list, f, s), do: handle_call({:agent_list, :admin}, f, s)
+
+  def handle_call({:agent_list, role}, _f, s) do
+    visible? = fn spec -> role != :runner or runner_access?(spec) end
     all = Map.merge(s.agents, s.ephemeral)
-    active = Enum.map(all, fn {n, spec} -> summary(s, n, spec) end)
-    invalid = Enum.map(s.quarantined, fn {n, entry} -> invalid_summary(n, entry) end)
+
+    active =
+      for {n, spec} <- all, visible?.(spec), do: summary(s, n, spec)
+
+    invalid =
+      for {n, entry} <- s.quarantined,
+          visible?.(entry.definition),
+          do: invalid_summary(n, entry, role)
+
     {:reply, Enum.sort_by(active ++ invalid, & &1["name"]), s}
   end
 
   def handle_call({:whereis, n}, _f, s), do: {:reply, Map.get(s.pids, n), s}
 
+  # For a runner the pid is returned only if the agent is runner-reachable now;
+  # acting on that pid binds the operation to the instance that was checked.
+  def handle_call({:whereis, n, :runner}, _f, s) do
+    reply =
+      case fetch_spec(s, n) do
+        {:ok, spec} -> if runner_access?(spec), do: Map.get(s.pids, n)
+        _ -> nil
+      end
+
+    {:reply, reply, s}
+  end
+
   # Jobs subscribes once and gets every known agent's target; after that the
   # manager pushes changes, so Jobs never blocks on the manager to dispatch.
   # A run agent, with the incarnation its creator must dispose of on failure.
   def handle_call({:agent_start_run, attrs}, f, s) do
-    case handle_call({:agent_start, nil, Map.put(attrs, "ephemeral", true)}, f, s) do
-      {:reply, {:ok, n}, s} -> {:reply, {:ok, n, s.incarnations[n]}, s}
-      other -> other
+    {runner?, attrs} = Map.pop(attrs, "runner")
+
+    # Runner clients are checked here, in the operation that resolves the
+    # persona and launches, against the raw override keys (an explicit null
+    # is still a key).
+    # The throwaway agent of a runner's own run is reachable by runners.
+    attrs = if runner? == true, do: Map.put(attrs, "runner_access", true), else: attrs
+
+    start = fn ->
+      with :ok <- if(runner? == true, do: runner_policy(s, attrs), else: :ok),
+           {:reply, {:ok, n}, s} <-
+             handle_call({:agent_start, nil, Map.put(attrs, "ephemeral", true)}, f, s) do
+        {:reply, {:ok, n, s.incarnations[n]}, s}
+      else
+        {:error, _} = e -> {:reply, e, s}
+        other -> other
+      end
     end
+
+    # A runner's validation errors are tagged by origin (server or backend) so
+    # the MCP layer can avoid passing backend text on.
+    if runner? == true, do: Backends.with_tagged_errors(start), else: start.()
   end
 
   def handle_call({:job_target, n}, _f, s) do
@@ -469,6 +559,7 @@ defmodule GenAgentServer.Manager do
         "backend" => Map.get(changes, "backend", spec["backend"]),
         "options" => opts
     }
+    |> Map.put("runner_access", Map.get(changes, "runner_access", spec["runner_access"]) == true)
   end
 
   defp restart_crashed(n, reason, s) do
@@ -545,7 +636,7 @@ defmodule GenAgentServer.Manager do
     case Map.fetch(s.backends, backend) do
       {:ok, spec} ->
         with {:ok, runner} <- runner_opts(runner),
-             {:ok, opts} <- Backends.validate(spec, options),
+             {:ok, opts} <- Backends.validate(spec, options, s.scrub_env),
              do: {:ok, {backend, spec.module, opts, runner}}
 
       :error ->
@@ -615,6 +706,8 @@ defmodule GenAgentServer.Manager do
       persona: spec["persona"],
       ephemeral: Map.has_key?(s.ephemeral, n),
       incarnation: s.incarnations[n],
+      revision: Map.get(s.revisions, n, 0),
+      runner_access: runner_access?(spec),
       seq: s.seq
     }
   end
@@ -740,8 +833,10 @@ defmodule GenAgentServer.Manager do
                crashed: MapSet.delete(s.crashed, n)
            }, %{spec | "session_id" => started_with}}
 
+        # Runner callers must not mistake what a backend returned for an error
+        # the server produced: keep its origin. Admins get the bare reason.
         {:error, {:backend_start_failed, r}} ->
-          {:error, r}
+          if Backends.tagging?(), do: {:error, {:backend_error, r}}, else: {:error, r}
 
         {:error, r} ->
           {:error, r}
@@ -790,7 +885,37 @@ defmodule GenAgentServer.Manager do
     end
   end
 
-  defp describe_persona(s, name, %{"options" => options} = persona) do
+  # A runner run must name an existing persona, may not override the backend,
+  # and may set only options the persona's backend describes and does not
+  # mark sensitive or internal.
+  defp runner_policy(s, attrs) do
+    persona = attrs["persona"]
+    overrides = attrs["options"] || %{}
+
+    cond do
+      not is_binary(persona) ->
+        {:error, :runner_persona_required}
+
+      not is_nil(attrs["backend"]) ->
+        {:error, :runner_backend_override}
+
+      true ->
+        with {:ok, effective} <- Persona.effective(s.personas, persona),
+             {backend, _} = Persona.resolve(s.base, effective, %{}),
+             {:ok, spec} <- fetch_backend(s, backend) do
+          Backends.check_runner_overrides(spec, overrides)
+        end
+    end
+  end
+
+  defp fetch_backend(s, backend) do
+    case Map.fetch(s.backends, backend) do
+      {:ok, spec} -> {:ok, spec}
+      :error -> {:error, {:unknown_backend, backend, Map.keys(s.backends)}}
+    end
+  end
+
+  defp describe_persona(s, name, %{"options" => options} = persona, role) do
     names =
       case Persona.chain(s.personas, name) do
         {:ok, names} -> Enum.reverse(names)
@@ -798,18 +923,18 @@ defmodule GenAgentServer.Manager do
       end
 
     backend = Enum.find_value(names, &s.personas[&1]["backend"]) || s.base["backend"] || "claude"
-    %{persona | "options" => Backends.redact_options(s.backends[backend], options)}
+    %{persona | "options" => Backends.redact_options(s.backends[backend], options, role)}
   end
 
-  defp describe_persona(_s, _name, persona), do: persona
+  defp describe_persona(_s, _name, persona, _role), do: persona
 
-  defp describe(s, n, spec) do
+  defp describe(s, n, spec, role \\ :admin) do
     {backend, options} = resolve(s, spec)
 
     Map.merge(summary(s, n, spec), %{
-      "options" => Backends.redact_options(s.backends[backend], spec["options"]),
+      "options" => Backends.redact_options(s.backends[backend], spec["options"], role),
       "backend" => backend,
-      "effective_options" => Backends.redact_options(s.backends[backend], options),
+      "effective_options" => Backends.redact_options(s.backends[backend], options, role),
       "session_id" => spec["session_id"]
     })
   end
@@ -831,6 +956,7 @@ defmodule GenAgentServer.Manager do
         end,
       "queued" => (is_map(status) && status.queued) || 0,
       "turns" => (is_map(status) && status.agent_state[:turns]) || 0,
+      "runner_access" => runner_access?(spec),
       "has_session" => is_binary(spec["session_id"])
     }
   end
@@ -864,8 +990,25 @@ defmodule GenAgentServer.Manager do
   defp personas_extending(s, p),
     do: Enum.sort(for({n, persona} <- s.personas, persona["extends"] == p, do: n))
 
-  defp invalid_summary(name, entry),
+  # Runners get a stable status only: the reason can carry backend text.
+  defp invalid_summary(name, _entry, :runner),
+    do: %{"name" => name, "state" => "invalid", "status" => "invalid"}
+
+  defp invalid_summary(name, entry, _role),
     do: %{"name" => name, "state" => "invalid", "status" => "invalid", "reason" => entry.reason}
+
+  defp runner_access?(%{"runner_access" => true}), do: true
+  defp runner_access?(_), do: false
+
+  defp valid_flag(attrs) do
+    case Map.fetch(attrs, "runner_access") do
+      {:ok, v} when not is_boolean(v) ->
+        {:error, {:invalid_option, "runner_access", :not_a_boolean}}
+
+      _ ->
+        :ok
+    end
+  end
 
   defp normalize_spec(name, attrs) when is_map(attrs) do
     defaults = %{"persona" => nil, "backend" => nil, "options" => %{}, "session_id" => nil}
