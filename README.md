@@ -59,7 +59,8 @@ base.options  <-  base.backends[backend]  <-  persona.options  <-  agent.options
 
 Later layers win. A `null` value unsets a key set by an earlier layer. Options
 are the backend's own option names. They pass straight through and are
-validated by the backend's `start_session/1` before anything is saved, so
+validated against the backend's option schema (see "Backends and resume")
+before anything is saved, so
 every option the backend supports is available, and unknown keys or bad
 values come back as precise errors. Keys the runner manages itself (for
 example `resume`) are reserved. Switching an agent's backend starts a new
@@ -84,12 +85,24 @@ whose persona chain changes backend starts fresh at its next launch.
 ### Backends and resume
 
 The `claude` and `codex` backends are registered when their packages are
-installed. Add your own with
-`backends: %{"name" => %{module: Mod, atom_values: ["key"]}}`.
+installed. Add your own with `backends: %{"name" => %{module: Mod}}`.
 
-Agents resume through each backend's `resume_session/2`. GenAgent does not
-call that callback itself, so `GenAgentServer.Resumable` wraps each backend
-in a module that does.
+Each backend describes its options with `GenAgent.Backend.options_schema/1`.
+The runner builds everything from that schema: string values for enum and
+atom options (for example `permission_mode`, `sandbox`) become atoms, options
+marked `internal: true` (for example `resume`, `session_id`) are reserved,
+the `options_reference` MCP tool lists the rest with types, values and docs,
+and options are checked with `GenAgent.Backend.validate_options/2` before
+anything is saved or started. A custom backend without a schema keeps the old
+hand-written form, `%{module: Mod, atom_values: ["key"], reserved: ["key"]}`,
+and is validated by its `start_session/1`.
+
+Agents resume with `GenAgent.start_agent(..., resume: session_id)`. The
+session id is stored as soon as the backend reports it, mid-turn, so a
+watchdog kill, interrupt or restart continues the same conversation. If the
+stored session cannot be resumed (the backend has no `resume_session/2`, or
+the resume fails), the agent still starts with a fresh session and a warning
+is logged.
 
 ### Stores
 
@@ -114,12 +127,12 @@ while still waiting for capacity counts as a job but not a turn). Turns
 started by `notify` or `agent_notify` are excluded.
 
 Token totals include `"input_tokens"`, `"output_tokens"`,
-`"cached_input_tokens"`, and `"cache_write_input_tokens"`. Input token counts
-follow each backend's definition. Codex and OpenAI include cached input tokens,
-while Claude and Anthropic exclude them. Mixed-backend input totals sum the
-reported values. Codex reports deltas from its last completed turn. The first
-completed turn after a resume can lack usage, and a later successful job can
-include usage from an earlier failed or interrupted turn.
+`"cached_input_tokens"`, and `"cache_write_input_tokens"`. These are the
+normalized keys every gen_agent adapter reports: `"input_tokens"` includes
+cache reads and writes, which are subsets of it. Resumed Claude sessions
+report per-turn usage. Codex reports deltas from its last completed turn. The
+first completed Codex turn after a resume can lack usage, and a later
+successful job can include usage from an earlier failed or interrupted turn.
 
 `"cost_usd"` sums reported costs and is `nil` (JSON `null`) when no matching
 job reported a cost. Every terminal job exposes top-level `"usage"` and
