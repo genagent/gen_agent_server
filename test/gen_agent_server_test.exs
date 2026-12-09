@@ -95,9 +95,276 @@ defmodule GenAgentServerTest do
       boot(path)
       {:ok, _} = GenAgentServer.put_persona("p", %{"options" => %{}})
       {:ok, _} = GenAgentServer.start_agent("a", persona: "p")
-      assert {:error, {:persona_in_use, ["a"]}} = GenAgentServer.delete_persona("p")
+
+      assert {:error, {:persona_in_use, %{"agents" => ["a"], "personas" => []}}} =
+               GenAgentServer.delete_persona("p")
+
       :ok = GenAgentServer.stop_agent("a")
       assert :ok = GenAgentServer.delete_persona("p")
+    end
+  end
+
+  describe "persona inheritance" do
+    defp put!(name, attrs), do: {:ok, _} = GenAgentServer.put_persona(name, attrs)
+
+    test "an agent from a child persona gets the merged chain; null unsets", %{path: path} do
+      boot(path)
+
+      put!("root", %{"options" => %{"mode" => "loud", "persona_tag" => "R"}})
+      put!("mid", %{"extends" => "root", "options" => %{"mode" => nil}})
+      put!("leaf", %{"extends" => "mid", "options" => %{"persona_tag" => "L"}})
+
+      {:ok, _} = GenAgentServer.start_agent("a", persona: "leaf")
+      assert {:ok, %{"effective_options" => eff}} = GenAgentServer.get_agent("a")
+      assert eff == %{"persona_tag" => "L"}
+      assert {:ok, job} = GenAgentServer.ask("a", "hi")
+      assert text(job) =~ "[L] hi"
+
+      # An inherited null also unsets a base key.
+      put!("bare", %{"options" => %{"persona_tag" => nil}})
+      put!("child", %{"extends" => "bare"})
+      {:ok, _} = GenAgentServer.start_agent("b", persona: "child")
+      assert {:ok, %{"effective_options" => eff}} = GenAgentServer.get_agent("b")
+      assert eff == %{}
+
+      # A later level can set an unset key again, and update picks it up.
+      put!("again", %{"extends" => "mid", "options" => %{"mode" => "loud"}})
+
+      assert {:ok, %{"effective_options" => %{"mode" => "loud", "persona_tag" => "R"}}} =
+               GenAgentServer.update_agent("b", %{"persona" => "again"})
+    end
+
+    test "backend and description are inherited unless set", %{path: path} do
+      fake = %{module: GenAgentServer.FakeBackend, atom_values: ["mode"]}
+      boot(path, backends: Map.put(@backends, "fake2", fake))
+
+      put!("root", %{"backend" => "fake2", "description" => "R", "options" => %{}})
+      put!("child", %{"extends" => "root"})
+      put!("own", %{"extends" => "child", "backend" => "fake", "description" => "O"})
+
+      {:ok, _} = GenAgentServer.start_agent("a", persona: "child")
+      {:ok, _} = GenAgentServer.start_agent("b", persona: "own")
+      assert {:ok, %{"backend" => "fake2"}} = GenAgentServer.get_agent("a")
+      assert {:ok, %{"backend" => "fake"}} = GenAgentServer.get_agent("b")
+
+      personas = GenAgentServer.list_personas()
+
+      assert {:ok, %{"backend" => "fake2", "description" => "R"}} =
+               GenAgentServer.Persona.effective(personas, "child")
+
+      assert {:ok, %{"backend" => "fake", "description" => "O"}} =
+               GenAgentServer.Persona.effective(personas, "own")
+    end
+
+    test "the merged options are validated before saving", %{path: path} do
+      boot(path, backends: Map.put(@backends, "strict", %{module: GenAgentServer.FakeBackend}))
+      put!("root", %{"options" => %{"mode" => "loud"}})
+
+      # "strict" has no atom_values, so the inherited string mode is invalid there.
+      assert {:error, {:invalid_option, :mode, "loud"}} =
+               GenAgentServer.put_persona("child", %{"extends" => "root", "backend" => "strict"})
+
+      assert {:error, {:unknown_persona, "child"}} = GenAgentServer.get_persona("child")
+    end
+
+    test "unknown parents and cycles are rejected", %{path: path} do
+      boot(path)
+
+      assert {:error, {:unknown_persona, "ghost"}} =
+               GenAgentServer.put_persona("a", %{"extends" => "ghost"})
+
+      assert {:error, {:persona_cycle, ["a", "a"]}} =
+               GenAgentServer.put_persona("a", %{"extends" => "a"})
+
+      put!("a", %{})
+      put!("b", %{"extends" => "a"})
+      put!("c", %{"extends" => "b"})
+
+      assert {:error, {:persona_cycle, ["a", "c", "b", "a"]}} =
+               GenAgentServer.put_persona("a", %{"extends" => "c"})
+
+      assert {:ok, persona} = GenAgentServer.get_persona("a")
+      refute Map.has_key?(persona, "extends")
+    end
+
+    test "chains are limited to 8, including those of descendants", %{path: path} do
+      boot(path)
+      put!("p1", %{})
+      for i <- 2..8, do: put!("p#{i}", %{"extends" => "p#{i - 1}"})
+
+      assert {:error, {:persona_chain_too_deep, chain}} =
+               GenAgentServer.put_persona("p9", %{"extends" => "p8"})
+
+      assert length(chain) == 9
+
+      # Giving the root a parent would push p8 over the limit.
+      put!("top", %{})
+
+      assert {:error, {:persona_chain_too_deep, _}} =
+               GenAgentServer.put_persona("p1", %{"extends" => "top"})
+    end
+
+    test "a persona that others extend cannot be deleted", %{path: path} do
+      boot(path)
+      put!("root", %{})
+      put!("child", %{"extends" => "root"})
+      {:ok, _} = GenAgentServer.start_agent("a", persona: "root")
+
+      assert {:error, {:persona_in_use, %{"agents" => ["a"], "personas" => ["child"]}}} =
+               GenAgentServer.delete_persona("root")
+
+      :ok = GenAgentServer.stop_agent("a")
+
+      assert {:error, {:persona_in_use, %{"agents" => [], "personas" => ["child"]}}} =
+               GenAgentServer.delete_persona("root")
+
+      :ok = GenAgentServer.delete_persona("child")
+      assert :ok = GenAgentServer.delete_persona("root")
+    end
+
+    test "a parent change that breaks a descendant is rejected", %{path: path} do
+      boot(path, backends: Map.put(@backends, "strict", %{module: GenAgentServer.FakeBackend}))
+      put!("root", %{})
+      put!("mid", %{"extends" => "root"})
+      put!("leaf", %{"extends" => "mid", "backend" => "strict"})
+
+      assert {:error, {:invalid_descendant, "leaf", {:invalid_option, :mode, "loud"}}} =
+               GenAgentServer.put_persona("root", %{"options" => %{"mode" => "loud"}})
+
+      assert {:ok, %{"options" => options}} = GenAgentServer.get_persona("root")
+      assert options == %{}
+
+      # A descendant that unsets the key is unaffected by it.
+      put!("leaf", %{"extends" => "mid", "backend" => "strict", "options" => %{"mode" => nil}})
+      put!("root", %{"options" => %{"mode" => "loud"}})
+    end
+
+    test "extends must be a string; nil means no parent", %{path: path} do
+      boot(path)
+
+      for bad <- [false, 1, ["root"], %{}] do
+        assert {:error, {:invalid_extends, ^bad}} =
+                 GenAgentServer.put_persona("p", %{"extends" => bad})
+      end
+
+      assert {:error, {:unknown_persona, "p"}} = GenAgentServer.get_persona("p")
+
+      put!("p", %{"extends" => nil})
+      assert {:ok, persona} = GenAgentServer.get_persona("p")
+      refute Map.has_key?(persona, "extends")
+    end
+
+    test "inheritance and inherited nulls survive a file store reload", %{path: path} do
+      fake = %{module: GenAgentServer.FakeBackend, atom_values: ["mode"]}
+      opts = [backends: Map.put(@backends, "fake2", fake)]
+      boot(path, opts)
+
+      put!("root", %{"backend" => "fake2", "options" => %{"persona_tag" => nil}})
+      put!("child", %{"extends" => "root", "options" => %{"mode" => "loud"}})
+      {:ok, _} = GenAgentServer.start_agent("a", persona: "child")
+      {:ok, _} = GenAgentServer.ask("a", "remember-me")
+      Process.sleep(50)
+      stop_supervised!(GenAgentServer)
+      for {n, _} <- GenAgent.list(), do: GenAgent.stop(n)
+
+      boot(path, opts)
+
+      assert {:ok, %{"extends" => "root"}} = GenAgentServer.get_persona("child")
+
+      assert {:ok, %{"backend" => "fake2", "effective_options" => eff, "has_session" => true}} =
+               GenAgentServer.get_agent("a")
+
+      assert eff == %{"mode" => "loud"}
+      {:ok, job} = GenAgentServer.ask("a", "second")
+      assert text(job) =~ "HISTORY=1 | FIRST=REMEMBER-ME"
+    end
+
+    test "a broken seeded chain is reported without taking the server down", %{path: path} do
+      boot(path, personas: %{"orphan" => %{"extends" => "ghost"}})
+
+      assert {:error, {:unknown_persona, "ghost"}} =
+               GenAgentServer.start_agent("a", persona: "orphan")
+
+      assert [] = GenAgentServer.list_agents()
+    end
+  end
+
+  describe "sessions stay with the backend that issued them" do
+    @two_backends Map.put(@backends, "fake2", %{
+                    module: GenAgentServer.FakeBackend,
+                    atom_values: ["mode"]
+                  })
+
+    # An agent on a child persona, holding a session issued by "fake".
+    defp agent_with_session(path) do
+      boot(path, backends: @two_backends)
+      put!("root", %{"backend" => "fake"})
+      put!("child", %{"extends" => "root"})
+      {:ok, _} = GenAgentServer.start_agent("a", persona: "child")
+      {:ok, _} = GenAgentServer.ask("a", "on-fake")
+      Process.sleep(50)
+      {:ok, %{"session_id" => sid}} = GenAgentServer.get_agent("a")
+      assert is_binary(sid)
+      sid
+    end
+
+    defp assert_fresh_on_fake2 do
+      assert {:ok, %{"backend" => "fake2", "session_id" => nil}} = GenAgentServer.get_agent("a")
+      {:ok, job} = GenAgentServer.ask("a", "on-fake2")
+      assert text(job) =~ "history=0"
+    end
+
+    defp reboot(path) do
+      stop_supervised!(GenAgentServer)
+      for {n, _} <- GenAgent.list(), do: GenAgent.stop(n)
+      boot(path, backends: @two_backends)
+    end
+
+    test "on update after an ancestor changes backend", %{path: path} do
+      old = agent_with_session(path)
+      put!("root", %{"backend" => "fake2"})
+      {:ok, _} = GenAgentServer.update_agent("a", %{})
+      assert_fresh_on_fake2()
+
+      # A late report from the old backend does not replace the new session.
+      Process.sleep(50)
+      {:ok, %{"session_id" => new}} = GenAgentServer.get_agent("a")
+      send(Process.whereis(GenAgentServer.Manager), {:session, "a", "fake", old})
+      assert {:ok, %{"session_id" => ^new}} = GenAgentServer.get_agent("a")
+    end
+
+    test "on crash restart", %{path: path} do
+      agent_with_session(path)
+      put!("root", %{"backend" => "fake2"})
+      Process.exit(GenAgent.whereis("a"), :kill)
+      Process.sleep(200)
+      assert_fresh_on_fake2()
+    end
+
+    test "on boot", %{path: path} do
+      agent_with_session(path)
+      put!("root", %{"backend" => "fake2"})
+      reboot(path)
+      assert_fresh_on_fake2()
+    end
+
+    test "state saved without the issuing backend still resumes", %{path: path} do
+      sid = agent_with_session(path)
+      stop_supervised!(GenAgentServer)
+      for {n, _} <- GenAgent.list(), do: GenAgent.stop(n)
+
+      saved = path |> File.read!() |> JSON.decode!()
+      assert saved["agents"]["a"]["session_backend"] == "fake"
+      {_, saved} = pop_in(saved, ["agents", "a", "session_backend"])
+      File.write!(path, JSON.encode!(saved))
+
+      boot(path, backends: @two_backends)
+
+      assert {:ok, %{"session_id" => ^sid}} = GenAgentServer.get_agent("a")
+      {:ok, job} = GenAgentServer.ask("a", "again")
+      assert text(job) =~ "first=on-fake"
+      saved = path |> File.read!() |> JSON.decode!()
+      assert saved["agents"]["a"]["session_backend"] == "fake"
     end
   end
 

@@ -11,6 +11,7 @@ defmodule GenAgentServer.Agent do
      %{
        agent: Keyword.fetch!(opts, :agent_name),
        manager: Keyword.fetch!(opts, :manager),
+       backend: Keyword.fetch!(opts, :backend_name),
        turns: 0
      }}
   end
@@ -18,7 +19,7 @@ defmodule GenAgentServer.Agent do
   @impl true
   def handle_response(_ref, response, s) do
     if is_binary(response.session_id),
-      do: send(s.manager, {:session, s.agent, response.session_id})
+      do: send(s.manager, {:session, s.agent, s.backend, response.session_id})
 
     {:noreply, %{s | turns: s.turns + 1}}
   end

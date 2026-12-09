@@ -65,6 +65,13 @@ values come back as precise errors. Keys the runner manages itself (for
 example `resume`) are reserved. Switching an agent's backend starts a new
 session.
 
+A persona can set `"extends"` to another persona's name. The chain (at most 8)
+merges root-first into the `persona.options` layer, and `"backend"` and
+`"description"` are inherited unless the child sets them. A persona that others
+extend cannot be deleted, and a change that would make one of them invalid is
+rejected. A session is only resumed on the backend that issued it, so an agent
+whose persona chain changes backend starts fresh at its next launch.
+
 ### Backends and resume
 
 The `claude` and `codex` backends are registered when their packages are

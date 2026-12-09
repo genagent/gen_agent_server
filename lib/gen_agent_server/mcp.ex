@@ -86,7 +86,12 @@ if Code.ensure_loaded?(Snodo.Server) do
            "personas" =>
              for(
                {n, p} <- Enum.sort(personas),
-               do: %{"name" => n, "backend" => p["backend"], "description" => p["description"]}
+               do: %{
+                 "name" => n,
+                 "extends" => p["extends"],
+                 "backend" => p["backend"],
+                 "description" => p["description"]
+               }
              )
          }}
       end
@@ -117,6 +122,11 @@ if Code.ensure_loaded?(Snodo.Server) do
 
       argument("backend", :string, description: "claude, codex, ... (default: the base backend).")
 
+      argument("extends", :string,
+        description:
+          "Parent persona to inherit from. Options merge over the parent's (null unsets); backend and description are inherited unless set."
+      )
+
       argument(
         "options",
         %{
@@ -131,13 +141,16 @@ if Code.ensure_loaded?(Snodo.Server) do
       def call(%{"persona" => p} = a, _ctx),
         do:
           GenAgentServer.MCP.Helpers.reply(
-            GenAgentServer.put_persona(p, Map.take(a, ["description", "backend", "options"]),
+            GenAgentServer.put_persona(
+              p,
+              Map.take(a, ["description", "backend", "options", "extends"]),
               server: GenAgentServer.MCP.instance()
             )
           )
     end
 
-    tool "persona_delete", description: "Delete a persona no agent uses." do
+    tool "persona_delete",
+      description: "Delete a persona no agent uses and no persona extends." do
       argument("persona", :string, required: true)
       @impl true
       def call(%{"persona" => p}, _ctx),
@@ -412,6 +425,10 @@ if Code.ensure_loaded?(Snodo.Server) do
 
     defp describe({:unknown_backend, b, known}),
       do: "unknown backend #{inspect(b)}; available: #{Enum.join(known, ", ")}"
+
+    defp describe({:invalid_descendant, name, reason}),
+      do:
+        "this change would break persona #{inspect(name)}, which extends it: #{describe(reason)}"
 
     defp describe(reason), do: inspect(reason)
   end

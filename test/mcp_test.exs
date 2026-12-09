@@ -80,6 +80,14 @@ defmodule GenAgentServer.MCPTest do
     assert msg =~ "unknown_agent"
   end
 
+  test "persona_put accepts extends and persona_list shows it", %{c: c} do
+    assert {false, _} =
+             call(c, "persona_put", %{"persona" => "kid", "extends" => "tagger", "options" => %{}})
+
+    assert {false, %{"personas" => [%{"name" => "kid", "extends" => "tagger"}, _]}} =
+             call(c, "persona_list", %{})
+  end
+
   # snodo's basic validator does not enforce "maximum"; the server clamps waits to 600s.
   test "out-of-range waits are clamped, not honoured", %{c: c} do
     assert {false, %{"job" => %{"status" => "completed"}}} =
