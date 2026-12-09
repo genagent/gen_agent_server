@@ -86,12 +86,28 @@ anything else. Jobs are not persisted.
 `GenAgentServer.usage()` returns in-memory totals under `"agents"`, `"personas"`,
 `"backends"`, and `"total"`. Pass any combination of `agent:`, `persona:`, and
 `backend:` to filter all four sections. Jobs without a persona contribute to
-the other sections. Each total includes a `"jobs"` map of terminal status
-counts, `"turns"` for settled jobs that streamed events or completed,
-`"input_tokens"`, `"output_tokens"`, `"cached_input_tokens"`,
-`"cache_write_input_tokens"`, and `"cost_usd"`. Token and cost totals sum
-values reported by the backend. Job results include reported usage and cost.
-Totals are per runner instance, survive job expiry, and reset on runner restart.
+the other sections. Ephemeral `run` jobs contribute to persona, backend, and
+overall totals. Totals are per runner instance, survive job expiry and Manager
+restarts, and reset on runner restart.
+
+Each total includes a `"jobs"` map of terminal status counts and a `"turns"`
+count of settled jobs that streamed at least one event or completed. Turns
+started by `notify` or `agent_notify` are excluded. Jobs that fail or are
+interrupted before emitting an event can therefore count as jobs while adding
+zero turns.
+
+Token totals include `"input_tokens"`, `"output_tokens"`,
+`"cached_input_tokens"`, and `"cache_write_input_tokens"`. Input token counts
+follow each backend's definition. Codex and OpenAI include cached input tokens,
+while Claude and Anthropic exclude them. Mixed-backend input totals sum the
+reported values. Codex reports deltas from its last completed turn. The first
+completed turn after a resume can lack usage, and a later successful job can
+include usage from an earlier failed or interrupted turn.
+
+`"cost_usd"` sums reported costs and is `nil` (JSON `null`) when no matching
+job reported a cost. Every terminal job exposes top-level `"usage"` and
+`"cost_usd"`, with `nil` for unavailable values. Only completed jobs have a
+`"result"`, which also carries usage and any reported cost.
 
 The Jobs process emits `[:gen_agent_server, :job, :submitted]` on submission,
 `[:gen_agent_server, :job, :started]` on the first stream event, and

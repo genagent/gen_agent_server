@@ -75,8 +75,8 @@ defmodule GenAgentServer do
     manager = manager(name)
 
     children = [
-      {GenAgentServer.Manager, Keyword.put(opts, :name, manager)},
       {GenAgentServer.Usage, name: usage_server(name)},
+      {GenAgentServer.Manager, Keyword.put(opts, :name, manager)},
       {GenAgentServer.Jobs,
        Keyword.merge(Keyword.take(opts, [:job_ttl_ms, :max_jobs]),
          name: jobs(name),

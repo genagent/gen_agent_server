@@ -11,7 +11,7 @@ defmodule GenAgentServer.Usage do
   @empty Map.merge(Map.new(Map.keys(@metrics), &{&1, 0}), %{
            "jobs" => %{},
            "turns" => 0,
-           "cost_usd" => 0
+           "cost_usd" => nil
          })
 
   def start_link(opts),
@@ -26,8 +26,9 @@ defmodule GenAgentServer.Usage do
 
   @impl true
   def handle_call({:record, job}, _from, table) do
-    key = {job["agent"], job["persona"], job["backend"]}
-    usage = get_in(job, ["result", "usage"]) || %{}
+    agent = unless job["ephemeral"], do: job["agent"]
+    key = {agent, job["persona"], job["backend"]}
+    usage = job["usage"] || %{}
 
     counts =
       Map.new(@metrics, fn {field, aliases} ->
@@ -36,7 +37,7 @@ defmodule GenAgentServer.Usage do
       |> Map.merge(%{
         "jobs" => %{job["status"] => 1},
         "turns" => if(job["started_at"] || job["status"] == "completed", do: 1, else: 0),
-        "cost_usd" => numeric(get_in(job, ["result", "cost_usd"])) || 0
+        "cost_usd" => job["cost_usd"]
       })
 
     previous =
@@ -76,6 +77,8 @@ defmodule GenAgentServer.Usage do
   defp add(left, right) do
     Map.merge(left, right, fn
       "jobs", a, b -> Map.merge(a, b, fn _status, x, y -> x + y end)
+      "cost_usd", nil, b -> b
+      "cost_usd", a, nil -> a
       _metric, a, b -> a + b
     end)
   end

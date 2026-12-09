@@ -351,7 +351,9 @@ if Code.ensure_loaded?(Snodo.Server) do
       end
     end
 
-    tool "usage", description: "In-memory usage totals by agent, persona, and backend." do
+    tool "usage",
+      description:
+        "In-memory totals for settled jobs by agent, persona, and backend. Notify turns are excluded. Turns count jobs that streamed an event or completed, so early failures and interruptions can count only as jobs. Codex can omit usage on the first completed turn after resume and include usage from failed or interrupted turns in a later successful job." do
       argument("agent", :string)
       argument("persona", :string)
       argument("backend", :string)

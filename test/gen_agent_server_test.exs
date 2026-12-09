@@ -196,6 +196,92 @@ defmodule GenAgentServerTest do
                GenAgentServer.usage(agent: "a", backend: "other")
     end
 
+    test "a struct error settles without restarting Jobs", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      jobs = Process.whereis(GenAgentServer.Jobs)
+
+      assert {:ok,
+              %{
+                "status" => "failed",
+                "result" => nil,
+                "usage" => %{"input_tokens" => 1},
+                "cost_usd" => nil,
+                "error" => error
+              }} = GenAgentServer.ask("a", "struct-error")
+
+      assert error =~ "fake struct error"
+      assert Process.whereis(GenAgentServer.Jobs) == jobs
+      assert GenAgentServer.usage()["total"]["cost_usd"] == nil
+      assert {:ok, %{"status" => "completed"}} = GenAgentServer.ask("a", "hi")
+    end
+
+    test "failed jobs report Claude-shaped cache usage and cost without a result", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+
+      assert {:ok,
+              %{
+                "status" => "failed",
+                "result" => nil,
+                "cost_usd" => 0.125,
+                "usage" => %{
+                  "input_tokens" => 1,
+                  "output_tokens" => 2,
+                  "cache_read_input_tokens" => 3,
+                  "cache_creation_input_tokens" => 4
+                }
+              }} = GenAgentServer.ask("a", "priced-failure")
+
+      assert %{
+               "jobs" => %{"failed" => 1},
+               "cached_input_tokens" => 3,
+               "cache_write_input_tokens" => 4,
+               "cost_usd" => 0.125
+             } = GenAgentServer.usage()["total"]
+    end
+
+    test "ephemeral jobs contribute without creating per-agent totals", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.put_persona("p", %{})
+
+      for _ <- 1..2 do
+        {:ok, id} = GenAgentServer.run("hi", persona: "p")
+        assert {:ok, %{"agent" => agent, "status" => "completed"}} = GenAgentServer.await(id)
+        assert %{"turns" => 0} = GenAgentServer.usage(agent: agent)["total"]
+      end
+
+      assert %{
+               "agents" => %{},
+               "personas" => %{"p" => totals},
+               "backends" => %{"fake" => totals},
+               "total" => totals
+             } = GenAgentServer.usage()
+
+      assert %{"jobs" => %{"completed" => 2}, "cost_usd" => nil} = totals
+    end
+
+    test "totals survive a Manager crash", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      assert {:ok, %{"status" => "completed"}} = GenAgentServer.ask("a", "priced")
+      :ok = GenAgentServer.stop_agent("a")
+      totals = GenAgentServer.usage()
+      manager = Process.whereis(GenAgentServer.Manager)
+      jobs = Process.whereis(GenAgentServer.Jobs)
+      monitor = Process.monitor(jobs)
+
+      Process.exit(manager, :kill)
+      assert_receive {:DOWN, ^monitor, :process, ^jobs, :shutdown}, 2_000
+
+      assert Enum.any?(Supervisor.which_children(GenAgentServer), fn
+               {GenAgentServer.Manager, pid, :worker, _} -> is_pid(pid) and pid != manager
+               _ -> false
+             end)
+
+      assert GenAgentServer.usage() == totals
+    end
+
     test "jobs emit lifecycle telemetry from Jobs and return reported cost", %{path: path} do
       boot(path)
       {:ok, _} = GenAgentServer.put_persona("p", %{})
@@ -213,10 +299,20 @@ defmodule GenAgentServerTest do
 
       assert {:ok, id} = GenAgentServer.run("priced", persona: "p")
 
-      assert {:ok, %{"agent" => agent, "result" => %{"usage" => usage, "cost_usd" => 0.125}}} =
-               GenAgentServer.await(id, 5_000)
+      assert {:ok,
+              %{
+                "agent" => agent,
+                "usage" => usage,
+                "cost_usd" => 0.125,
+                "result" => %{"usage" => usage, "cost_usd" => 0.125}
+              }} = GenAgentServer.await(id, 5_000)
 
-      assert %{"input_tokens" => 1, "output_tokens" => 2} = usage
+      assert %{
+               "input_tokens" => 1,
+               "output_tokens" => 2,
+               "cache_read_input_tokens" => 3,
+               "cache_creation_input_tokens" => 4
+             } = usage
 
       for {event, status} <- Enum.zip(events, ["queued", "running", "completed"]) do
         assert_receive {^jobs, ^event, measurements,
@@ -333,6 +429,7 @@ defmodule GenAgentServerTest do
       Process.exit(GenAgent.whereis("a"), :kill)
       assert {:ok, %{"status" => "failed", "error" => err}} = GenAgentServer.await(id, 2_000)
       assert err =~ "agent_down"
+      assert %{"jobs" => %{"failed" => 1}, "turns" => 0} = GenAgentServer.usage()["total"]
     end
   end
 end

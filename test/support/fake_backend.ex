@@ -74,18 +74,33 @@ defmodule GenAgentServer.FakeBackend do
             usage = %{input_tokens: 1, output_tokens: 2}
             result = %{text: text, session_id: sid}
 
-            {usage, result} =
-              if prompt == "priced" do
-                {Map.merge(usage, %{cache_read_input_tokens: 3, cache_creation_input_tokens: 4}),
-                 Map.put(result, :cost_usd, 0.125)}
-              else
-                {usage, result}
-              end
+            raw = %{
+              "usage" => %{
+                "input_tokens" => 1,
+                "output_tokens" => 2,
+                "cache_read_input_tokens" => 3,
+                "cache_creation_input_tokens" => 4
+              }
+            }
 
             terminal =
-              if prompt == "fail",
-                do: Event.new(:error, %{reason: :fake_failure}),
-                else: Event.new(:result, result)
+              case prompt do
+                "fail" ->
+                  Event.new(:error, %{reason: :fake_failure})
+
+                "struct-error" ->
+                  Event.new(:error, %{reason: %RuntimeError{message: "fake struct error"}})
+
+                "priced-failure" ->
+                  reason = GenAgent.Backend.Error.normalize(:claude, %{cost_usd: 0.125})
+                  Event.new(:error, %{reason: reason, data: raw})
+
+                "priced" ->
+                  Event.new(:result, Map.merge(result, %{cost_usd: 0.125, raw: raw}))
+
+                _ ->
+                  Event.new(:result, result)
+              end
 
             {tools ++
                [

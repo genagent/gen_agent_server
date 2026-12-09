@@ -67,10 +67,21 @@ defmodule GenAgentServer.Jobs do
           "finished_at" => nil,
           "progress" => %{"events" => 0, "tool_calls" => 0, "last_activity" => nil},
           "result" => nil,
+          "usage" => nil,
+          "cost_usd" => nil,
           "error" => nil
         }
 
-        priv = %{ref: ref, pid: pid, mon: mon, submitted: submitted, usage: nil, cost_usd: nil}
+        priv = %{
+          ref: ref,
+          pid: pid,
+          mon: mon,
+          submitted: submitted,
+          usage: nil,
+          cost_usd: nil,
+          raw_cache: %{}
+        }
+
         :ets.insert(s.table, {id, job, priv})
         emit(:submitted, job, %{system_time: System.system_time()})
 
@@ -228,14 +239,33 @@ defmodule GenAgentServer.Jobs do
     do: %{priv | usage: jsonable(data), cost_usd: cost_usd(data) || priv.cost_usd}
 
   defp capture_usage(priv, %{kind: :result, data: data}),
-    do: %{priv | cost_usd: cost_usd(data) || priv.cost_usd}
+    do: capture_terminal(priv, data, Map.get(data, :raw))
 
-  defp capture_usage(priv, %{kind: :error, data: %{reason: reason}}),
-    do: %{priv | cost_usd: cost_usd(reason) || priv.cost_usd}
+  defp capture_usage(priv, %{kind: :error, data: %{reason: reason} = data}),
+    do: capture_terminal(priv, reason, Map.get(data, :data))
 
   defp capture_usage(priv, _event), do: priv
 
+  # Claude keeps its cache counters in the raw terminal usage.
+  defp capture_terminal(priv, data, raw) do
+    cache =
+      case raw do
+        %{"usage" => %{} = usage} ->
+          for key <- ["cache_read_input_tokens", "cache_creation_input_tokens"],
+              value = Map.get(usage, key),
+              is_integer(value) and value >= 0,
+              into: %{},
+              do: {key, value}
+
+        _ ->
+          %{}
+      end
+
+    %{priv | cost_usd: cost_usd(data) || priv.cost_usd, raw_cache: cache}
+  end
+
   defp cost_usd(%GenAgent.Backend.Error{raw: raw}), do: cost_usd(raw)
+  defp cost_usd(%_{}), do: nil
 
   defp cost_usd(data) when is_map(data) do
     cost = data[:cost_usd] || data["cost_usd"]
@@ -308,29 +338,34 @@ defmodule GenAgentServer.Jobs do
     [{_, job, priv}] = :ets.lookup(s.table, id)
 
     usage = get_in(result, ["usage"]) || priv.usage
+
+    usage =
+      case priv.raw_cache do
+        cache when map_size(cache) == 0 -> usage
+        cache -> Map.merge(cache, usage || %{})
+      end
+
     cost = priv.cost_usd || cost_usd(usage)
 
     result =
-      cond do
-        is_map(result) -> Map.put(result, "usage", usage)
-        usage -> %{"usage" => usage}
-        cost -> %{}
-        true -> nil
+      if result do
+        result = Map.put(result, "usage", usage)
+        if cost, do: Map.put(result, "cost_usd", cost), else: result
       end
-
-    result = if cost, do: Map.put(result, "cost_usd", cost), else: result
 
     job = %{
       job
       | "status" => status,
         "result" => result,
+        "usage" => usage,
+        "cost_usd" => cost,
         "finished_at" => now(),
         "error" => error && if(is_binary(error), do: error, else: inspect(error))
     }
 
     measurements =
       for field <- [:input_tokens, :output_tokens],
-          value = get_in(result, ["usage", Atom.to_string(field)]),
+          value = get_in(usage, [Atom.to_string(field)]),
           is_number(value),
           into: %{duration_ms: elapsed_ms(priv.submitted)},
           do: {field, value}
