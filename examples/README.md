@@ -8,7 +8,7 @@ four personas to the bundled ones:
 | Persona | Backend | Role |
 |---|---|---|
 | `claude-impl` | Claude | Edits code, runs `mix`, commits on its branch (accept-edits, $3 cap, 30-minute turns) |
-| `claude-review` | Claude | Reads code and diffs, runs tests, never edits |
+| `claude-review` | Claude | Reads code and diffs and runs `mix test`; no edit tools |
 | `codex-impl` | Codex | Edits and runs commands (workspace-write sandbox, 30-minute turns) |
 | `codex-review` | Codex | Reads code and diffs (read-only sandbox) |
 
@@ -38,15 +38,20 @@ management needs the admin token.
    bin/gas job_wait '{"job_id":"job_...","wait_seconds":600}'
    ```
 
-   `wait_seconds` is at most 600. Call `job_wait` again until the job's
-   status is final.
+   Use the `job.id` from the `submit` response. `wait_seconds` is at most
+   600, so call `job_wait` again until the job's status is final.
 
 2. Review with the other family, on a detached worktree of the implementer's
-   commit so the review can't touch the branch:
+   commit, so the review never runs in the implementer's checkout.
+   `codex-review`'s read-only sandbox is what keeps it from writing; with the
+   `danger-full-access` fallback below, only the prompt does.
 
    ```sh
    bin/gas run '{"persona":"codex-review","prompt":"Review git diff origin/main...HEAD in /abs/path/to/review-worktree. Report real defects with file:line and a failing scenario.","options":{"working_dir":"/abs/path/to/review-worktree"},"wait_seconds":600}'
    ```
+
+   If the job isn't final after 600 seconds, `job_wait` on its id as in
+   step 1.
 
 3. Send the findings back to the same implementer with `submit`. It keeps its
    conversation, so it can fix them with the context it already has. Repeat

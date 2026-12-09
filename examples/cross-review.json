@@ -149,7 +149,7 @@
     },
     "claude-review": {
       "backend": "claude",
-      "description": "Claude reviewer: reads code and diffs, runs tests, never edits.",
+      "description": "Claude reviewer: reads code and diffs and runs mix test; no edit tools.",
       "options": {
         "allowed_tools": [
           "Read",
