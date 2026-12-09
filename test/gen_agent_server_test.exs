@@ -625,7 +625,7 @@ defmodule GenAgentServerTest do
       {:ok, ok} = GenAgentServer.ask("a", "hello", timeout: 2_000)
       assert ok["status"] == "completed"
       sid = ok["result"]["session_id"]
-      Process.sleep(50)
+      assert {:ok, %{"session_id" => ^sid}} = GenAgentServer.get_agent("a")
       assert saved_session(path, "a") == sid
 
       {:ok, job} = GenAgentServer.ask("a", "session-missing", timeout: 2_000)
@@ -706,7 +706,7 @@ defmodule GenAgentServerTest do
       {:ok, _} = GenAgentServer.start_agent("a")
       {:ok, ok} = GenAgentServer.ask("a", "hello", timeout: 2_000)
       sid = ok["result"]["session_id"]
-      Process.sleep(50)
+      assert {:ok, %{"session_id" => ^sid}} = GenAgentServer.get_agent("a")
       assert saved_session(path, "a") == sid
       manager = Process.whereis(GenAgentServer.Manager)
 
@@ -744,7 +744,8 @@ defmodule GenAgentServerTest do
       {:ok, _} = GenAgentServer.start_agent("a", start_opts)
       {:ok, ok} = GenAgentServer.ask("a", "hello", timeout: 2_000)
       sid = ok["result"]["session_id"]
-      Process.sleep(50)
+      # The manager finishes its synchronous save before answering this read.
+      assert {:ok, %{"session_id" => ^sid}} = GenAgentServer.get_agent("a")
       assert saved_session(path, "a") == sid
 
       manager = Process.whereis(GenAgentServer.Manager)
