@@ -447,7 +447,8 @@ defmodule GenAgentServerTest do
       # A late report from the old backend does not replace the new session.
       Process.sleep(50)
       {:ok, %{"session_id" => new}} = GenAgentServer.get_agent("a")
-      send(Process.whereis(GenAgentServer.Manager), {:session, "a", "fake", old})
+      send(Process.whereis(GenAgentServer.Manager), {:session, "a", "fake", launch_ref("a"), old})
+      _ = GenAgentServer.list_agents()
       assert {:ok, %{"session_id" => ^new}} = GenAgentServer.get_agent("a")
     end
 
@@ -466,7 +467,7 @@ defmodule GenAgentServerTest do
       assert_fresh_on_fake2()
     end
 
-    test "an unresumable stored session starts fresh with a warning", %{path: path} do
+    test "a resume rejected at startup for another reason is surfaced, not masked", %{path: path} do
       agent_with_session(path)
       stop_supervised!(GenAgentServer)
       for {n, _} <- GenAgent.list(), do: GenAgent.stop(n)
@@ -475,14 +476,45 @@ defmodule GenAgentServerTest do
       saved = put_in(saved, ["agents", "a", "session_id"], "lost-123")
       File.write!(path, JSON.encode!(saved))
 
-      log =
-        ExUnit.CaptureLog.capture_log(fn ->
-          boot(path, backends: @two_backends)
-          {:ok, job} = GenAgentServer.ask("a", "hello")
-          assert text(job) =~ "history=0"
-        end)
+      ExUnit.CaptureLog.capture_log(fn -> boot(path, backends: @two_backends) end)
 
-      assert log =~ "could not resume session"
+      assert {:ok, %{"status" => "invalid", "reason" => "session_not_found"}} =
+               GenAgentServer.get_agent("a")
+
+      # The definition keeps its session id for the operator to repair.
+      assert saved_session(path, "a") == "lost-123"
+    end
+
+    for bad <- ["", 123, ["x"]] do
+      test "an invalid stored session id #{inspect(bad)} is cleared and persisted", %{path: path} do
+        bad = unquote(Macro.escape(bad))
+        agents = %{"a" => %{"session_id" => bad}}
+
+        log =
+          ExUnit.CaptureLog.capture_log(fn ->
+            boot(path, agents: agents)
+
+            assert {:ok, %{"state" => "idle", "has_session" => false}} =
+                     GenAgentServer.get_agent("a")
+          end)
+
+        assert log =~ "invalid stored session id"
+        assert saved_session(path, "a") == nil
+      end
+    end
+
+    test "a session the backend no longer has fails the job with its message", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, job} = GenAgentServer.ask("a", "cli-exit", timeout: 2_000)
+      assert job["status"] == "failed"
+      assert job["error"] =~ "no rollout found for thread id t-1"
+      # The server does not classify CLI messages (see Backends.resume_target_missing?/1).
+      refute GenAgentServer.Backends.resume_target_missing?({:cli_exit, "no rollout found"})
+
+      # Recovery: drop the stored session.
+      assert {:ok, %{"has_session" => false}} =
+               GenAgentServer.update_agent("a", %{"reset_session" => true})
     end
 
     test "a backend without resume support starts fresh with a warning", %{path: path} do
@@ -497,11 +529,114 @@ defmodule GenAgentServerTest do
       log =
         ExUnit.CaptureLog.capture_log(fn ->
           boot(path, backends: backends, agents: agents)
+
+          # The rejected id is cleared and persisted before any new session exists.
+          assert {:ok, %{"has_session" => false}} = GenAgentServer.get_agent("a")
+          assert saved_session(path, "a") == nil
+
           {:ok, job} = GenAgentServer.ask("a", "hello")
           assert text(job) =~ "history=0"
         end)
 
       assert log =~ "could not resume session"
+    end
+
+    test "a late report from a superseded launch cannot undo a reset", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a", options: %{"watchdog_ms" => 5_000})
+      old_launch = launch_ref("a")
+
+      # A turn is running and has already reported its session id.
+      task = Task.async(fn -> GenAgentServer.ask("a", "session-slow:3000", timeout: 10_000) end)
+      Process.sleep(200)
+      assert sid = session_of("a")
+
+      assert {:ok, %{"has_session" => false}} =
+               GenAgentServer.update_agent("a", %{"reset_session" => true, "force" => true})
+
+      refute launch_ref("a") == old_launch
+
+      # The old task's report was already queued behind the reset.
+      send(
+        Process.whereis(GenAgentServer.Manager),
+        {:session, "a", "fake", old_launch, sid}
+      )
+
+      send(
+        Process.whereis(GenAgentServer.Manager),
+        {:session, "a", "fake", old_launch, "late-other"}
+      )
+
+      assert {:ok, %{"has_session" => false}} = GenAgentServer.get_agent("a")
+      assert session_of("a") == nil
+      assert saved_session(path, "a") == nil
+      Task.shutdown(task, :brutal_kill)
+
+      # The new launch's own reports are accepted.
+      {:ok, _} = GenAgentServer.ask("a", "after-reset")
+      Process.sleep(50)
+      assert session_of("a")
+    end
+
+    test "stop and recreate ignores reports from the earlier agent", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      old_launch = launch_ref("a")
+      :ok = GenAgentServer.stop_agent("a")
+      {:ok, _} = GenAgentServer.start_agent("a")
+
+      send(Process.whereis(GenAgentServer.Manager), {:session, "a", "fake", old_launch, "old"})
+      assert session_of("a") == nil
+    end
+
+    test "dropped internal options and quarantine repair", %{path: path} do
+      File.write!(
+        path,
+        JSON.encode!(%{
+          "personas" => %{"p" => %{"options" => %{"legacy_flag" => false, "persona_tag" => "P"}}},
+          "agents" => %{
+            "legacy" => %{"persona" => "p", "options" => %{"legacy_flag" => false}},
+            "broken" => %{"options" => %{"frob" => 1}}
+          }
+        })
+      )
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          boot(path)
+          GenAgentServer.list_agents()
+        end)
+
+      assert log =~ ~s(dropped internal option "legacy_flag" from "agent legacy")
+      assert log =~ ~s(dropped internal option "legacy_flag" from "persona p")
+
+      assert {:ok, %{"state" => "idle"}} = GenAgentServer.get_agent("legacy")
+      assert {:ok, %{"status" => "invalid"}} = GenAgentServer.get_agent("broken")
+
+      saved = path |> File.read!() |> JSON.decode!()
+      assert saved["agents"]["legacy"]["options"] == %{}
+      assert saved["personas"]["p"]["options"] == %{"persona_tag" => "P"}
+
+      # A repair that is still invalid leaves it quarantined.
+      assert {:error, {:unknown_option, "frob"}} =
+               GenAgentServer.update_agent("broken", %{"options" => %{"other" => 1}})
+
+      assert {:ok, %{"status" => "invalid"}} = GenAgentServer.get_agent("broken")
+
+      # A valid repair reactivates it.
+      assert {:ok, %{"name" => "broken"}} =
+               GenAgentServer.update_agent("broken", %{
+                 "replace_options" => true,
+                 "options" => %{"persona_tag" => "fixed"}
+               })
+
+      assert {:ok, %{"state" => state}} = GenAgentServer.get_agent("broken")
+      assert state in ["idle", "running"]
+      {:ok, job} = GenAgentServer.ask("broken", "hi")
+      assert text(job) =~ "[fixed]"
+
+      saved = path |> File.read!() |> JSON.decode!()
+      assert saved["agents"]["broken"]["options"] == %{"persona_tag" => "fixed"}
     end
 
     test "state saved without the issuing backend still resumes", %{path: path} do
@@ -844,6 +979,8 @@ defmodule GenAgentServerTest do
   end
 
   describe "early session ids" do
+    defp launch_ref(name), do: :sys.get_state(GenAgentServer.Manager).launches[name]
+
     defp session_of(name), do: elem(GenAgentServer.get_agent(name), 1)["session_id"]
 
     defp saved_session(path, name),

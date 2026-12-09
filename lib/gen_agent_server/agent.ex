@@ -2,7 +2,9 @@ defmodule GenAgentServer.Agent do
   @moduledoc false
   # GenAgent callback module for every managed agent. Behaviour lives in the
   # persona's backend options; this module only reports session ids so the
-  # manager can persist them, and turns notify events into turns.
+  # manager can persist them, and turns notify events into turns. Every report
+  # carries the launch token of this process, so the manager can ignore a late
+  # report from an agent it has since replaced.
   use GenAgent
 
   @impl true
@@ -12,15 +14,14 @@ defmodule GenAgentServer.Agent do
        agent: Keyword.fetch!(opts, :agent_name),
        manager: Keyword.fetch!(opts, :manager),
        backend: Keyword.fetch!(opts, :backend_name),
+       launch: Keyword.fetch!(opts, :launch),
        turns: 0
      }}
   end
 
   @impl true
   def handle_response(_ref, response, s) do
-    if is_binary(response.session_id),
-      do: send(s.manager, {:session, s.agent, s.backend, response.session_id})
-
+    if is_binary(response.session_id), do: report(s, response.session_id)
     {:noreply, %{s | turns: s.turns + 1}}
   end
 
@@ -31,11 +32,13 @@ defmodule GenAgentServer.Agent do
   @impl true
   def handle_stream_event(%GenAgent.Event{kind: :session, data: %{session_id: sid}}, s)
       when is_binary(sid) and sid != "" do
-    send(s.manager, {:session, s.agent, s.backend, sid})
+    report(s, sid)
     s
   end
 
   def handle_stream_event(_event, s), do: s
+
+  defp report(s, sid), do: send(s.manager, {:session, s.agent, s.backend, s.launch, sid})
 
   @impl true
   def handle_event(event, s) when is_binary(event),

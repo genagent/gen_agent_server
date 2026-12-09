@@ -17,6 +17,7 @@ defmodule GenAgentServer.FakeBackend do
       persona_tag: %{type: :string},
       delay_ms: %{type: :integer},
       mode: %{type: :atom, values: [:normal, :loud], doc: "text casing"},
+      legacy_flag: %{type: :boolean, internal: true, doc: "managed by the backend"},
       env: %{type: :map, sensitive: true}
     ]
   end
@@ -119,6 +120,13 @@ defmodule GenAgentServer.FakeBackend do
 
                 "struct-error" ->
                   Event.new(:error, %{reason: %RuntimeError{message: "fake struct error"}})
+
+                "cli-exit" ->
+                  Event.new(:error, %{
+                    reason:
+                      {:cli_exit,
+                       "Error: thread/resume failed: no rollout found for thread id t-1"}
+                  })
 
                 "binary-error" ->
                   Event.new(:error, %{reason: "CLI exited unexpectedly"})

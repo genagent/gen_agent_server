@@ -39,6 +39,8 @@ defmodule GenAgentServer.Manager do
       ephemeral: %{},
       pids: %{},
       active_backends: %{},
+      # The launch token of each running agent; see apply_session/6.
+      launches: %{},
       monitors: %{},
       restarts: %{},
       crashed: MapSet.new(),
@@ -56,9 +58,12 @@ defmodule GenAgentServer.Manager do
 
   @impl true
   def handle_continue({:boot, definitions}, s) do
+    s = migrate_personas(s)
+
     s =
       Enum.reduce(definitions, s, fn {name, attrs}, acc ->
         with {:ok, spec} <- normalize_spec(name, attrs),
+             spec = migrate_agent(acc, name, spec),
              {:ok, running, spec} <-
                launch(name, spec, put_in(acc.incarnations[name], random_id(6))) do
           Logger.info(
@@ -161,22 +166,54 @@ defmodule GenAgentServer.Manager do
     end
   end
 
+  # Repair of a quarantined (invalid) definition: apply the changes, validate
+  # and launch. On success the agent is active again; otherwise it stays
+  # quarantined and unchanged. Fixing its persona and sending an empty update
+  # reactivates it the same way.
+  def handle_call({:agent_update, n, changes}, _f, s) when is_map_key(s.quarantined, n) do
+    definition = s.quarantined[n].definition
+
+    definition =
+      if is_map(definition) and not is_map(definition["options"]) and
+           changes["replace_options"] == true,
+         do: Map.put(definition, "options", %{}),
+         else: definition
+
+    with {:ok, spec} <- normalize_spec(n, definition),
+         :ok <- object(changes["options"] || %{}),
+         {:ok, incoming} <- restore_redacted(changes["options"] || %{}, spec["options"]) do
+      new = apply_changes(spec, changes, incoming)
+      new = if changes["reset_session"] == true, do: %{new | "session_id" => nil}, else: new
+
+      case launch(n, new, put_in(s.incarnations[n], random_id(6))) do
+        {:ok, s, new} ->
+          s = %{s | quarantined: Map.delete(s.quarantined, n)}
+          s = put_in(s.agents[n], new)
+          reply = save(s, {:ok, describe(s, n, new)})
+
+          Logger.info(
+            "gen_agent_server: repaired and reactivated #{GenAgentServer.PublicError.log_label(n)}"
+          )
+
+          {:reply, reply, notify(s, n)}
+
+        {:error, _} = e ->
+          {:reply, e, s}
+      end
+    else
+      e -> {:reply, e, s}
+    end
+  end
+
   def handle_call({:agent_update, n, changes}, _f, s) do
+    # Commit any session id the running agent has already reported.
+    s = drain_sessions(s, n)
+
     with {:ok, spec} <- fetch_spec(s, n),
          :ok <- object(changes["options"] || %{}),
          {:ok, incoming} <- restore_redacted(changes["options"] || %{}, spec["options"]),
          :ok <- idle_or_forced(s, n, changes["force"]) do
-      opts =
-        if changes["replace_options"],
-          do: incoming,
-          else: Map.merge(spec["options"], incoming)
-
-      new = %{
-        spec
-        | "persona" => Map.get(changes, "persona", spec["persona"]),
-          "backend" => Map.get(changes, "backend", spec["backend"]),
-          "options" => opts
-      }
+      new = apply_changes(spec, changes, incoming)
 
       # `launch` drops a session issued by another backend. An agent that has not
       # launched since backends were recorded gets its current one as the issuer.
@@ -303,17 +340,8 @@ defmodule GenAgentServer.Manager do
 
   # --------------------------------------------------------------- messages
   @impl true
-  def handle_info({:session, n, backend, sid}, s) do
-    # A report still queued from before a backend switch is ignored.
-    case fetch_spec(s, n) do
-      {:ok, %{"session_backend" => ^backend, "session_id" => old} = spec} when old != sid ->
-        s = store_spec(s, n, %{spec | "session_id" => sid})
-        save(s)
-        {:noreply, s}
-
-      _ ->
-        {:noreply, s}
-    end
+  def handle_info({:session, n, backend, launch, sid}, s) do
+    {:noreply, apply_session(s, n, backend, launch, sid, true)}
   end
 
   def handle_info({:DOWN, mon, :process, _pid, reason}, s) do
@@ -343,7 +371,108 @@ defmodule GenAgentServer.Manager do
   def handle_info(_msg, s), do: {:noreply, s}
 
   # ----------------------------------------------------------------- helpers
+  # Options that a backend's schema marks `internal: true` are managed by the
+  # runner or the backend and are not accepted from users. Definitions saved by
+  # an earlier version can still carry one (for example Codex `verbose: false`),
+  # which would now quarantine the agent. On load they are dropped with a
+  # warning that names the owner and key.
+  defp migrate_personas(s) do
+    personas =
+      Map.new(s.personas, fn {name, persona} ->
+        persona =
+          with true <- is_map(persona) and is_map(persona["options"]),
+               {:ok, eff} <- Persona.effective(s.personas, name) do
+            {backend, _} = Persona.resolve(s.base, eff, %{})
+            options = drop_internal(s, "persona #{name}", backend, persona["options"])
+            %{persona | "options" => options}
+          else
+            _ -> persona
+          end
+
+        {name, persona}
+      end)
+
+    %{s | personas: personas}
+  end
+
+  defp migrate_agent(s, name, %{"options" => options} = spec) when is_map(options) do
+    {backend, _} = resolve(s, spec)
+    %{spec | "options" => drop_internal(s, "agent #{name}", backend, options)}
+  end
+
+  defp migrate_agent(_s, _name, spec), do: spec
+
+  defp drop_internal(s, owner, backend, options) do
+    internal =
+      case Map.fetch(s.backends, backend) do
+        {:ok, spec} -> Backends.internal_keys(spec)
+        :error -> []
+      end
+
+    Map.reject(options, fn {key, _value} ->
+      drop? = to_string(key) in internal
+
+      if drop? do
+        Logger.warning(
+          "gen_agent_server: dropped internal option #{GenAgentServer.PublicError.log_label(key)} " <>
+            "from #{GenAgentServer.PublicError.log_label(owner)} (#{GenAgentServer.PublicError.log_label(backend)} manages it itself)"
+        )
+      end
+
+      drop?
+    end)
+  end
+
+  # Session reports carry the launch token of the process that sent them. Only
+  # the current launch of an agent may change its stored session: a report from
+  # a superseded launch (after a reset, update, stop or recreate) is dropped, as
+  # is one issued by another backend.
+  defp apply_session(s, n, backend, launch, sid, save?) do
+    with true <- is_binary(launch) and s.launches[n] == launch,
+         {:ok, %{"session_backend" => ^backend, "session_id" => old} = spec} when old != sid <-
+           fetch_spec(s, n) do
+      s = store_spec(s, n, %{spec | "session_id" => sid})
+      if save?, do: save(s)
+      s
+    else
+      _ -> s
+    end
+  end
+
+  # Reports already in the mailbox from the agent's current launch, applied
+  # before that launch is replaced so its latest session id is not lost. Later
+  # reports carry the old token and are ignored.
+  defp drain_sessions(s, n) do
+    case s.launches[n] do
+      nil ->
+        s
+
+      current ->
+        receive do
+          {:session, ^n, backend, ^current, sid} ->
+            drain_sessions(apply_session(s, n, backend, current, sid, false), n)
+        after
+          0 -> s
+        end
+    end
+  end
+
+  defp apply_changes(spec, changes, incoming) do
+    opts =
+      if changes["replace_options"],
+        do: incoming,
+        else: Map.merge(spec["options"], incoming)
+
+    %{
+      spec
+      | "persona" => Map.get(changes, "persona", spec["persona"]),
+        "backend" => Map.get(changes, "backend", spec["backend"]),
+        "options" => opts
+    }
+  end
+
   defp restart_crashed(n, reason, s) do
+    s = drain_sessions(s, n)
     now = System.monotonic_time(:millisecond)
     recent = Enum.filter(Map.get(s.restarts, n, []), &(now - &1 < @restart_window_ms))
 
@@ -519,33 +648,71 @@ defmodule GenAgentServer.Manager do
     end
   end
 
-  # Starts the agent, resuming `sid` when there is one. A stored session that
-  # cannot be resumed (backend without resume support, or a failed resume) must
-  # not keep the agent from starting: log it and start fresh. The new session
-  # id replaces the stale one when it is reported.
+  # Starts the agent, resuming `sid` when there is one. Returns the session id
+  # the agent actually started with: `nil` after a fallback to a fresh session.
+  #
+  # Only a session that is known to be unusable falls back to a fresh start: a
+  # backend without resume support, or a classified missing session (see
+  # `Backends.resume_target_missing?/1`). Any other startup failure (options,
+  # credentials, executable) is returned as is, not masked by a fresh start.
+  # The bundled CLI adapters accept any id at startup and only discover a
+  # missing session on the first prompt; that failure surfaces as a job error
+  # (recover with agent_update `reset_session: true`).
   defp start_resumed(_n, agent_opts, nil),
-    do: GenAgent.start_agent(GenAgentServer.Agent, agent_opts)
+    do:
+      with(
+        {:ok, pid} <- GenAgent.start_agent(GenAgentServer.Agent, agent_opts),
+        do: {:ok, pid, nil}
+      )
 
   defp start_resumed(n, agent_opts, sid) do
     case GenAgent.start_agent(GenAgentServer.Agent, [{:resume, sid} | agent_opts]) do
-      {:error, {:backend_start_failed, reason}} ->
-        Logger.warning(
-          "gen_agent_server: could not resume session #{GenAgentServer.PublicError.log_label(sid)} " <>
-            "for #{GenAgentServer.PublicError.log_label(n)} " <>
-            "(#{GenAgentServer.PublicError.describe(reason)}); starting a fresh session"
-        )
+      {:ok, pid} ->
+        {:ok, pid, sid}
 
-        GenAgent.start_agent(GenAgentServer.Agent, agent_opts)
+      {:error, {:backend_start_failed, reason}} = error ->
+        if resume_fallback?(reason) do
+          Logger.warning(
+            "gen_agent_server: could not resume session #{GenAgentServer.PublicError.log_label(sid)} " <>
+              "for #{GenAgentServer.PublicError.log_label(n)} " <>
+              "(#{GenAgentServer.PublicError.describe(reason)}); starting a fresh session"
+          )
+
+          with {:ok, pid} <- GenAgent.start_agent(GenAgentServer.Agent, agent_opts),
+               do: {:ok, pid, nil}
+        else
+          error
+        end
 
       other ->
         other
     end
   end
 
-  # Returns the spec as launched, which the caller must store.
+  defp resume_fallback?({:resume_unsupported, _backend}), do: true
+  defp resume_fallback?(reason), do: Backends.resume_target_missing?(reason)
+
+  # Core accepts only nil or a non-empty binary as :resume.
+  defp clean_session(%{"session_id" => sid} = spec, _n) when is_binary(sid) and sid != "",
+    do: spec
+
+  defp clean_session(%{"session_id" => nil} = spec, _n), do: spec
+
+  defp clean_session(spec, n) do
+    Logger.warning(
+      "gen_agent_server: ignoring invalid stored session id for #{GenAgentServer.PublicError.log_label(n)}; starting a fresh session"
+    )
+
+    %{spec | "session_id" => nil}
+  end
+
+  # Returns the spec as launched, which the caller must store and save: its
+  # session id is cleared when the stored one was invalid or unusable.
   defp launch(n, spec, s) do
     with {:ok, {backend, mod, opts, runner}} <- resolve_opts(s, spec) do
-      spec = bind_session(spec, backend)
+      spec = spec |> bind_session(backend) |> clean_session(n)
+      # Unique per launch: session reports from a superseded launch are ignored.
+      launch_ref = random_id(8)
 
       agent_opts =
         runner ++
@@ -555,11 +722,12 @@ defmodule GenAgentServer.Manager do
             backend_opts: opts,
             backend_name: backend,
             agent_name: n,
-            manager: self()
+            manager: self(),
+            launch: launch_ref
           ]
 
       case start_resumed(n, agent_opts, spec["session_id"]) do
-        {:ok, pid} ->
+        {:ok, pid, started_with} ->
           mon = Process.monitor(pid)
 
           {:ok,
@@ -567,9 +735,10 @@ defmodule GenAgentServer.Manager do
              s
              | pids: Map.put(s.pids, n, pid),
                active_backends: Map.put(s.active_backends, n, backend),
+               launches: Map.put(s.launches, n, launch_ref),
                monitors: Map.put(s.monitors, mon, n),
                crashed: MapSet.delete(s.crashed, n)
-           }, spec}
+           }, %{spec | "session_id" => started_with}}
 
         {:error, {:backend_start_failed, r}} ->
           {:error, r}
@@ -583,7 +752,7 @@ defmodule GenAgentServer.Manager do
   defp halt(n, s) do
     case Map.pop(s.pids, n) do
       {nil, _} ->
-        s
+        %{s | launches: Map.delete(s.launches, n)}
 
       {pid, pids} ->
         {mon, _} = Enum.find(s.monitors, {nil, nil}, fn {_m, name} -> name == n end)
@@ -595,6 +764,7 @@ defmodule GenAgentServer.Manager do
           s
           | pids: pids,
             active_backends: Map.delete(s.active_backends, n),
+            launches: Map.delete(s.launches, n),
             monitors: Map.delete(s.monitors, mon)
         }
     end

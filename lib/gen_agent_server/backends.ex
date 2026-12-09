@@ -47,12 +47,25 @@ defmodule GenAgentServer.Backends do
   Router-managed keys, the schema's `internal: true` options, and any
   hand-listed reserved keys.
   """
-  def reserved(spec) do
-    internal =
-      for {key, %{internal: true}} <- schema(spec) || [], do: Atom.to_string(key)
+  def reserved(spec), do: Enum.uniq(["backend" | spec.reserved ++ internal_keys(spec)])
 
-    Enum.uniq(["backend" | spec.reserved ++ internal])
-  end
+  @doc "Option names (strings) the backend's schema marks `internal: true`."
+  def internal_keys(spec),
+    do: for({key, %{internal: true}} <- schema(spec) || [], do: Atom.to_string(key))
+
+  @doc """
+  HOOK for a normalized "resume target not found" backend error.
+
+  gen_agent has no such error yet. The bundled CLI adapters accept any session
+  id at startup and only learn on the first prompt that the conversation is
+  gone; recognising their messages is the adapters' job, so the server does
+  not string-match them. Until core classifies it this always returns `false`,
+  and a missing session surfaces as an ordinary job error, recovered with
+  agent_update `reset_session: true`. When core adds the error, match it here:
+  it then also triggers the fresh-start fallback when launching an agent.
+  """
+  @spec resume_target_missing?(term()) :: boolean()
+  def resume_target_missing?(_reason), do: false
 
   @doc """
   Convert string-keyed JSON options into a backend keyword list. Keys must be
