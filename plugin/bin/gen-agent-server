@@ -18,5 +18,9 @@ export PATH
 [ -d /.sprite/languages/elixir/.mix ] && export MIX_HOME="${MIX_HOME:-/.sprite/languages/elixir/.mix}" HEX_HOME="${HEX_HOME:-/.sprite/languages/elixir/.hex}"
 
 cd "$project"
-mix compile >&2
+# Compile only when sources changed since the last build: saves a full VM boot.
+stamp="_build/${MIX_ENV:-dev}/lib/gen_agent_server/.mix/compile.elixir"
+if [ ! -f "$stamp" ] || [ -n "$(find lib priv mix.exs mix.lock -newer "$stamp" 2>/dev/null | head -1)" ]; then
+  mix compile >&2
+fi
 exec mix gen_agent_server.serve "$@"

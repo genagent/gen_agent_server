@@ -59,13 +59,11 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
     # stdout is the MCP wire in stdio modes: keep Mix and Logger off it.
     if mode in [:stdio, :bridge] do
       Mix.shell(Mix.Shell.Quiet)
-      :logger.update_handler_config(:default, :config, %{type: :standard_error})
+      logs_to_stderr()
     end
 
     Mix.Task.run("app.start")
-
-    if mode in [:stdio, :bridge],
-      do: :logger.update_handler_config(:default, :config, %{type: :standard_error})
+    if mode in [:stdio, :bridge], do: logs_to_stderr()
 
     case mode do
       :bridge ->
@@ -169,6 +167,16 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
   defp loopback?({127, _, _, _}), do: true
   defp loopback?({0, 0, 0, 0, 0, 0, 0, 1}), do: true
   defp loopback?(_), do: false
+
+  # Re-add the default handler with its own module and formatter, changing only
+  # the device. Updating :type in place does not move output off stdout.
+  defp logs_to_stderr do
+    with {:ok, cfg} <- :logger.get_handler_config(:default) do
+      :ok = :logger.remove_handler(:default)
+      cfg = cfg |> Map.drop([:id]) |> Map.put(:config, %{type: :standard_error})
+      :ok = :logger.add_handler(:default, cfg.module, cfg)
+    end
+  end
 
   defp env(k), do: System.get_env(k)
 end

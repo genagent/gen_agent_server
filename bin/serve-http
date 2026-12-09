@@ -1,0 +1,7 @@
+#!/bin/sh
+# Shared, persistent runner for service managers. Loopback + bearer token by default.
+export PATH="/.sprite/languages/elixir/current/bin:$HOME/.local/bin:$PATH"
+[ -d /.sprite/languages/elixir/.mix ] && export MIX_HOME=/.sprite/languages/elixir/.mix HEX_HOME=/.sprite/languages/elixir/.hex
+cd "$(dirname "$0")/.."
+mix compile
+exec mix gen_agent_server.serve --http "$@"

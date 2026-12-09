@@ -1,0 +1,125 @@
+# GenAgentServer
+
+A general agent runner on [GenAgent](https://github.com/genagent/gen_agent).
+Use it as a library inside an Elixir application, run it standalone as an
+MCP server, or install it as a Claude Code plugin so a session can run other
+agents for subagent work.
+
+- **Personas**: named agent definitions. Each is a backend (`claude`, `codex`,
+  or one you register) plus that backend's own options: model, tools,
+  permission mode, sandbox, working directory, MCP servers, budget, and so on.
+- **Agents**: long-lived and named. Each is built from a persona plus
+  overrides, persisted with its backend session id, resumed after a crash or
+  a restart, and updatable in place without losing its conversation.
+- **Jobs**: every prompt is a job with a string id and an explicit lifecycle
+  (`queued → running → completed | failed | cancelled | interrupted`). Reads
+  never consume a result. You can wait on a job with a timeout or cancel it,
+  and finished jobs expire.
+- **`run`**: the subagent primitive. It starts a throwaway agent from a
+  persona, gives it one task, and disposes of it when the job finishes.
+
+## Library
+
+```elixir
+# mix.exs
+{:gen_agent_server, path: "..."},
+{:gen_agent_claude, "~> 0.9"},   # whichever backends you use
+{:gen_agent_codex, "~> 0.8"}
+
+# supervision tree
+{GenAgentServer,
+ store: {GenAgentServer.Store.File, path: "priv/agents.json"},
+ base: %{"backend" => "claude",
+         "options" => %{"working_dir" => "/srv/repo"},
+         "backends" => %{"claude" => %{"model" => "haiku"}}},
+ personas: %{"reader" => %{"options" => %{"tools" => ["Read", "Grep", "Glob"]}}}}
+```
+
+```elixir
+{:ok, _} = GenAgentServer.put_persona("reviewer", %{
+  "backend" => "claude",
+  "options" => %{"model" => "sonnet", "tools" => ["Read", "Grep"], "permission_mode" => "plan"}})
+
+{:ok, "rev"} = GenAgentServer.start_agent("rev", persona: "reviewer")
+{:ok, job} = GenAgentServer.ask("rev", "Review lib/foo.ex")         # submit + await
+job["result"]["text"]
+
+{:ok, id} = GenAgentServer.run("Find dead code in lib/", persona: "reader")   # subagent
+{:ok, job} = GenAgentServer.await(id, 120_000)
+GenAgentServer.cancel(id)
+
+GenAgentServer.update_agent("rev", %{"options" => %{"model" => "opus"}})      # keeps the conversation
+```
+
+### Option layers
+
+```
+base.options  <-  base.backends[backend]  <-  persona.options  <-  agent.options
+```
+
+Later layers win. A `null` value unsets a key set by an earlier layer. Options
+are the backend's own option names. They pass straight through and are
+validated by the backend's `start_session/1` before anything is saved, so
+every option the backend supports is available, and unknown keys or bad
+values come back as precise errors. Keys the runner manages itself (for
+example `resume`) are reserved. Switching an agent's backend starts a new
+session.
+
+### Backends and resume
+
+The `claude` and `codex` backends are registered when their packages are
+installed. Add your own with
+`backends: %{"name" => %{module: Mod, atom_values: ["key"]}}`.
+
+Agents resume through each backend's `resume_session/2`. GenAgent does not
+call that callback itself, so `GenAgentServer.Resumable` wraps each backend
+in a module that does.
+
+### Stores
+
+`GenAgentServer.Store.File` (JSON file, atomic writes, mode 0600) and
+`GenAgentServer.Store.Memory`. Implement `GenAgentServer.Store` to use
+anything else. Jobs are not persisted.
+
+## Standalone MCP server
+
+Requires the optional `:snodo` dependency.
+
+```sh
+mix gen_agent_server.serve                     # stdio, in-memory: one private runner per client
+mix gen_agent_server.serve --http              # 127.0.0.1:4790, persistent state, bearer token
+mix gen_agent_server.serve --connect URL       # stdio bridge to a running HTTP server
+```
+
+HTTP serving binds to loopback and requires a bearer token by default. The
+token file is `~/.config/gen_agent_server/token`, created with mode 0600.
+Binding to anything else is refused without `--allow-remote`, because
+personas can grant agents shell access. See `mix help gen_agent_server.serve`.
+
+Tools: `backends_list`, `options_reference`, `persona_list/get/put/delete`,
+`agent_list/get/start/update/stop/notify`, `run`, `submit`, `job_wait`,
+`job_get`, `job_list`, `job_cancel`.
+
+## Claude Code plugin
+
+`plugin/` is a Claude Code plugin, `gen-agent-runner`. It contains the MCP
+server launcher and an `agent-runner` skill that teaches the session when and
+how to delegate.
+
+```sh
+claude --plugin-dir /path/to/gen_agent_server/plugin              # try it for one session
+claude plugin marketplace add /path/to/gen_agent_server           # or install it
+claude plugin install gen-agent-runner@gen-agent-server
+```
+
+- **Default:** each session gets a private runner whose agents work in the
+  session's directory.
+- **Shared, persistent agents:** run `mix gen_agent_server.serve --http`
+  (as a service), then set `GEN_AGENT_SERVER_URL=http://127.0.0.1:4790/mcp`
+  before starting Claude Code. The launcher then bridges to it.
+
+## Development
+
+```sh
+mix test      # uses a deterministic fake backend; no CLI or API calls
+```

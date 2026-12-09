@@ -5,26 +5,26 @@ defmodule GenAgentServer.MCP.Bridge do
 
   This lets one launcher serve both modes: an MCP client that only speaks
   stdio (or a plugin that wants a fixed command) can attach to a shared,
-  persistent runner. Requests are forwarded concurrently; responses are
-  written to stdout by a single writer, one JSON message per line.
+  persistent runner. The bridge works at the JSON-RPC message level, so it is
+  independent of the protocol version the client negotiates. Requests are
+  forwarded concurrently; responses are written to stdout by a single writer,
+  one JSON message per line.
   """
   require Logger
 
+  alias GenAgentServer.MCP.HTTPPost
+
   @doc "Run until stdin closes. `token` may be nil."
   def run(url, token, opts \\ []) do
-    {:ok, _} = Application.ensure_all_started(:inets)
-    {:ok, _} = Application.ensure_all_started(:ssl)
-    timeout = Keyword.get(opts, :request_timeout, 660_000)
-    state = :ets.new(:bridge_state, [:public, :set])
-    writer = spawn_link(fn -> write_loop() end)
-
-    read_loop(%{
-      url: String.to_charlist(url),
+    ctx = %{
+      url: url,
       token: token,
-      timeout: timeout,
-      state: state,
-      writer: writer
-    })
+      timeout: Keyword.get(opts, :request_timeout, 660_000),
+      state: :ets.new(:bridge_state, [:public, :set]),
+      writer: spawn_link(fn -> write_loop() end)
+    }
+
+    read_loop(ctx)
   end
 
   defp read_loop(ctx) do
@@ -43,46 +43,38 @@ defmodule GenAgentServer.MCP.Bridge do
   end
 
   defp dispatch(ctx, line) do
-    msg = JSON.decode!(line)
-
-    # initialize must settle (it fixes the protocol version) before anything else.
-    if msg["method"] == "initialize",
-      do: forward(ctx, line, msg),
-      else: spawn(fn -> forward(ctx, line, msg) end)
-  rescue
-    _ -> Logger.error("bridge: dropping unparseable line")
+    case JSON.decode(line) do
+      # initialize must settle (it fixes the protocol version) before anything else.
+      {:ok, %{"method" => "initialize"} = msg} -> forward(ctx, line, msg)
+      {:ok, msg} when is_map(msg) -> spawn(fn -> forward(ctx, line, msg) end)
+      _ -> Logger.error("bridge: dropping unparseable line")
+    end
   end
 
   defp forward(ctx, body, msg) do
     headers =
-      [{~c"accept", ~c"application/json, text/event-stream"}] ++
-        header(ctx, :version, ~c"mcp-protocol-version") ++
-        header(ctx, :session, ~c"mcp-session-id") ++
-        if(ctx.token,
-          do: [{~c"authorization", String.to_charlist("Bearer " <> ctx.token)}],
-          else: []
-        )
+      [{"accept", "application/json, text/event-stream"}] ++
+        header(ctx, :version, "mcp-protocol-version") ++
+        header(ctx, :session, "mcp-session-id") ++
+        if(ctx.token, do: [{"authorization", "Bearer " <> ctx.token}], else: [])
 
-    request = {ctx.url, headers, ~c"application/json", body}
-
-    case :httpc.request(:post, request, [timeout: ctx.timeout, connect_timeout: 10_000],
-           body_format: :binary
-         ) do
-      {:ok, {{_, status, _}, resp_headers, resp_body}} ->
+    case HTTPPost.post(ctx.url, headers, body, ctx.timeout) do
+      {:ok, status, resp_headers, resp_body} ->
         remember(ctx, resp_headers, msg, resp_body)
         emit(ctx, status, resp_headers, resp_body, msg)
 
       {:error, reason} ->
-        error_reply(ctx, msg, "gen_agent_server bridge: #{inspect(reason)}")
+        error_reply(ctx, msg, "gen_agent_server bridge: #{inspect(reason)} (#{ctx.url})")
     end
   end
 
-  defp emit(_ctx, status, _h, _body, msg) when status in [202, 204] and not is_map_key(msg, "id"),
-    do: :ok
+  # Notifications get 202/204 and no body: nothing to relay.
+  defp emit(_ctx, status, _headers, _body, msg)
+       when status in [202, 204] and not is_map_key(msg, "id"),
+       do: :ok
 
   defp emit(ctx, status, headers, body, msg) do
-    ctype =
-      headers |> Enum.find_value(~c"", fn {k, v} -> k == ~c"content-type" && v end) |> to_string()
+    ctype = Enum.find_value(headers, "", fn {k, v} -> k == "content-type" && v end)
 
     cond do
       String.starts_with?(ctype, "text/event-stream") ->
@@ -91,42 +83,34 @@ defmodule GenAgentServer.MCP.Bridge do
             do: send(ctx.writer, {:line, d})
 
       body != "" and status < 500 and status != 401 ->
-        send(ctx.writer, {:line, body})
+        send(ctx.writer, {:line, String.trim_trailing(body)})
 
       true ->
-        error_reply(
-          ctx,
-          msg,
-          "gen_agent_server bridge: HTTP #{status}#{if status == 401, do: " (check the token)", else: ""}"
-        )
+        hint = if status == 401, do: " (check GEN_AGENT_SERVER_TOKEN_FILE)", else: ""
+        error_reply(ctx, msg, "gen_agent_server bridge: HTTP #{status}#{hint}")
     end
   end
 
-  defp error_reply(ctx, %{"id" => id}, message),
-    do:
-      send(
-        ctx.writer,
-        {:line,
-         JSON.encode!(%{
-           "jsonrpc" => "2.0",
-           "id" => id,
-           "error" => %{"code" => -32603, "message" => message}
-         })}
-      )
+  defp error_reply(ctx, %{"id" => id}, message) do
+    reply = %{
+      "jsonrpc" => "2.0",
+      "id" => id,
+      "error" => %{"code" => -32603, "message" => message}
+    }
+
+    send(ctx.writer, {:line, JSON.encode!(reply)})
+  end
 
   defp error_reply(_ctx, _msg, message), do: Logger.error(message)
 
   defp remember(ctx, headers, msg, body) do
-    if sid = Enum.find_value(headers, fn {k, v} -> k == ~c"mcp-session-id" && v end),
+    if sid = Enum.find_value(headers, fn {k, v} -> k == "mcp-session-id" && v end),
       do: :ets.insert(ctx.state, {:session, sid})
 
     if msg["method"] == "initialize" do
       case JSON.decode(body) do
-        {:ok, %{"result" => %{"protocolVersion" => v}}} ->
-          :ets.insert(ctx.state, {:version, String.to_charlist(v)})
-
-        _ ->
-          :ok
+        {:ok, %{"result" => %{"protocolVersion" => v}}} -> :ets.insert(ctx.state, {:version, v})
+        _ -> :ok
       end
     end
   end

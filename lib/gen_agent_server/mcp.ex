@@ -123,7 +123,9 @@ if Code.ensure_loaded?(Snodo.Server) do
           "type" => "object",
           "additionalProperties" => true,
           "description" => "Backend options."
-        }, required: true)
+        },
+        required: true
+      )
 
       @impl true
       def call(%{"persona" => p} = a, _ctx),
