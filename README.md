@@ -59,7 +59,8 @@ base.options  <-  base.backends[backend]  <-  persona.options  <-  agent.options
 
 Later layers win. A `null` value unsets a key set by an earlier layer. Options
 are the backend's own option names. They pass straight through and are
-validated by the backend's `start_session/1` before anything is saved, so
+validated against the backend's option schema (see "Backends and resume")
+before anything is saved, so
 every option the backend supports is available, and unknown keys or bad
 values come back as precise errors. Keys the runner manages itself (for
 example `resume`) are reserved. Switching an agent's backend starts a new
@@ -84,12 +85,59 @@ whose persona chain changes backend starts fresh at its next launch.
 ### Backends and resume
 
 The `claude` and `codex` backends are registered when their packages are
-installed. Add your own with
-`backends: %{"name" => %{module: Mod, atom_values: ["key"]}}`.
+installed. Add your own with `backends: %{"name" => %{module: Mod}}`.
 
-Agents resume through each backend's `resume_session/2`. GenAgent does not
-call that callback itself, so `GenAgentServer.Resumable` wraps each backend
-in a module that does.
+Each backend describes its options with `GenAgent.Backend.options_schema/1`.
+The runner builds everything from that schema: string values for enum and
+atom options (for example `permission_mode`, `sandbox`) become atoms, options
+marked `internal: true` (for example `resume`, `session_id`) are reserved,
+the `options_reference` MCP tool lists the rest with types, values and docs,
+and options are checked with `GenAgent.Backend.validate_options/2` before
+anything is saved or started. A backend that has only a schema (no
+`check_options/1`) is also probed with `start_session/1`, since a schema
+cannot express every rule. A custom backend without a schema keeps the old
+hand-written form, `%{module: Mod, atom_values: ["key"], reserved: ["key"]}`,
+and is validated by its `start_session/1`.
+
+Options saved by an earlier version that a schema now marks `internal: true`
+(for example Codex `verbose`) are dropped when the state loads, with a
+warning naming the agent or persona and the key.
+
+#### Resume
+
+Agents resume with `GenAgent.start_agent(..., resume: session_id)`. The
+session id is stored as soon as the backend reports it, mid-turn, so a
+watchdog kill, interrupt or restart continues the same conversation. Each
+launch of an agent has its own token, and a session report from an earlier
+launch (after a reset, update, stop or recreate) is ignored. The latest
+report from a running agent is committed before an update or crash restart.
+
+What is and is not recovered:
+
+- A backend without `resume_session/2` (`{:resume_unsupported, _}`) starts
+  fresh. The warning is logged and the cleared session id is saved.
+- Invalid stored ids (empty, or not a string) are cleared with a warning.
+- Any other startup failure from the resume (options, credentials,
+  executable) is surfaced, not masked: the agent is reported as `invalid`.
+- The bundled Claude and Codex adapters accept any id at startup and only
+  discover a missing conversation on the first prompt. That turn fails and
+  the job error carries the backend's message (for example "No conversation
+  found with session ID" or "no rollout found for thread id"). The server
+  does not recognise those messages itself, because that belongs in the
+  adapters, so it does not retry. Recover with
+  `agent_update {"reset_session": true}`, which starts a new conversation.
+  A normalized "resume target not found" error from gen_agent will plug into
+  `GenAgentServer.Backends.resume_target_missing?/1`.
+
+#### Repairing an invalid agent
+
+An agent whose saved definition no longer validates (unknown or reserved
+option, removed backend, a persona that broke) is listed with status
+`invalid` and is never discarded or overwritten. Fix it in place with
+`agent_update` (`options`, `replace_options`, `persona`, `backend`): on
+success the agent is validated, started and moved back to the active agents.
+If you fixed its persona instead, an empty `agent_update` reactivates it.
+A failed repair leaves it invalid and unchanged. `agent_stop` removes it.
 
 ### Stores
 
@@ -114,12 +162,12 @@ while still waiting for capacity counts as a job but not a turn). Turns
 started by `notify` or `agent_notify` are excluded.
 
 Token totals include `"input_tokens"`, `"output_tokens"`,
-`"cached_input_tokens"`, and `"cache_write_input_tokens"`. Input token counts
-follow each backend's definition. Codex and OpenAI include cached input tokens,
-while Claude and Anthropic exclude them. Mixed-backend input totals sum the
-reported values. Codex reports deltas from its last completed turn. The first
-completed turn after a resume can lack usage, and a later successful job can
-include usage from an earlier failed or interrupted turn.
+`"cached_input_tokens"`, and `"cache_write_input_tokens"`. These are the
+normalized keys every gen_agent adapter reports: `"input_tokens"` includes
+cache reads and writes, which are subsets of it. Resumed Claude sessions
+report per-turn usage. Codex reports deltas from its last completed turn. The
+first completed Codex turn after a resume can lack usage, and a later
+successful job can include usage from an earlier failed or interrupted turn.
 
 `"cost_usd"` sums reported costs and is `nil` (JSON `null`) when no matching
 job reported a cost. Every terminal job exposes top-level `"usage"` and
@@ -165,9 +213,30 @@ how to delegate.
 
 ```sh
 claude --plugin-dir /path/to/gen_agent_server/plugin              # try it for one session
-claude plugin marketplace add /path/to/gen_agent_server           # or install it
+claude plugin marketplace add /path/to/gen_agent_server           # or install from a checkout
 claude plugin install gen-agent-runner@gen-agent-server
 ```
+
+Install straight from GitHub:
+
+```sh
+claude plugin marketplace add genagent/gen_agent_server
+claude plugin install gen-agent-runner@gen-agent-server
+```
+
+A marketplace install copies only `plugin/`, not the Elixir project the
+launcher runs. Clone the repository and point the launcher at it:
+
+```sh
+git clone https://github.com/genagent/gen_agent_server ~/src/gen_agent_server
+export GEN_AGENT_SERVER_HOME=~/src/gen_agent_server   # before starting Claude Code
+```
+
+The launcher uses `GEN_AGENT_SERVER_HOME` if set, otherwise the checkout it
+sits in (`--plugin-dir` and local marketplace installs), and otherwise stops
+with an error naming `GEN_AGENT_SERVER_HOME`. It runs `mix deps.get` when
+dependencies are missing and recompiles when sources change. Elixir must be
+installed.
 
 - **Default:** each session gets a private runner whose agents work in the
   session's directory.

@@ -33,6 +33,10 @@ defmodule GenAgentServer.PublicError do
   def describe({kind, reason}) when is_atom(kind) and is_atom(reason),
     do: message("#{kind}: #{reason}")
 
+  # A backend message carried next to its kind, for example a CLI's stderr.
+  def describe({kind, message}) when is_atom(kind) and is_binary(message),
+    do: message("#{kind}: #{message}")
+
   def describe({kind, _}) when is_atom(kind), do: label(kind)
   def describe({kind, _, _}) when is_atom(kind), do: label(kind)
   def describe(%{__struct__: module}) when is_atom(module), do: label(module)

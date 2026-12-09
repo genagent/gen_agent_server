@@ -16,7 +16,8 @@ defmodule GenAgentServer.FakeBackend do
     [
       persona_tag: %{type: :string},
       delay_ms: %{type: :integer},
-      mode: %{type: :atom},
+      mode: %{type: :atom, values: [:normal, :loud], doc: "text casing"},
+      legacy_flag: %{type: :boolean, internal: true, doc: "managed by the backend"},
       env: %{type: :map, sensitive: true}
     ]
   end
@@ -42,6 +43,8 @@ defmodule GenAgentServer.FakeBackend do
   end
 
   @impl true
+  def resume_session("lost-" <> _, _opts), do: {:error, :session_not_found}
+
   def resume_session(sid, opts) do
     with {:ok, s} <- start_session(opts), do: {:ok, %{s | session_id: sid}}
   end
@@ -62,7 +65,23 @@ defmodule GenAgentServer.FakeBackend do
       Stream.resource(
         fn -> :start end,
         fn
-          :start ->
+          # Like the CLI backends: report the session id as soon as it is known,
+          # then keep going ("session-slow:<ms>") or fail ("session-fail").
+          :start when binary_part(prompt, 0, min(byte_size(prompt), 8)) == "session-" ->
+            early = Event.new(:session, %{session_id: sid})
+
+            case prompt do
+              "session-slow:" <> ms -> {[early], {:sleep, String.to_integer(ms)}}
+              _ -> {[early], :start_after_session}
+            end
+
+          {:sleep, ms} ->
+            Process.sleep(ms)
+            {[Event.new(:result, %{text: "late", session_id: sid})], :done}
+
+          state when state in [:start, :start_after_session] ->
+            _ = state
+
             case prompt do
               "slow:" <> ms -> Process.sleep(String.to_integer(ms))
               "crash" -> raise "boom"
@@ -81,25 +100,33 @@ defmodule GenAgentServer.FakeBackend do
                 do: [Event.new(:tool_use, %{name: "Read", input: %{}})],
                 else: []
 
-            usage = %{input_tokens: 1, output_tokens: 2}
-            result = %{text: text, session_id: sid}
+            # The normalized keys documented in GenAgent.Event.
+            usage =
+              if prompt in ["priced", "priced-failure"],
+                do: %{
+                  input_tokens: 1,
+                  output_tokens: 2,
+                  cached_input_tokens: 3,
+                  cache_write_input_tokens: 4
+                },
+                else: %{input_tokens: 1, output_tokens: 2}
 
-            raw = %{
-              "usage" => %{
-                "input_tokens" => 1,
-                "output_tokens" => 2,
-                "cache_read_input_tokens" => 3,
-                "cache_creation_input_tokens" => 4
-              }
-            }
+            result = %{text: text, session_id: sid}
 
             terminal =
               case prompt do
-                "fail" ->
+                p when p in ["fail", "session-fail"] ->
                   Event.new(:error, %{reason: :fake_failure})
 
                 "struct-error" ->
                   Event.new(:error, %{reason: %RuntimeError{message: "fake struct error"}})
+
+                "cli-exit" ->
+                  Event.new(:error, %{
+                    reason:
+                      {:cli_exit,
+                       "Error: thread/resume failed: no rollout found for thread id t-1"}
+                  })
 
                 "binary-error" ->
                   Event.new(:error, %{reason: "CLI exited unexpectedly"})
@@ -118,10 +145,10 @@ defmodule GenAgentServer.FakeBackend do
 
                 "priced-failure" ->
                   reason = GenAgent.Backend.Error.normalize(:claude, %{cost_usd: 0.125})
-                  Event.new(:error, %{reason: reason, data: raw})
+                  Event.new(:error, %{reason: reason})
 
                 "priced" ->
-                  Event.new(:result, Map.merge(result, %{cost_usd: 0.125, raw: raw}))
+                  Event.new(:result, Map.merge(result, %{cost_usd: 0.125}))
 
                 _ ->
                   Event.new(:result, result)

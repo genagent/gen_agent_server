@@ -2,13 +2,9 @@ defmodule GenAgentServer.Usage do
   @moduledoc false
   use GenServer
 
-  @metrics %{
-    "input_tokens" => ["input_tokens"],
-    "output_tokens" => ["output_tokens"],
-    "cached_input_tokens" => ["cached_input_tokens", "cache_read_input_tokens"],
-    "cache_write_input_tokens" => ["cache_write_input_tokens", "cache_creation_input_tokens"]
-  }
-  @empty Map.merge(Map.new(Map.keys(@metrics), &{&1, 0}), %{
+  # Normalized keys documented in GenAgent.Event; every adapter reports them.
+  @metrics ~w(input_tokens output_tokens cached_input_tokens cache_write_input_tokens)
+  @empty Map.merge(Map.new(@metrics, &{&1, 0}), %{
            "jobs" => %{},
            "turns" => 0,
            "cost_usd" => nil
@@ -31,9 +27,7 @@ defmodule GenAgentServer.Usage do
     usage = job["usage"] || %{}
 
     counts =
-      Map.new(@metrics, fn {field, aliases} ->
-        {field, Enum.find_value(aliases, 0, fn name -> numeric(usage[name]) end)}
-      end)
+      Map.new(@metrics, fn field -> {field, numeric(usage[field]) || 0} end)
       |> Map.merge(%{
         "jobs" => %{job["status"] => 1},
         "turns" => if(job["started_at"] || job["status"] == "completed", do: 1, else: 0),

@@ -70,8 +70,15 @@ if Code.ensure_loaded?(Snodo.Server) do
       )
 
       @impl true
-      def call(%{"backend" => b}, _ctx),
-        do: {:ok, %{"backend" => b, "options" => GenAgentServer.MCP.References.get(b)}}
+      def call(%{"backend" => b}, _ctx) do
+        spec =
+          case GenAgentServer.backend_spec(b, server: GenAgentServer.MCP.instance()) do
+            {:ok, spec} -> spec
+            :error -> nil
+          end
+
+        {:ok, %{"backend" => b, "options" => GenAgentServer.MCP.References.get(spec)}}
+      end
     end
 
     # -------------------------------------------------------------- personas

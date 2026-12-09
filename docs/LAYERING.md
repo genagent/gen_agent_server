@@ -13,13 +13,26 @@ notifications and halt/resume, hooks (prompt rewrite, skip, usage accounting,
 token budget halt), turn/state/mailbox telemetry, supervision and registry,
 and backends with normalized events.
 
-Gaps the server works around today (candidates to move down):
+Gaps the server used to work around, closed in gen_agent 0.13 (with
+gen_agent_claude 0.6 and gen_agent_codex 0.9):
 
-| Gap | Workaround in gen_agent_server | Proposed gen_agent change |
+| Former gap | Former workaround in gen_agent_server | What replaced it |
 | --- | --- | --- |
-| `resume_session/2` is a callback nothing calls | `Resumable` builds wrapper backend modules at runtime | `start_agent(..., resume: session_id)` calls `resume_session/2` |
-| Backends don't describe their options | `Backends.@builtin` hard-codes enum/reserved keys per backend; `MCP.References` hand-writes option docs; validation runs through `start_session/1` | optional `options_schema/0` callback (types, enums, reserved, docs) |
-| Usage shape differs by backend; Claude's translator drops cache counters | `Jobs` reads Claude cache tokens from the raw terminal event | documented normalized usage keys, filled in by every translator |
+| `resume_session/2` was a callback nothing called | `Resumable` built wrapper backend modules at runtime | `GenAgent.start_agent(..., resume: session_id)`. The server adds policy: `{:resume_unsupported, _}` logs a warning, starts fresh and saves the cleared id; invalid stored ids are cleared; other startup failures are surfaced. The bundled adapters defer the real resume to the first prompt, so a missing conversation is a job error (recover with `reset_session: true`) until gen_agent classifies it (open gap, see below) |
+| Backends didn't describe their options | `Backends.@builtin` hard-coded enum/reserved keys; `MCP.References` hand-wrote option docs; validation ran through `start_session/1` | `GenAgent.Backend.options_schema/1` drives enum conversion, reserved (`internal: true`) keys and the `options_reference` tool; `GenAgent.Backend.validate_options/2` validates. The `start_session/1` probe remains for backends without a schema or `check_options/1` (a schema alone cannot express every rule), and `atom_values`/`reserved` for custom backends without a schema |
+| Usage shape differed by backend; Claude's translator dropped cache counters | `Jobs` read Claude cache tokens from the raw terminal event; `Usage` accepted legacy key aliases | Normalized usage keys (`input_tokens` inclusive of cache, `cached_input_tokens`, `cache_write_input_tokens`, ...) from every adapter; the server reads only those |
+| Session id only known on a completed result | the manager persisted it from `handle_response/3` | The `:session` event delivers it mid-turn; `GenAgentServer.Agent.handle_stream_event/2` hands it to the manager at once, so a watchdog kill, interrupt or restart resumes the same conversation |
+
+Still open upstream: a normalized "resume target not found" error. Claude
+reports a missing session as an `error_during_execution` result and Codex as
+an exit with a stderr message, both on the first prompt, and recognising them
+is the adapters' job. Until then the server does not match CLI messages;
+`Backends.resume_target_missing?/1` is the single hook to fill in.
+
+What stays in this layer is policy: when to resume, the fresh-start fallback,
+launch tokens that keep a late session report from undoing a reset, migrating
+stored options a schema now marks internal, repairing invalid definitions, and
+which options a host exposes.
 
 Not proposed for gen_agent: cross-agent admission limits, job records,
 personas, persistence, restart-with-resume policy. These are host policy, and
@@ -34,7 +47,8 @@ in one package with an internal boundary:
   definitions, incarnations, crash restart with session resume, store),
   `Jobs` (invocation lifecycle, non-destructive reads, expiry, cancellation
   contract, admission limits), `Persona` (layered options, `extends`),
-  `Backends` (registry and validation), `Store`, `Usage`.
+  `Backends` (registry, schema-driven conversion and validation), `Store`,
+  `Usage`.
 - **Adapters** (only call the `GenAgentServer` facade): MCP server, stdio↔HTTP
   bridge, `mix gen_agent_server.serve`, Claude Code plugin, `bin/gas`.
 

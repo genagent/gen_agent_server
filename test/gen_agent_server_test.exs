@@ -47,6 +47,40 @@ defmodule GenAgentServerTest do
       assert effective == Map.put(masked, "persona_tag", "[redacted]")
     end
 
+    test "enum values and internal options come from the backend schema", %{path: path} do
+      # No hand-written atom_values or reserved keys.
+      boot(path, backends: %{"fake" => %{module: GenAgentServer.FakeBackend}})
+      assert {:ok, _} = GenAgentServer.put_persona("p", %{"options" => %{"mode" => "loud"}})
+
+      claude = GenAgentServer.Backends.registry()["claude"]
+
+      assert {:ok, opts} =
+               GenAgentServer.Backends.validate(claude, %{
+                 "permission_mode" => "accept-edits",
+                 "effort" => "high",
+                 "model" => "haiku"
+               })
+
+      assert opts[:permission_mode] == :accept_edits
+      assert opts[:effort] == :high
+
+      for key <- ~w(resume session_id stream_fn continue_session) do
+        assert {:error, {:reserved_option, ^key}} =
+                 GenAgentServer.Backends.validate(claude, %{key => "x"})
+      end
+
+      assert {:error, {:invalid_option, :effort, "extreme"}} =
+               GenAgentServer.Backends.validate(claude, %{"effort" => "extreme"})
+    end
+
+    test "a custom backend without a schema keeps hand-written atom_values", %{path: path} do
+      plain = %{module: GenAgentServer.FakeSchemalessBackend, atom_values: ["mode"]}
+      boot(path, backends: %{"plain" => plain})
+      spec = GenAgentServer.Backends.registry(%{"plain" => plain})["plain"]
+      assert {:ok, [mode: :loud]} = GenAgentServer.Backends.validate(spec, %{"mode" => "loud"})
+      assert {:error, :bad_opts} = GenAgentServer.Backends.validate(spec, %{"delay_ms" => 1})
+    end
+
     test "validated by the backend before saving", %{path: path} do
       boot(path)
 
@@ -180,12 +214,13 @@ defmodule GenAgentServerTest do
     end
 
     test "the merged options are validated before saving", %{path: path} do
-      boot(path, backends: Map.put(@backends, "strict", %{module: GenAgentServer.FakeBackend}))
-      put!("root", %{"options" => %{"mode" => "loud"}})
+      plain = %{module: GenAgentServer.FakeSchemalessBackend}
+      boot(path, backends: Map.put(@backends, "plain", plain))
+      put!("root", %{"options" => %{"delay_ms" => 1}})
 
-      # "strict" has no atom_values, so the inherited string mode is invalid there.
-      assert {:error, {:invalid_option, :mode, "loud"}} =
-               GenAgentServer.put_persona("child", %{"extends" => "root", "backend" => "strict"})
+      # "plain" has no schema, so its start_session/1 rejects the inherited option.
+      assert {:error, :bad_opts} =
+               GenAgentServer.put_persona("child", %{"extends" => "root", "backend" => "plain"})
 
       assert {:error, {:unknown_persona, "child"}} = GenAgentServer.get_persona("child")
     end
@@ -246,20 +281,26 @@ defmodule GenAgentServerTest do
     end
 
     test "a parent change that breaks a descendant is rejected", %{path: path} do
-      boot(path, backends: Map.put(@backends, "strict", %{module: GenAgentServer.FakeBackend}))
+      plain = %{module: GenAgentServer.FakeSchemalessBackend}
+      boot(path, backends: Map.put(@backends, "strict", plain))
       put!("root", %{})
       put!("mid", %{"extends" => "root"})
       put!("leaf", %{"extends" => "mid", "backend" => "strict"})
 
-      assert {:error, {:invalid_descendant, "leaf", {:invalid_option, :mode, "loud"}}} =
-               GenAgentServer.put_persona("root", %{"options" => %{"mode" => "loud"}})
+      assert {:error, {:invalid_descendant, "leaf", :bad_opts}} =
+               GenAgentServer.put_persona("root", %{"options" => %{"delay_ms" => 1}})
 
       assert {:ok, %{"options" => options}} = GenAgentServer.get_persona("root")
       assert options == %{}
 
       # A descendant that unsets the key is unaffected by it.
-      put!("leaf", %{"extends" => "mid", "backend" => "strict", "options" => %{"mode" => nil}})
-      put!("root", %{"options" => %{"mode" => "loud"}})
+      put!("leaf", %{
+        "extends" => "mid",
+        "backend" => "strict",
+        "options" => %{"delay_ms" => nil}
+      })
+
+      put!("root", %{"options" => %{"delay_ms" => 1}})
     end
 
     test "extends must be a string; nil means no parent", %{path: path} do
@@ -406,7 +447,8 @@ defmodule GenAgentServerTest do
       # A late report from the old backend does not replace the new session.
       Process.sleep(50)
       {:ok, %{"session_id" => new}} = GenAgentServer.get_agent("a")
-      send(Process.whereis(GenAgentServer.Manager), {:session, "a", "fake", old})
+      send(Process.whereis(GenAgentServer.Manager), {:session, "a", "fake", launch_ref("a"), old})
+      _ = GenAgentServer.list_agents()
       assert {:ok, %{"session_id" => ^new}} = GenAgentServer.get_agent("a")
     end
 
@@ -423,6 +465,178 @@ defmodule GenAgentServerTest do
       put!("root", %{"backend" => "fake2"})
       reboot(path)
       assert_fresh_on_fake2()
+    end
+
+    test "a resume rejected at startup for another reason is surfaced, not masked", %{path: path} do
+      agent_with_session(path)
+      stop_supervised!(GenAgentServer)
+      for {n, _} <- GenAgent.list(), do: GenAgent.stop(n)
+
+      saved = path |> File.read!() |> JSON.decode!()
+      saved = put_in(saved, ["agents", "a", "session_id"], "lost-123")
+      File.write!(path, JSON.encode!(saved))
+
+      ExUnit.CaptureLog.capture_log(fn -> boot(path, backends: @two_backends) end)
+
+      assert {:ok, %{"status" => "invalid", "reason" => "session_not_found"}} =
+               GenAgentServer.get_agent("a")
+
+      # The definition keeps its session id for the operator to repair.
+      assert saved_session(path, "a") == "lost-123"
+    end
+
+    for bad <- ["", 123, ["x"]] do
+      test "an invalid stored session id #{inspect(bad)} is cleared and persisted", %{path: path} do
+        bad = unquote(Macro.escape(bad))
+        agents = %{"a" => %{"session_id" => bad}}
+
+        log =
+          ExUnit.CaptureLog.capture_log(fn ->
+            boot(path, agents: agents)
+
+            assert {:ok, %{"state" => "idle", "has_session" => false}} =
+                     GenAgentServer.get_agent("a")
+          end)
+
+        assert log =~ "invalid stored session id"
+        assert saved_session(path, "a") == nil
+      end
+    end
+
+    test "a session the backend no longer has fails the job with its message", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, job} = GenAgentServer.ask("a", "cli-exit", timeout: 2_000)
+      assert job["status"] == "failed"
+      assert job["error"] =~ "no rollout found for thread id t-1"
+      # The server does not classify CLI messages (see Backends.resume_target_missing?/1).
+      refute GenAgentServer.Backends.resume_target_missing?({:cli_exit, "no rollout found"})
+
+      # Recovery: drop the stored session.
+      assert {:ok, %{"has_session" => false}} =
+               GenAgentServer.update_agent("a", %{"reset_session" => true})
+    end
+
+    test "a backend without resume support starts fresh with a warning", %{path: path} do
+      backends =
+        Map.put(@backends, "noresume", %{
+          module: GenAgentServer.FakeNoResumeBackend,
+          atom_values: ["mode"]
+        })
+
+      agents = %{"a" => %{"backend" => "noresume", "session_id" => "sess-old"}}
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          boot(path, backends: backends, agents: agents)
+
+          # The rejected id is cleared and persisted before any new session exists.
+          assert {:ok, %{"has_session" => false}} = GenAgentServer.get_agent("a")
+          assert saved_session(path, "a") == nil
+
+          {:ok, job} = GenAgentServer.ask("a", "hello")
+          assert text(job) =~ "history=0"
+        end)
+
+      assert log =~ "could not resume session"
+    end
+
+    test "a late report from a superseded launch cannot undo a reset", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a", options: %{"watchdog_ms" => 5_000})
+      old_launch = launch_ref("a")
+
+      # A turn is running and has already reported its session id.
+      task = Task.async(fn -> GenAgentServer.ask("a", "session-slow:3000", timeout: 10_000) end)
+      Process.sleep(200)
+      assert sid = session_of("a")
+
+      assert {:ok, %{"has_session" => false}} =
+               GenAgentServer.update_agent("a", %{"reset_session" => true, "force" => true})
+
+      refute launch_ref("a") == old_launch
+
+      # The old task's report was already queued behind the reset.
+      send(
+        Process.whereis(GenAgentServer.Manager),
+        {:session, "a", "fake", old_launch, sid}
+      )
+
+      send(
+        Process.whereis(GenAgentServer.Manager),
+        {:session, "a", "fake", old_launch, "late-other"}
+      )
+
+      assert {:ok, %{"has_session" => false}} = GenAgentServer.get_agent("a")
+      assert session_of("a") == nil
+      assert saved_session(path, "a") == nil
+      Task.shutdown(task, :brutal_kill)
+
+      # The new launch's own reports are accepted.
+      {:ok, _} = GenAgentServer.ask("a", "after-reset")
+      Process.sleep(50)
+      assert session_of("a")
+    end
+
+    test "stop and recreate ignores reports from the earlier agent", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      old_launch = launch_ref("a")
+      :ok = GenAgentServer.stop_agent("a")
+      {:ok, _} = GenAgentServer.start_agent("a")
+
+      send(Process.whereis(GenAgentServer.Manager), {:session, "a", "fake", old_launch, "old"})
+      assert session_of("a") == nil
+    end
+
+    test "dropped internal options and quarantine repair", %{path: path} do
+      File.write!(
+        path,
+        JSON.encode!(%{
+          "personas" => %{"p" => %{"options" => %{"legacy_flag" => false, "persona_tag" => "P"}}},
+          "agents" => %{
+            "legacy" => %{"persona" => "p", "options" => %{"legacy_flag" => false}},
+            "broken" => %{"options" => %{"frob" => 1}}
+          }
+        })
+      )
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          boot(path)
+          GenAgentServer.list_agents()
+        end)
+
+      assert log =~ ~s(dropped internal option "legacy_flag" from "agent legacy")
+      assert log =~ ~s(dropped internal option "legacy_flag" from "persona p")
+
+      assert {:ok, %{"state" => "idle"}} = GenAgentServer.get_agent("legacy")
+      assert {:ok, %{"status" => "invalid"}} = GenAgentServer.get_agent("broken")
+
+      saved = path |> File.read!() |> JSON.decode!()
+      assert saved["agents"]["legacy"]["options"] == %{}
+      assert saved["personas"]["p"]["options"] == %{"persona_tag" => "P"}
+
+      # A repair that is still invalid leaves it quarantined.
+      assert {:error, {:unknown_option, "frob"}} =
+               GenAgentServer.update_agent("broken", %{"options" => %{"other" => 1}})
+
+      assert {:ok, %{"status" => "invalid"}} = GenAgentServer.get_agent("broken")
+
+      # A valid repair reactivates it.
+      assert {:ok, %{"name" => "broken"}} =
+               GenAgentServer.update_agent("broken", %{
+                 "replace_options" => true,
+                 "options" => %{"persona_tag" => "fixed"}
+               })
+
+      assert {:ok, %{"state" => state}} = GenAgentServer.get_agent("broken")
+      assert state in ["idle", "running"]
+      {:ok, job} = GenAgentServer.ask("broken", "hi")
+      assert text(job) =~ "[fixed]"
+
+      saved = path |> File.read!() |> JSON.decode!()
+      assert saved["agents"]["broken"]["options"] == %{"persona_tag" => "fixed"}
     end
 
     test "state saved without the issuing backend still resumes", %{path: path} do
@@ -610,8 +824,8 @@ defmodule GenAgentServerTest do
                 "usage" => %{
                   "input_tokens" => 1,
                   "output_tokens" => 2,
-                  "cache_read_input_tokens" => 3,
-                  "cache_creation_input_tokens" => 4
+                  "cached_input_tokens" => 3,
+                  "cache_write_input_tokens" => 4
                 }
               }} = GenAgentServer.ask("a", "priced-failure")
 
@@ -692,8 +906,8 @@ defmodule GenAgentServerTest do
       assert %{
                "input_tokens" => 1,
                "output_tokens" => 2,
-               "cache_read_input_tokens" => 3,
-               "cache_creation_input_tokens" => 4
+               "cached_input_tokens" => 3,
+               "cache_write_input_tokens" => 4
              } = usage
 
       for {event, status} <- Enum.zip(events, ["queued", "running", "completed"]) do
@@ -761,6 +975,46 @@ defmodule GenAgentServerTest do
       assert job["status"] == "failed" and job["error"] =~ "timeout"
       {:ok, ok} = GenAgentServer.ask("a", "quick", timeout: 2_000)
       assert ok["status"] == "completed"
+    end
+  end
+
+  describe "early session ids" do
+    defp launch_ref(name), do: :sys.get_state(GenAgentServer.Manager).launches[name]
+
+    defp session_of(name), do: elem(GenAgentServer.get_agent(name), 1)["session_id"]
+
+    defp saved_session(path, name),
+      do: path |> File.read!() |> JSON.decode!() |> get_in(["agents", name, "session_id"])
+
+    test "a failed first turn still persists the session id", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      assert session_of("a") == nil
+
+      {:ok, job} = GenAgentServer.ask("a", "session-fail", timeout: 2_000)
+      assert job["status"] == "failed"
+      Process.sleep(50)
+
+      assert sid = session_of("a")
+      assert saved_session(path, "a") == sid
+    end
+
+    test "a watchdog kill mid-turn keeps the conversation across a restart", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a", options: %{"watchdog_ms" => 150})
+
+      {:ok, job} = GenAgentServer.ask("a", "session-slow:1000", timeout: 3_000)
+      assert job["status"] == "failed" and job["error"] =~ "timeout"
+      Process.sleep(50)
+      assert sid = saved_session(path, "a")
+
+      stop_supervised!(GenAgentServer)
+      for {n, _} <- GenAgent.list(), do: GenAgent.stop(n)
+      boot(path)
+
+      assert session_of("a") == sid
+      {:ok, job} = GenAgentServer.ask("a", "again")
+      assert text(job) =~ "history=1" and text(job) =~ "first=session-slow:1000"
     end
   end
 
