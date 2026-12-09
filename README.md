@@ -72,12 +72,19 @@ Claude's `extra_args`, `mcp_config`, `settings`, `agents_json`, `plugin_urls`
 and `runner_options`, or Codex's `config_overrides`). Other options stay
 visible, including those gen_agent marks `sensitive`: that flag means
 security-relevant (permissions, sandbox, working directory), which an
-operator needs to see, not secret. Stored values are never redacted; writing
-back a read (the `"[redacted]"` placeholder) keeps the stored value. Reads
-redact every option value for an unknown backend or a backend without a
-schema. Redaction applies to top-level option keys only.
-Nested values under visible options are returned as stored. Passing
-`"[redacted]"` back to an update keeps that option's stored value.
+operator needs to see, not secret. Options are classified with the schema of
+the backend the agent actually runs (a persona's current backend for persona
+reads), and a key that schema does not describe is redacted like a secret.
+Stored values are never redacted. Reads redact every option value for an
+unknown backend or a backend without a schema. Redaction applies to
+top-level option keys only; nested values under visible options are returned
+as stored.
+
+Writing a read back is safe where a stored value exists in the same layer:
+passing `"[redacted]"` to `persona_put` or `agent_update` keeps that option's
+stored value. Where there is none (a new persona, `agent_start`, `run`), a
+`"[redacted]"` value is rejected as an invalid option naming the key, before
+anything is launched or saved.
 
 A persona can set `"extends"` to another persona's name. The chain (at most 8)
 merges root-first into the `persona.options` layer, and `"backend"` and
@@ -126,15 +133,20 @@ What is and is not recovered:
 - The bundled Claude and Codex adapters accept any id at startup and only
   discover a missing conversation on the first prompt. That turn fails with
   gen_agent's `%GenAgent.Backend.Error{kind: :session_not_found}`, and core
-  resets the agent's backend session itself. The server then clears the
-  agent's persisted session id at once (for the current launch only), so a
-  restart does not retry the dead id, and the job fails with "the stored
-  session no longer exists; the next turn starts a fresh session" (code
-  `session_not_found`). The prompt is not resubmitted: submit it again if you
-  want it run. `agent_update {"reset_session": true}` remains for discarding a
-  healthy conversation on purpose. `Backends.resume_target_missing?/1`
-  recognises the error, and the same check lets a resume that fails this way
-  at startup fall back to a fresh session.
+  resets the agent's backend session itself. When the error names a nonempty
+  `raw.session_id` equal to the id stored for the agent's current launch, the
+  server clears that persisted id as soon as it processes the report, so a
+  restart does not retry the dead id. Session and missing-session reports are
+  applied in mailbox order, also across an `agent_update`, which drains them
+  again after stopping the old agent and resumes from what is stored then.
+  The job fails with "the stored session no longer exists; the next turn
+  starts a fresh session" (code `session_not_found`). Any other error, such as
+  the legacy `{:session_not_found, id}` tuple, stays an ordinary job error and
+  clears nothing. The prompt is not resubmitted: submit it again if you want
+  it run. `agent_update {"reset_session": true}` remains for discarding a
+  healthy conversation on purpose. At startup only, the legacy tuple naming
+  the id being resumed also falls back to a fresh session, like the
+  normalized error.
 
 #### Repairing an invalid agent
 

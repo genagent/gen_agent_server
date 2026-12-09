@@ -98,26 +98,34 @@ defmodule GenAgentServer.Backends do
     do: for({key, %{internal: true}} <- schema(spec) || [], do: Atom.to_string(key))
 
   @doc """
-  Whether a backend error means the session to resume no longer exists:
-  core's `%GenAgent.Backend.Error{kind: :session_not_found}` (the id is in
-  `raw.session_id`), or the plain `{:session_not_found, id}` older adapters
-  return. Used for failed turns and, through the launch
-  fallback, for a resume that fails at startup.
+  Whether a backend error means the session to resume no longer exists: core's
+  normalized `%GenAgent.Backend.Error{kind: :session_not_found}` (the id is in
+  `raw.session_id`). This is the only form that clears a stored id after a
+  failed turn, because it is the only one core resets the backend session for.
   """
   @spec resume_target_missing?(term()) :: boolean()
   def resume_target_missing?(%GenAgent.Backend.Error{kind: :session_not_found}), do: true
-  def resume_target_missing?({:session_not_found, _id}), do: true
   def resume_target_missing?(_reason), do: false
 
-  @doc "The missing session id of a `session_not_found` error, when it carries one."
+  @doc """
+  The same check for a resume that fails at startup, where the legacy
+  `{:session_not_found, id}` of older adapters is also honoured, but only for
+  the id that was being resumed.
+  """
+  @spec resume_target_missing?(term(), String.t()) :: boolean()
+  def resume_target_missing?({:session_not_found, id}, attempted)
+      when is_binary(id) and id != "" and id == attempted,
+      do: true
+
+  def resume_target_missing?(reason, _attempted), do: resume_target_missing?(reason)
+
+  @doc "The nonempty missing session id of a normalized error, else nil."
   @spec missing_session_id(term()) :: String.t() | nil
-  def missing_session_id(%GenAgent.Backend.Error{raw: %{session_id: id}}) when is_binary(id),
-    do: id
+  def missing_session_id(%GenAgent.Backend.Error{kind: :session_not_found, raw: raw}) do
+    id = if is_map(raw), do: raw[:session_id] || raw["session_id"]
+    if is_binary(id) and id != "", do: id
+  end
 
-  def missing_session_id(%GenAgent.Backend.Error{raw: %{"session_id" => id}}) when is_binary(id),
-    do: id
-
-  def missing_session_id({:session_not_found, id}) when is_binary(id), do: id
   def missing_session_id(_reason), do: nil
 
   @doc """
@@ -284,11 +292,15 @@ defmodule GenAgentServer.Backends do
         # see. Only `env` and the options marked `secret: true`, the ones
         # that can carry credentials, are redacted. Persistence keeps the real
         # values; restore_redacted/2 puts them back on write.
+        # Default deny: a key the schema in use does not describe (an option
+        # accepted under another backend, say) is redacted like a secret.
+        known = for {k, _} <- schema, do: Atom.to_string(k)
         secret = for {k, %{secret: true}} <- schema, do: Atom.to_string(k)
 
         Map.new(options, fn {key, value} ->
           name = to_string(key)
-          {key, if(name == "env" or name in secret, do: "[redacted]", else: value)}
+          hide? = name == "env" or name in secret or name not in known
+          {key, if(hide?, do: "[redacted]", else: value)}
         end)
     end
   end

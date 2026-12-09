@@ -175,6 +175,7 @@ defmodule GenAgentServer.Manager do
     n = if ephemeral? and is_nil(n), do: "run-" <> random_id(4), else: n
 
     with :ok <- valid_flag(attrs),
+         :ok <- no_placeholders(attrs["options"]),
          {:ok, spec} <-
            normalize_spec(
              n,
@@ -252,18 +253,40 @@ defmodule GenAgentServer.Manager do
       new = Map.put_new(new, "session_backend", old_backend)
       new = if changes["reset_session"] == true, do: %{new | "session_id" => nil}, else: new
 
-      with {:ok, _} <- resolve_opts(s, new),
-           s <- halt(n, s),
-           {:ok, s, new} <- launch(n, new, s) do
-        s = %{s | revisions: Map.update(s.revisions, n, 1, &(&1 + 1))}
-        s = store_spec(s, n, new)
-        reply = {:ok, describe(s, n, new)}
-        reply = if Map.has_key?(s.agents, n), do: save(s, reply), else: reply
-        {:reply, reply, notify(s, n)}
-      else
+      case resolve_opts(s, new) do
+        {:ok, _} ->
+          old_launch = s.launches[n]
+          halted = s |> then(&halt(n, &1)) |> final_drain(n, old_launch)
+
+          # The drains may have advanced or cleared the stored session: build
+          # the replacement's resume target from what is stored now.
+          {:ok, current} = fetch_spec(halted, n)
+
+          new =
+            if changes["reset_session"] == true,
+              do: new,
+              else: %{new | "session_id" => current["session_id"]}
+
+          case launch(n, new, halted) do
+            {:ok, s, new} ->
+              s = %{s | revisions: Map.update(s.revisions, n, 1, &(&1 + 1))}
+              s = store_spec(s, n, new)
+              reply = {:ok, describe(s, n, new)}
+              reply = if Map.has_key?(s.agents, n), do: save(s, reply), else: reply
+              {:reply, reply, notify(s, n)}
+
+            {:error, _} = e ->
+              # Keep the agent on its old definition if the new one failed, and
+              # persist a session clear the drains confirmed.
+              s = relaunch(n, current, halted)
+
+              if current["session_id"] != spec["session_id"] and Map.has_key?(s.agents, n),
+                do: save(s)
+
+              {:reply, e, notify(s, n)}
+          end
+
         {:error, _} = e ->
-          # Keep the agent running on its old definition if the new one failed.
-          s = if Map.has_key?(s.pids, n), do: s, else: relaunch(n, spec, s)
           {:reply, e, notify(s, n)}
       end
     else
@@ -438,18 +461,8 @@ defmodule GenAgentServer.Manager do
   # now, so a restart does not try the dead one. Same launch and backend rules
   # as session reports; an id other than the one reported missing is newer and
   # stays.
-  def handle_info({:session_missing, n, backend, launch, sid}, s) do
-    with true <- is_binary(launch) and s.launches[n] == launch,
-         {:ok, %{"session_backend" => ^backend, "session_id" => stored} = spec}
-         when is_binary(stored) <- fetch_spec(s, n),
-         true <- is_nil(sid) or sid == stored do
-      s = store_spec(s, n, %{spec | "session_id" => nil})
-      save(s)
-      {:noreply, s}
-    else
-      _ -> {:noreply, s}
-    end
-  end
+  def handle_info({:session_missing, n, backend, launch, sid}, s),
+    do: {:noreply, apply_session_missing(s, n, backend, launch, sid, true)}
 
   def handle_info({:DOWN, mon, :process, _pid, reason}, s) do
     {n, monitors} = Map.pop(s.monitors, mon)
@@ -546,9 +559,24 @@ defmodule GenAgentServer.Manager do
     end
   end
 
-  # Reports already in the mailbox from the agent's current launch, applied
-  # before that launch is replaced so its latest session id is not lost. Later
-  # reports carry the old token and are ignored.
+  defp apply_session_missing(s, n, backend, launch, sid, save?) do
+    with true <- is_binary(launch) and s.launches[n] == launch,
+         {:ok, %{"session_backend" => ^backend, "session_id" => stored} = spec}
+         when is_binary(stored) <- fetch_spec(s, n),
+         true <- is_binary(sid) and sid != "" and sid == stored do
+      s = store_spec(s, n, %{spec | "session_id" => nil})
+      if save?, do: save(s)
+      s
+    else
+      _ -> s
+    end
+  end
+
+  # Reports already in the mailbox from the agent's current launch, applied in
+  # mailbox order (a session report and a later missing-session report for the
+  # same id must not be reordered) before that launch is replaced, so its
+  # latest session state is not lost. Later reports carry the old token and
+  # are ignored.
   defp drain_sessions(s, n) do
     case s.launches[n] do
       nil ->
@@ -558,10 +586,23 @@ defmodule GenAgentServer.Manager do
         receive do
           {:session, ^n, backend, ^current, sid} ->
             drain_sessions(apply_session(s, n, backend, current, sid, false), n)
+
+          {:session_missing, ^n, backend, ^current, sid} ->
+            drain_sessions(apply_session_missing(s, n, backend, current, sid, false), n)
         after
           0 -> s
         end
     end
+  end
+
+  # After `halt/2` has stopped the old agent (so nothing more can be produced),
+  # reports it sent that were not yet in the mailbox at the first drain.
+  defp final_drain(s, _n, nil), do: s
+
+  defp final_drain(s, n, old_launch) do
+    held = s.launches
+    s = drain_sessions(%{s | launches: Map.put(held, n, old_launch)}, n)
+    %{s | launches: held}
   end
 
   defp apply_changes(spec, changes, incoming) do
@@ -781,7 +822,7 @@ defmodule GenAgentServer.Manager do
         {:ok, pid, sid}
 
       {:error, {:backend_start_failed, reason}} = error ->
-        if resume_fallback?(reason) do
+        if resume_fallback?(reason, sid) do
           Logger.warning(
             "gen_agent_server: could not resume session #{GenAgentServer.PublicError.log_label(sid)} " <>
               "for #{GenAgentServer.PublicError.log_label(n)} " <>
@@ -799,8 +840,8 @@ defmodule GenAgentServer.Manager do
     end
   end
 
-  defp resume_fallback?({:resume_unsupported, _backend}), do: true
-  defp resume_fallback?(reason), do: Backends.resume_target_missing?(reason)
+  defp resume_fallback?({:resume_unsupported, _backend}, _sid), do: true
+  defp resume_fallback?(reason, sid), do: Backends.resume_target_missing?(reason, sid)
 
   # Core accepts only nil or a non-empty binary as :resume.
   defp clean_session(%{"session_id" => sid} = spec, _n) when is_binary(sid) and sid != "",
@@ -947,11 +988,14 @@ defmodule GenAgentServer.Manager do
 
   defp describe(s, n, spec, role \\ :admin) do
     {backend, options} = resolve(s, spec)
+    # Classify options with the schema of the backend the agent runs, not the
+    # one its persona resolves to now.
+    schema_spec = s.backends[Map.get(s.active_backends, n) || backend]
 
     Map.merge(summary(s, n, spec), %{
-      "options" => Backends.redact_options(s.backends[backend], spec["options"], role),
+      "options" => Backends.redact_options(schema_spec, spec["options"], role),
       "backend" => backend,
-      "effective_options" => Backends.redact_options(s.backends[backend], options, role),
+      "effective_options" => Backends.redact_options(schema_spec, options, role),
       "session_id" => spec["session_id"]
     })
   end
@@ -1042,6 +1086,22 @@ defmodule GenAgentServer.Manager do
   defp valid_name(n),
     do:
       if(is_binary(n) and Regex.match?(@name_re, n), do: :ok, else: {:error, {:invalid_name, n}})
+
+  # A new agent has no stored value a "[redacted]" placeholder could restore
+  # (and it would mask an inherited one), so it is an invalid option, before
+  # anything is launched or saved.
+  defp no_placeholders(options) when is_map(options) do
+    case Enum.find(options, fn {_k, v} -> v == "[redacted]" end) do
+      nil ->
+        :ok
+
+      {key, _} ->
+        error = {:invalid_option, to_string(key), :unresolved_placeholder}
+        {:error, if(Backends.tagging?(), do: {:server_error, error}, else: error)}
+    end
+  end
+
+  defp no_placeholders(_options), do: :ok
 
   defp restore_redacted(incoming, stored) do
     Enum.reduce_while(incoming, {:ok, incoming}, fn

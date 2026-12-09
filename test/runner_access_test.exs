@@ -177,6 +177,69 @@ defmodule GenAgentServer.RunnerAccessTest do
     assert inspect(job["error"]) =~ "not_permitted"
   end
 
+  test "a persona backend change does not expose an agent's stored secrets", ctx do
+    {:ok, _} = GenAgentServer.put_persona("shift", %{"options" => %{}})
+
+    {:ok, _} =
+      GenAgentServer.start_agent("shifty",
+        persona: "shift",
+        runner_access: true,
+        options: %{"token_note" => "SECRET-V", "scope" => "read-only"}
+      )
+
+    # The persona now resolves to a backend whose schema lacks those options.
+    assert {:ok, _} =
+             GenAgentServer.put_persona("shift", %{"backend" => "probe", "options" => %{}})
+
+    for role <- [ctx.admin, ctx.runner] do
+      {_, body} = call(role, "agent_get", %{"agent" => "shifty"})
+      refute inspect(body) =~ "SECRET-V"
+    end
+
+    # The running agent is classified by the backend it launched with: its
+    # secret stays hidden, its non-secret `scope` stays visible to admins.
+    assert {false, %{"options" => opts}} = call(ctx.admin, "agent_get", %{"agent" => "shifty"})
+    assert opts["token_note"] == "[redacted]"
+    assert opts["scope"] == "read-only"
+  end
+
+  test "persona reads redact keys the persona's backend does not describe", ctx do
+    {:ok, _} =
+      GenAgentServer.put_persona("odd", %{"options" => %{"token_note" => "SECRET-V"}})
+
+    assert {false, %{"persona" => %{"options" => %{"token_note" => "[redacted]"}}}} =
+             call(ctx.admin, "persona_get", %{"persona" => "odd"})
+  end
+
+  test "an unresolved sentinel cannot create an agent or a run", ctx do
+    assert {:error, {:invalid_option, "token_note", _}} =
+             GenAgentServer.start_agent("sent",
+               persona: "tagger",
+               options: %{"token_note" => "[redacted]"}
+             )
+
+    refute Enum.any?(GenAgentServer.list_agents(), &(&1["name"] == "sent"))
+
+    assert {true, msg} =
+             call(ctx.admin, "run", %{
+               "prompt" => "hi",
+               "persona" => "tagger",
+               "options" => %{"token_note" => "[redacted]"}
+             })
+
+    assert msg =~ "token_note"
+
+    # A runner may not smuggle one in either, and is told only the key.
+    assert {true, rmsg} =
+             call(ctx.runner, "run", %{
+               "prompt" => "hi",
+               "persona" => "tagger",
+               "options" => %{"persona_tag" => "[redacted]"}
+             })
+
+    assert rmsg =~ "persona_tag"
+  end
+
   test "runner_access must be a boolean on every path" do
     {:ok, _} = GenAgentServer.start_agent("b1", persona: "tagger")
 

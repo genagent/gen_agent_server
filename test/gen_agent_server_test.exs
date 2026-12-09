@@ -549,9 +549,86 @@ defmodule GenAgentServerTest do
       err = GenAgent.Backend.Error.new(:claude, :session_not_found, %{session_id: "s-1"})
       assert Backends.resume_target_missing?(err)
       assert Backends.missing_session_id(err) == "s-1"
-      assert Backends.resume_target_missing?({:session_not_found, "s-2"})
+      # The legacy tuple counts only at startup, for the id being resumed.
+      refute Backends.resume_target_missing?({:session_not_found, "s-2"})
+      assert Backends.resume_target_missing?({:session_not_found, "s-2"}, "s-2")
+      refute Backends.resume_target_missing?({:session_not_found, "s-2"}, "other")
+      refute Backends.resume_target_missing?({:session_not_found, ""}, "")
       refute Backends.resume_target_missing?(:session_not_found)
+      # A normalized error without a usable id names nothing to clear.
+      assert Backends.missing_session_id(
+               GenAgent.Backend.Error.new(:claude, :session_not_found, %{})
+             ) ==
+               nil
+
+      assert Backends.missing_session_id(
+               GenAgent.Backend.Error.new(:claude, :session_not_found, %{session_id: ""})
+             ) == nil
+
       refute Backends.resume_target_missing?(GenAgent.Backend.Error.new(:claude, :other, %{}))
+    end
+
+    test "a legacy tuple at turn time is an ordinary job error and keeps the stored id",
+         %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, ok} = GenAgentServer.ask("a", "hello", timeout: 2_000)
+      sid = ok["result"]["session_id"]
+      Process.sleep(50)
+
+      {:ok, job} = GenAgentServer.ask("a", "legacy-missing", timeout: 2_000)
+      assert job["status"] == "failed"
+      refute job["error"] =~ "stored session no longer exists"
+      _ = GenAgentServer.list_agents()
+      assert saved_session(path, "a") == sid
+    end
+
+    test "a missing-session report without an id never clears", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, ok} = GenAgentServer.ask("a", "hello", timeout: 2_000)
+      sid = ok["result"]["session_id"]
+      Process.sleep(50)
+      manager = Process.whereis(GenAgentServer.Manager)
+
+      for bad <- [nil, ""] do
+        send(manager, {:session_missing, "a", "fake", launch_ref("a"), bad})
+      end
+
+      _ = GenAgentServer.list_agents()
+      assert saved_session(path, "a") == sid
+    end
+
+    test "an update processed before the old agent's session reports does not resume a dead id",
+         %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, ok} = GenAgentServer.ask("a", "hello", timeout: 2_000)
+      sid = ok["result"]["session_id"]
+      Process.sleep(50)
+      assert saved_session(path, "a") == sid
+      manager = Process.whereis(GenAgentServer.Manager)
+
+      # The update is queued first; the old agent then fails with the missing
+      # session, so its reports arrive behind the update in the mailbox.
+      :sys.suspend(manager)
+
+      update =
+        Task.async(fn ->
+          GenAgentServer.update_agent("a", %{"options" => %{"persona_tag" => "x"}})
+        end)
+
+      Process.sleep(100)
+      {:ok, job} = GenAgentServer.ask("a", "session-missing", timeout: 2_000)
+      assert job["status"] == "failed"
+      :sys.resume(manager)
+
+      assert {:ok, %{"has_session" => false, "session_id" => nil}} = Task.await(update, 5_000)
+      assert saved_session(path, "a") == nil
+
+      {:ok, next} = GenAgentServer.ask("a", "again", timeout: 2_000)
+      assert next["status"] == "completed"
+      assert next["result"]["text"] =~ "history=0"
     end
 
     test "a missing-session report for a stale launch or newer id is ignored", %{path: path} do

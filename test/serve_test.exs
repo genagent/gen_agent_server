@@ -6,6 +6,40 @@ defmodule GenAgentServer.ServeTest do
 
   @init ~s({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}})
 
+  @env_vars ~w(GEN_AGENT_SERVER_URL GEN_AGENT_SERVER_TOKEN GEN_AGENT_SERVER_TOKEN_FILE
+               GEN_AGENT_SERVER_RUNNER_TOKEN GEN_AGENT_SERVER_RUNNER_TOKEN_FILE
+               GEN_AGENT_SERVER_STATE GEN_AGENT_SERVER_CONFIG GEN_AGENT_SERVER_WORKDIR
+               GEN_AGENT_SERVER_SCRUB_ENV)
+
+  # The shell may export these (the plugin docs say to); the tests must not
+  # depend on them.
+  setup do
+    saved = for k <- @env_vars, do: {k, System.get_env(k)}
+    Enum.each(@env_vars, &System.delete_env/1)
+
+    on_exit(fn ->
+      for {k, v} <- saved, do: if(v, do: System.put_env(k, v), else: System.delete_env(k))
+    end)
+  end
+
+  @tag :tmp_dir
+  test "an explicit --http wins over GEN_AGENT_SERVER_URL", %{tmp_dir: dir} do
+    System.put_env("GEN_AGENT_SERVER_URL", "http://127.0.0.1:1/mcp")
+
+    # Bridge mode would try the dead URL; --http reaches the HTTP-only token check.
+    assert_raise Mix.Error, ~r/could not obtain HTTP bearer token/, fn ->
+      Serve.run([
+        "--http",
+        "--port",
+        "65536",
+        "--state",
+        Path.join(dir, "state"),
+        "--token-file",
+        dir
+      ])
+    end
+  end
+
   @tag :tmp_dir
   test "HTTP serving rejects unreadable and blank token files", %{tmp_dir: dir} do
     blank = Path.join(dir, "blank")

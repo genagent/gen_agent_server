@@ -27,7 +27,7 @@ Closed in gen_agent 0.14 (with gen_agent_claude 0.7 and gen_agent_codex 0.10):
 
 | Former gap | Former workaround | What replaced it |
 | --- | --- | --- |
-| No normalized "resume target not found" error | The server did not match CLI messages; a missing session was a plain job error and the operator ran `agent_update reset_session: true` | `%GenAgent.Backend.Error{kind: :session_not_found}` (`raw.session_id`), and core resets the agent's backend session itself. `Backends.resume_target_missing?/1` recognises it; `GenAgentServer.Agent.handle_error/3` tells the manager, which clears the persisted id at once (current launch only). The job fails with a clear error and the prompt is not resubmitted. `reset_session` stays as a deliberate reset |
+| No normalized "resume target not found" error | The server did not match CLI messages; a missing session was a plain job error and the operator ran `agent_update reset_session: true` | `%GenAgent.Backend.Error{kind: :session_not_found}` (`raw.session_id`), and core resets the agent's backend session itself. `Backends.resume_target_missing?/1` recognises it; `GenAgentServer.Agent.handle_error/3` tells the manager, which clears the persisted id when the error names exactly the stored id (current launch only, applied in mailbox order, also across `agent_update`). The job fails with a clear error and the prompt is not resubmitted. `reset_session` stays as a deliberate reset |
 | Options that carry credentials were not identifiable | Admin reads redacted only `env` | `secret: true` in option descriptors: admin reads redact `env` and every secret option; runner projections hide `sensitive`, `internal` and `secret` options |
 
 What stays in this layer is policy: when to resume, the fresh-start fallback,

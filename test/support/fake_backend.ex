@@ -136,6 +136,10 @@ defmodule GenAgentServer.FakeBackend do
                 "binary-error" ->
                   Event.new(:error, %{reason: "CLI exited unexpectedly"})
 
+                # The legacy shape of older adapters: never clears a stored id.
+                "legacy-missing" ->
+                  Event.new(:error, %{reason: {:session_not_found, sid}})
+
                 # What core 0.14 adapters return for a resume target that is gone.
                 "session-missing" ->
                   Event.new(:error, %{

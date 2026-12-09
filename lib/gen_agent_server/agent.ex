@@ -45,10 +45,9 @@ defmodule GenAgentServer.Agent do
   # not resubmitted.
   @impl true
   def handle_error(_ref, reason, s) do
-    if GenAgentServer.Backends.resume_target_missing?(reason) do
-      sid = GenAgentServer.Backends.missing_session_id(reason)
-      send(s.manager, {:session_missing, s.agent, s.backend, s.launch, sid})
-    end
+    # Only a normalized error that names the missing id can clear a stored id.
+    if sid = GenAgentServer.Backends.missing_session_id(reason),
+      do: send(s.manager, {:session_missing, s.agent, s.backend, s.launch, sid})
 
     {:noreply, s}
   end
