@@ -24,6 +24,19 @@ defmodule GenAgentServer.Agent do
     {:noreply, %{s | turns: s.turns + 1}}
   end
 
+  # Runs in the prompt task for every backend event. The session id arrives on
+  # the :session event before the turn ends, so hand it to the manager at once:
+  # state returned here is lost if the turn is interrupted, times out or crashes,
+  # and the manager persists it so the next launch resumes this conversation.
+  @impl true
+  def handle_stream_event(%GenAgent.Event{kind: :session, data: %{session_id: sid}}, s)
+      when is_binary(sid) and sid != "" do
+    send(s.manager, {:session, s.agent, s.backend, sid})
+    s
+  end
+
+  def handle_stream_event(_event, s), do: s
+
   @impl true
   def handle_event(event, s) when is_binary(event),
     do: {:prompt, "External event: #{event}", s}

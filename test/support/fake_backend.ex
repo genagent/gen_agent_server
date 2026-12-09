@@ -64,7 +64,23 @@ defmodule GenAgentServer.FakeBackend do
       Stream.resource(
         fn -> :start end,
         fn
-          :start ->
+          # Like the CLI backends: report the session id as soon as it is known,
+          # then keep going ("session-slow:<ms>") or fail ("session-fail").
+          :start when binary_part(prompt, 0, min(byte_size(prompt), 8)) == "session-" ->
+            early = Event.new(:session, %{session_id: sid})
+
+            case prompt do
+              "session-slow:" <> ms -> {[early], {:sleep, String.to_integer(ms)}}
+              _ -> {[early], :start_after_session}
+            end
+
+          {:sleep, ms} ->
+            Process.sleep(ms)
+            {[Event.new(:result, %{text: "late", session_id: sid})], :done}
+
+          state when state in [:start, :start_after_session] ->
+            _ = state
+
             case prompt do
               "slow:" <> ms -> Process.sleep(String.to_integer(ms))
               "crash" -> raise "boom"
@@ -98,7 +114,7 @@ defmodule GenAgentServer.FakeBackend do
 
             terminal =
               case prompt do
-                "fail" ->
+                p when p in ["fail", "session-fail"] ->
                   Event.new(:error, %{reason: :fake_failure})
 
                 "struct-error" ->

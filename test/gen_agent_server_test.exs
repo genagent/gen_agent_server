@@ -843,6 +843,44 @@ defmodule GenAgentServerTest do
     end
   end
 
+  describe "early session ids" do
+    defp session_of(name), do: elem(GenAgentServer.get_agent(name), 1)["session_id"]
+
+    defp saved_session(path, name),
+      do: path |> File.read!() |> JSON.decode!() |> get_in(["agents", name, "session_id"])
+
+    test "a failed first turn still persists the session id", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      assert session_of("a") == nil
+
+      {:ok, job} = GenAgentServer.ask("a", "session-fail", timeout: 2_000)
+      assert job["status"] == "failed"
+      Process.sleep(50)
+
+      assert sid = session_of("a")
+      assert saved_session(path, "a") == sid
+    end
+
+    test "a watchdog kill mid-turn keeps the conversation across a restart", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a", options: %{"watchdog_ms" => 150})
+
+      {:ok, job} = GenAgentServer.ask("a", "session-slow:1000", timeout: 3_000)
+      assert job["status"] == "failed" and job["error"] =~ "timeout"
+      Process.sleep(50)
+      assert sid = saved_session(path, "a")
+
+      stop_supervised!(GenAgentServer)
+      for {n, _} <- GenAgent.list(), do: GenAgent.stop(n)
+      boot(path)
+
+      assert session_of("a") == sid
+      {:ok, job} = GenAgentServer.ask("a", "again")
+      assert text(job) =~ "history=1" and text(job) =~ "first=session-slow:1000"
+    end
+  end
+
   describe "concurrency" do
     defp running_count, do: GenAgentServer.capacity()["running"]
 
