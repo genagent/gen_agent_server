@@ -66,6 +66,7 @@ defmodule GenAgentServer.MCP.References do
 
   def layering do
     "Agents resolve base options <- base per-backend defaults <- persona.options <- agent.options (later wins; null unsets a key). " <>
-      "\"backend\" is a top-level persona/agent field, not an option. Switching backend starts a new session."
+      "\"backend\" is a top-level persona/agent field, not an option. Switching backend starts a new session. " <>
+      "Runner option for any backend: \"watchdog_ms\" (per-turn deadline in ms, default 600000, or \"infinity\")."
   end
 end

@@ -374,17 +374,36 @@ defmodule GenAgentServer.Manager do
          do: validate(s, persona, spec)
   end
 
+  # Runner options configure the GenAgent process, not the backend, and are
+  # split off before the backend sees the rest.
+  @runner_keys ["watchdog_ms"]
+
   defp validate(s, persona, agent) do
     {backend, options} = Persona.resolve(s.base, persona, agent)
+    {runner, options} = Map.split(options, @runner_keys)
 
     case Map.fetch(s.backends, backend) do
       {:ok, spec} ->
-        with {:ok, opts} <- Backends.validate(spec, options),
-             do: {:ok, {backend, spec.module, opts}}
+        with {:ok, runner} <- runner_opts(runner),
+             {:ok, opts} <- Backends.validate(spec, options),
+             do: {:ok, {backend, spec.module, opts, runner}}
 
       :error ->
         {:error, {:unknown_backend, backend, Map.keys(s.backends)}}
     end
+  end
+
+  defp runner_opts(runner) do
+    Enum.reduce_while(runner, {:ok, []}, fn
+      {"watchdog_ms", v}, {:ok, acc} when is_integer(v) and v > 0 ->
+        {:cont, {:ok, [{:watchdog_ms, v} | acc]}}
+
+      {"watchdog_ms", "infinity"}, {:ok, acc} ->
+        {:cont, {:ok, [{:watchdog_ms, :infinity} | acc]}}
+
+      {k, v}, _ ->
+        {:halt, {:error, {:invalid_option, k, v}}}
+    end)
   end
 
   # Re-parenting `n` also lengthens the chains of everything that extends it.
@@ -471,17 +490,21 @@ defmodule GenAgentServer.Manager do
 
   # Returns the spec as launched, which the caller must store.
   defp launch(n, spec, s) do
-    with {:ok, {backend, mod, opts}} <- resolve_opts(s, spec) do
+    with {:ok, {backend, mod, opts, runner}} <- resolve_opts(s, spec) do
       spec = bind_session(spec, backend)
       opts = if sid = spec["session_id"], do: Keyword.put(opts, :__resume__, sid), else: opts
 
-      case GenAgent.start_agent(GenAgentServer.Agent,
-             name: n,
-             backend: Resumable.wrap(mod),
-             backend_opts: opts,
-             backend_name: backend,
-             agent_name: n,
-             manager: self()
+      case GenAgent.start_agent(
+             GenAgentServer.Agent,
+             runner ++
+               [
+                 name: n,
+                 backend: Resumable.wrap(mod),
+                 backend_opts: opts,
+                 backend_name: backend,
+                 agent_name: n,
+                 manager: self()
+               ]
            ) do
         {:ok, pid} ->
           mon = Process.monitor(pid)

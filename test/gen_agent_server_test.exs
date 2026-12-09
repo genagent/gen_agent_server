@@ -634,6 +634,21 @@ defmodule GenAgentServerTest do
     end
   end
 
+  describe "runner options" do
+    test "watchdog_ms bounds a turn and is not passed to the backend", %{path: path} do
+      boot(path)
+
+      assert {:error, {:invalid_option, "watchdog_ms", "soon"}} =
+               GenAgentServer.start_agent("bad", options: %{"watchdog_ms" => "soon"})
+
+      {:ok, _} = GenAgentServer.start_agent("a", options: %{"watchdog_ms" => 100})
+      {:ok, job} = GenAgentServer.ask("a", "slow:500", timeout: 2_000)
+      assert job["status"] == "failed" and job["error"] =~ "timeout"
+      {:ok, ok} = GenAgentServer.ask("a", "quick", timeout: 2_000)
+      assert ok["status"] == "completed"
+    end
+  end
+
   describe "concurrency" do
     defp running_count, do: GenAgentServer.capacity()["running"]
 
