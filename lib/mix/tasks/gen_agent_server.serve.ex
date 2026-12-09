@@ -44,6 +44,15 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
     allow_remote: :boolean
   ]
 
+  # The default claude_wrapper runner abandons the CLI process when a turn is
+  # interrupted or times out, and it keeps editing files. With forcola
+  # available, kill the whole process group instead, unless configured.
+  defp use_leak_free_claude_runner do
+    if Code.ensure_loaded?(ClaudeWrapper.Runner.Forcola) and
+         Application.get_env(:claude_wrapper, :runner) == nil,
+       do: Application.put_env(:claude_wrapper, :runner, ClaudeWrapper.Runner.Forcola)
+  end
+
   @impl true
   def run(argv) do
     {opts, _rest} = OptionParser.parse!(argv, strict: @switches)
@@ -55,6 +64,8 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
         opts[:http] -> :http
         true -> :stdio
       end
+
+    use_leak_free_claude_runner()
 
     # stdout is the MCP wire in stdio modes: keep Mix and Logger off it.
     if mode in [:stdio, :bridge] do
