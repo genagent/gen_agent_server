@@ -1,23 +1,46 @@
 defmodule GenAgentServer.Agent do
   @moduledoc false
   # GenAgent callback module for every managed agent. Behaviour lives in the
-  # persona's backend options; this module only reports session ids so the
-  # manager can persist them, and turns notify events into turns. Every report
+  # persona's backend options. This module checks the launch directory before
+  # each turn, reports session ids to the manager for persistence, and turns
+  # notify events into prompts. Every report
   # carries the launch token of this process, so the manager can ignore a late
   # report from an agent it has since replaced.
   use GenAgent
 
   @impl true
   def init_agent(opts) do
-    {:ok, Keyword.fetch!(opts, :backend_opts),
+    backend_opts = Keyword.fetch!(opts, :backend_opts)
+
+    {:ok, backend_opts,
      %{
        agent: Keyword.fetch!(opts, :agent_name),
        manager: Keyword.fetch!(opts, :manager),
        backend: Keyword.fetch!(opts, :backend_name),
        launch: Keyword.fetch!(opts, :launch),
+       working_dir: Keyword.get(backend_opts, :working_dir, backend_opts[:cwd]),
        turns: 0
      }}
   end
+
+  # Jobs maps :pre_turn_skipped to :cwd_missing. Keep this the only skip
+  # condition until GenAgent supports a reason on the skip return value.
+  @impl true
+  def pre_turn(prompt, s) do
+    if cwd_exists(s.working_dir) == false,
+      do: {:skip, s},
+      else: {:ok, prompt, s}
+  end
+
+  def cwd_exists(path) when is_binary(path) do
+    case File.stat(path) do
+      {:ok, stat} -> stat.type == :directory
+      {:error, reason} when reason in [:enoent, :enotdir, :badarg] -> false
+      {:error, _} -> nil
+    end
+  end
+
+  def cwd_exists(_path), do: nil
 
   @impl true
   def handle_response(_ref, response, s) do

@@ -39,6 +39,51 @@ defmodule GenAgentServer.RunnerAccessTest do
     {r["isError"], r["structuredContent"] || hd(r["content"])["text"]}
   end
 
+  @tag :tmp_dir
+  test "MCP reports a missing cwd while preserving runner privacy", ctx do
+    dir = Path.join(ctx.tmp_dir, "private-location")
+    File.mkdir!(dir)
+
+    assert {:ok, _} =
+             GenAgentServer.start_agent("open",
+               runner_access: true,
+               options: %{"cwd" => dir}
+             )
+
+    File.rmdir!(dir)
+
+    assert {false, %{"cwd_exists" => false} = description} =
+             call(ctx.runner, "agent_get", %{"agent" => "open"})
+
+    assert description["effective_options"]["cwd"] == "[redacted]"
+    refute inspect(description) =~ dir
+
+    args = %{"agent" => "open", "prompt" => "blocked", "wait_seconds" => 1}
+
+    assert {false,
+            %{
+              "job" =>
+                %{"status" => "failed", "error_info" => %{"kind" => "cwd_missing"}} = admin_job
+            }} =
+             call(ctx.admin, "submit", args)
+
+    assert {false,
+            %{
+              "job" =>
+                %{"status" => "failed", "error" => "cwd_missing", "error_info" => nil} =
+                  runner_job
+            }} =
+             call(ctx.runner, "submit", args)
+
+    refute inspect(runner_job) =~ dir
+
+    assert {false, %{"job" => projected}} =
+             call(ctx.runner, "job_get", %{"job_id" => admin_job["id"]})
+
+    refute Map.has_key?(projected, "error")
+    refute Map.has_key?(projected, "error_info")
+  end
+
   test "runners reach only agents with runner_access and their own run agents", ctx do
     {:ok, _} = GenAgentServer.start_agent("open", persona: "tagger", runner_access: true)
     {:ok, _} = GenAgentServer.start_agent("closed", persona: "tagger")

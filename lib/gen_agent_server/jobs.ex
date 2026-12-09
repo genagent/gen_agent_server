@@ -272,6 +272,9 @@ defmodule GenAgentServer.Jobs do
   end
 
   def handle_info({:gen_agent, :completion, _name, ref, {:error, reason}}, s) do
+    # The managed agent's pre_turn hook skips only for an unavailable cwd.
+    reason = if reason == :pre_turn_skipped, do: :cwd_missing, else: reason
+
     status =
       case reason do
         :interrupted -> "interrupted"
@@ -691,6 +694,7 @@ defmodule GenAgentServer.Jobs do
   defp error_code(_, :cancelled), do: "cancelled"
   defp error_code(_, :interrupted), do: "interrupted"
   defp error_code(_, :not_permitted), do: "not_permitted"
+  defp error_code(_, :cwd_missing), do: "cwd_missing"
 
   defp error_code(_, {tag, _}) when tag in [:agent_gone, :agent_not_running, :agent_down],
     do: "agent_unavailable"

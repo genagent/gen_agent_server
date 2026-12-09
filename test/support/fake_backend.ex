@@ -9,7 +9,7 @@ defmodule GenAgentServer.FakeBackend do
   @behaviour GenAgent.Backend
   alias GenAgent.Event
 
-  @known [:persona_tag, :delay_ms, :mode, :env, :token_note, :scope]
+  @known [:persona_tag, :delay_ms, :mode, :env, :token_note, :scope, :working_dir, :cwd]
 
   @impl true
   def options_schema do
@@ -20,6 +20,8 @@ defmodule GenAgentServer.FakeBackend do
       legacy_flag: %{type: :boolean, internal: true, doc: "managed by the backend"},
       env: %{type: :map, sensitive: true},
       token_note: %{type: :string, secret: true},
+      working_dir: %{type: :string, sensitive: true},
+      cwd: %{type: :string, sensitive: true},
       scope: %{type: :string, sensitive: true, doc: "security posture, not a credential"}
     ]
   end

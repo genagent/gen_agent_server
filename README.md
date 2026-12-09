@@ -114,6 +114,18 @@ Options saved by an earlier version that a schema now marks `internal: true`
 (for example Codex `verbose`) are dropped when the state loads, with a
 warning naming the agent or persona and the key.
 
+#### Working directories
+
+Before each turn the agent checks the `working_dir` it launched with (or its
+legacy alias `cwd`). If the directory has disappeared or is now a file, the
+job fails with `cwd_missing` before the provider runs. Restore the directory
+and submit a new turn to continue the same session.
+
+`agent_get` and `agent_list` report `cwd_exists` as true, false, or null when
+no directory was configured or its state is unknown. Runners see the flag
+only for agents they can access. The check adds no path to the error.
+A directory can still change after the check.
+
 #### Resume
 
 Agents resume with `GenAgent.start_agent(..., resume: session_id)`. The
@@ -198,7 +210,7 @@ error, `"error_info"` also includes `"provider"`, `"kind"`, `"retryable"`, and
 `"status"`. These fields are null when unavailable.
 
 The Jobs process emits `[:gen_agent_server, :job, :submitted]` on submission,
-`[:gen_agent_server, :job, :started]` on the first stream event, and
+`[:gen_agent_server, :job, :started]` on dispatch to the agent, and
 `[:gen_agent_server, :job, :finished]` on settlement. All three carry
 `:job_id`, `:agent`, `:persona`, `:backend`, `:status`, and `:ephemeral`
 metadata. Submission measures `:system_time` in native units. Start and finish

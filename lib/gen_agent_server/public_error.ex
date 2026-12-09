@@ -16,6 +16,7 @@ defmodule GenAgentServer.PublicError do
     }
   end
 
+  def info(:cwd_missing), do: %{"kind" => "cwd_missing"}
   def info(_reason), do: nil
 
   def describe(%GenAgent.Backend.Error{kind: :session_not_found}),
