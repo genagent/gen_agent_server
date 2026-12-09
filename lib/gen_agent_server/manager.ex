@@ -34,7 +34,12 @@ defmodule GenAgentServer.Manager do
       active_backends: %{},
       monitors: %{},
       restarts: %{},
-      crashed: MapSet.new()
+      crashed: MapSet.new(),
+      # A fresh id per agent definition: kept across crash restarts and
+      # updates, new when a name is stopped and created again.
+      incarnations: %{},
+      # The Jobs process, which gets {:agent_target, ...} pushes.
+      listener: nil
     }
 
     {:ok, state, {:continue, :boot}}
@@ -44,6 +49,8 @@ defmodule GenAgentServer.Manager do
   def handle_continue(:boot, s) do
     s =
       Enum.reduce(s.agents, s, fn {name, spec}, acc ->
+        acc = put_in(acc.incarnations[name], random_id(6))
+
         case launch(name, spec, acc) do
           {:ok, acc, spec} ->
             Logger.info(
@@ -130,10 +137,10 @@ defmodule GenAgentServer.Manager do
          :ok <- object(spec["options"]),
          :ok <- if(known?(s, n), do: {:error, {:already_exists, n}}, else: :ok),
          :ok <- capacity(s, ephemeral?),
-         {:ok, s, spec} <- launch(n, spec, s) do
+         {:ok, s, spec} <- launch(n, spec, put_in(s.incarnations[n], random_id(6))) do
       s = if ephemeral?, do: put_in(s.ephemeral[n], spec), else: put_in(s.agents[n], spec)
       save(s)
-      {:reply, {:ok, n}, s}
+      {:reply, {:ok, n}, notify(s, n)}
     else
       e -> {:reply, e, s}
     end
@@ -166,12 +173,12 @@ defmodule GenAgentServer.Manager do
            {:ok, s, new} <- launch(n, new, s) do
         s = store_spec(s, n, new)
         save(s)
-        {:reply, {:ok, describe(s, n, new)}, s}
+        {:reply, {:ok, describe(s, n, new)}, notify(s, n)}
       else
         {:error, _} = e ->
           # Keep the agent running on its old definition if the new one failed.
           s = if Map.has_key?(s.pids, n), do: s, else: relaunch(n, spec, s)
-          {:reply, e, s}
+          {:reply, e, notify(s, n)}
       end
     else
       e -> {:reply, e, s}
@@ -187,11 +194,12 @@ defmodule GenAgentServer.Manager do
         | agents: Map.delete(s.agents, n),
           ephemeral: Map.delete(s.ephemeral, n),
           crashed: MapSet.delete(s.crashed, n),
-          restarts: Map.delete(s.restarts, n)
+          restarts: Map.delete(s.restarts, n),
+          incarnations: Map.delete(s.incarnations, n)
       }
 
       save(s)
-      {:reply, :ok, s}
+      {:reply, :ok, notify(s, n)}
     else
       {:reply, {:error, {:unknown_agent, n}}, s}
     end
@@ -211,21 +219,19 @@ defmodule GenAgentServer.Manager do
 
   def handle_call({:whereis, n}, _f, s), do: {:reply, Map.get(s.pids, n), s}
 
-  def handle_call({:agent_meta, n}, _f, s) do
+  # Jobs subscribes once and gets every known agent's target; after that the
+  # manager pushes changes, so Jobs never blocks on the manager to dispatch.
+  def handle_call({:subscribe, pid}, _f, s) do
+    targets =
+      for {n, spec} <- Map.merge(s.agents, s.ephemeral), into: %{}, do: {n, target(s, n, spec)}
+
+    {:reply, targets, %{s | listener: pid}}
+  end
+
+  def handle_call({:job_target, n}, _f, s) do
     case fetch_spec(s, n) do
-      {:ok, spec} ->
-        # Prefer the backend the running agent was launched with.
-        backend = Map.get(s.active_backends, n) || elem(resolve(s, spec), 0)
-
-        {:reply,
-         %{
-           "backend" => backend,
-           "persona" => spec["persona"],
-           "ephemeral" => Map.has_key?(s.ephemeral, n)
-         }, s}
-
-      _ ->
-        {:reply, nil, s}
+      {:ok, spec} -> {:reply, target(s, n, spec), s}
+      _ -> {:reply, nil, s}
     end
   end
 
@@ -256,10 +262,17 @@ defmodule GenAgentServer.Manager do
         active_backends: Map.delete(s.active_backends, n)
     }
 
-    if n && known?(s, n) && abnormal?(reason) do
-      restart_crashed(n, reason, s)
-    else
-      {:noreply, s}
+    cond do
+      n && known?(s, n) && abnormal?(reason) ->
+        # Tell Jobs the agent is down before trying to bring it back.
+        {:noreply, s} = restart_crashed(n, reason, notify(s, n))
+        {:noreply, notify(s, n)}
+
+      n ->
+        {:noreply, notify(s, n)}
+
+      true ->
+        {:noreply, s}
     end
   end
 
@@ -380,6 +393,31 @@ defmodule GenAgentServer.Manager do
   defp bind_session(spec, backend) do
     session_id = if spec["session_backend"] in [nil, backend], do: spec["session_id"]
     Map.merge(spec, %{"session_id" => session_id, "session_backend" => backend})
+  end
+
+  defp target(s, n, spec) do
+    %{
+      pid: s.pids[n],
+      # The backend the running agent was launched with, else the one it would get.
+      backend: Map.get(s.active_backends, n) || elem(resolve(s, spec), 0),
+      persona: spec["persona"],
+      ephemeral: Map.has_key?(s.ephemeral, n),
+      incarnation: s.incarnations[n],
+      crashed: MapSet.member?(s.crashed, n)
+    }
+  end
+
+  defp notify(%{listener: nil} = s, _n), do: s
+
+  defp notify(s, n) do
+    msg =
+      case fetch_spec(s, n) do
+        {:ok, spec} -> {:agent_target, n, target(s, n, spec)}
+        _ -> {:agent_removed, n}
+      end
+
+    send(s.listener, msg)
+    s
   end
 
   defp relaunch(n, spec, s) do

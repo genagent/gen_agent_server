@@ -708,6 +708,88 @@ defmodule GenAgentServerTest do
       assert t =~ "after-restart"
     end
 
+    test "a job queued before a backend switch runs on, and is limited by, the new backend",
+         %{path: path} do
+      backends =
+        Map.put(@backends, "fake2", %{module: GenAgentServer.FakeBackend, atom_values: ["mode"]})
+
+      boot(path, backends: backends, max_concurrent_per_backend: %{"fake" => 1})
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, blocker} = GenAgentServer.run("slow:400")
+      Process.sleep(20)
+      {:ok, first} = GenAgentServer.submit("a", "one")
+      {:ok, second} = GenAgentServer.submit("a", "two")
+      assert {:ok, %{"status" => "queued"}} = GenAgentServer.get_job(first)
+      {:ok, _} = GenAgentServer.update_agent("a", %{"backend" => "fake2"})
+
+      # Neither waits for the busy "fake" slot, and order is kept.
+      assert {:ok, %{"status" => "completed", "backend" => "fake2"} = j1} =
+               GenAgentServer.await(first, 300)
+
+      assert {:ok, %{"status" => "completed"} = j2} = GenAgentServer.await(second, 300)
+      assert j1["started_at"] <= j2["started_at"]
+      assert {:ok, %{"status" => "running"}} = GenAgentServer.get_job(blocker)
+    end
+
+    test "queued jobs never reach a new agent created under the same name", %{path: path} do
+      boot(path, max_concurrent: 1)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, _} = GenAgentServer.start_agent("b")
+      {:ok, _blocker} = GenAgentServer.submit("b", "slow:200")
+      {:ok, stale} = GenAgentServer.submit("a", "stale-prompt")
+      :ok = GenAgentServer.stop_agent("a")
+      {:ok, _} = GenAgentServer.start_agent("a")
+
+      assert {:ok, %{"status" => "failed", "error" => error}} = GenAgentServer.await(stale, 1_000)
+      assert error =~ "agent_gone"
+      {:ok, job} = GenAgentServer.ask("a", "fresh", timeout: 5_000)
+      refute text(job) =~ "stale-prompt"
+    end
+
+    test "dispatch and settlement do not wait on a blocked manager", %{path: path} do
+      boot(path, max_concurrent: 4)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, first} = GenAgentServer.submit("a", "slow:100")
+      manager = Process.whereis(GenAgentServer.Manager)
+      :sys.suspend(manager)
+
+      try do
+        {:ok, second} = GenAgentServer.submit("a", "two")
+        assert {:ok, %{"status" => "completed"}} = GenAgentServer.await(first, 2_000)
+        assert {:ok, %{"status" => "completed"}} = GenAgentServer.await(second, 2_000)
+      after
+        :sys.resume(manager)
+      end
+    end
+
+    test "jobs queued behind a crash wait for the restarted agent", %{path: path} do
+      boot(path, max_concurrent: 10)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, running} = GenAgentServer.submit("a", "slow:300")
+      {:ok, queued} = GenAgentServer.submit("a", "after-crash")
+      Process.sleep(30)
+      Process.exit(GenAgent.whereis("a"), :kill)
+
+      assert {:ok, %{"status" => "failed"}} = GenAgentServer.await(running, 2_000)
+
+      assert {:ok, %{"status" => "completed", "result" => %{"text" => t}}} =
+               GenAgentServer.await(queued, 2_000)
+
+      assert t =~ "after-crash"
+    end
+
+    test "the queue is bounded and prompts are dropped once dispatched", %{path: path} do
+      boot(path, max_concurrent: 1, max_pending: 2)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, running} = GenAgentServer.submit("a", "slow:200")
+      {:ok, _} = GenAgentServer.submit("a", "q1")
+      {:ok, _} = GenAgentServer.submit("a", "q2")
+      assert {:error, {:queue_full, 2}} = GenAgentServer.submit("a", "q3")
+
+      table = GenAgentServer.Jobs.table(GenAgentServer.Jobs)
+      assert [{_, _, %{prompt: nil}}] = :ets.lookup(table, running)
+    end
+
     test "fan-out beyond max_agents works for ephemeral runs", %{path: path} do
       boot(path, max_agents: 2, max_concurrent: 4)
       ids = for _ <- 1..10, do: elem(GenAgentServer.run("hi"), 1)

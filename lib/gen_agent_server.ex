@@ -52,7 +52,7 @@ defmodule GenAgentServer do
       wait as `"queued"`. `:infinity` disables the limit.
     * `:max_concurrent_per_backend` — e.g. `%{"codex" => 2}`.
     * `:max_agents` (32 persistent), `:max_ephemeral` (256 `run` agents),
-      `:job_ttl_ms` (1h), `:max_jobs` (1000 retained).
+      `:job_ttl_ms` (1h), `:max_jobs` (1000 retained), `:max_pending` (1000 queued).
   """
 
   use Supervisor
@@ -83,7 +83,13 @@ defmodule GenAgentServer do
       {GenAgentServer.Manager, Keyword.put(opts, :name, manager)},
       {GenAgentServer.Jobs,
        Keyword.merge(
-         Keyword.take(opts, [:job_ttl_ms, :max_jobs, :max_concurrent, :max_concurrent_per_backend]),
+         Keyword.take(opts, [
+           :job_ttl_ms,
+           :max_jobs,
+           :max_pending,
+           :max_concurrent,
+           :max_concurrent_per_backend
+         ]),
          name: jobs(name),
          manager: manager,
          usage: usage_server(name)
