@@ -689,8 +689,8 @@ defmodule GenAgentServerTest do
                 "usage" => %{
                   "input_tokens" => 1,
                   "output_tokens" => 2,
-                  "cache_read_input_tokens" => 3,
-                  "cache_creation_input_tokens" => 4
+                  "cached_input_tokens" => 3,
+                  "cache_write_input_tokens" => 4
                 }
               }} = GenAgentServer.ask("a", "priced-failure")
 
@@ -771,8 +771,8 @@ defmodule GenAgentServerTest do
       assert %{
                "input_tokens" => 1,
                "output_tokens" => 2,
-               "cache_read_input_tokens" => 3,
-               "cache_creation_input_tokens" => 4
+               "cached_input_tokens" => 3,
+               "cache_write_input_tokens" => 4
              } = usage
 
       for {event, status} <- Enum.zip(events, ["queued", "running", "completed"]) do

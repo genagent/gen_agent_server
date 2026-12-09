@@ -83,17 +83,18 @@ defmodule GenAgentServer.FakeBackend do
                 do: [Event.new(:tool_use, %{name: "Read", input: %{}})],
                 else: []
 
-            usage = %{input_tokens: 1, output_tokens: 2}
-            result = %{text: text, session_id: sid}
+            # The normalized keys documented in GenAgent.Event.
+            usage =
+              if prompt in ["priced", "priced-failure"],
+                do: %{
+                  input_tokens: 1,
+                  output_tokens: 2,
+                  cached_input_tokens: 3,
+                  cache_write_input_tokens: 4
+                },
+                else: %{input_tokens: 1, output_tokens: 2}
 
-            raw = %{
-              "usage" => %{
-                "input_tokens" => 1,
-                "output_tokens" => 2,
-                "cache_read_input_tokens" => 3,
-                "cache_creation_input_tokens" => 4
-              }
-            }
+            result = %{text: text, session_id: sid}
 
             terminal =
               case prompt do
@@ -120,10 +121,10 @@ defmodule GenAgentServer.FakeBackend do
 
                 "priced-failure" ->
                   reason = GenAgent.Backend.Error.normalize(:claude, %{cost_usd: 0.125})
-                  Event.new(:error, %{reason: reason, data: raw})
+                  Event.new(:error, %{reason: reason})
 
                 "priced" ->
-                  Event.new(:result, Map.merge(result, %{cost_usd: 0.125, raw: raw}))
+                  Event.new(:result, Map.merge(result, %{cost_usd: 0.125}))
 
                 _ ->
                   Event.new(:result, result)

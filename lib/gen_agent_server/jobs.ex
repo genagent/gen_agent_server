@@ -134,8 +134,7 @@ defmodule GenAgentServer.Jobs do
           mon: nil,
           submitted: System.monotonic_time(),
           usage: nil,
-          cost_usd: nil,
-          raw_cache: %{}
+          cost_usd: nil
         }
 
         :ets.insert(s.table, {id, job, priv})
@@ -396,30 +395,12 @@ defmodule GenAgentServer.Jobs do
     do: %{priv | usage: jsonable(data), cost_usd: cost_usd(data) || priv.cost_usd}
 
   defp capture_usage(priv, %{kind: :result, data: data}),
-    do: capture_terminal(priv, data, Map.get(data, :raw))
+    do: %{priv | cost_usd: cost_usd(data) || priv.cost_usd}
 
-  defp capture_usage(priv, %{kind: :error, data: %{reason: reason} = data}),
-    do: capture_terminal(priv, reason, Map.get(data, :data))
+  defp capture_usage(priv, %{kind: :error, data: %{reason: reason}}),
+    do: %{priv | cost_usd: cost_usd(reason) || priv.cost_usd}
 
   defp capture_usage(priv, _event), do: priv
-
-  # Claude keeps its cache counters in the raw terminal usage.
-  defp capture_terminal(priv, data, raw) do
-    cache =
-      case raw do
-        %{"usage" => %{} = usage} ->
-          for key <- ["cache_read_input_tokens", "cache_creation_input_tokens"],
-              value = Map.get(usage, key),
-              is_integer(value) and value >= 0,
-              into: %{},
-              do: {key, value}
-
-        _ ->
-          %{}
-      end
-
-    %{priv | cost_usd: cost_usd(data) || priv.cost_usd, raw_cache: cache}
-  end
 
   defp cost_usd(%GenAgent.Backend.Error{raw: raw}), do: cost_usd(raw)
   defp cost_usd(%_{}), do: nil
@@ -606,12 +587,6 @@ defmodule GenAgentServer.Jobs do
     [{_, job, priv}] = :ets.lookup(s.table, id)
 
     usage = get_in(result, ["usage"]) || priv.usage
-
-    usage =
-      case priv.raw_cache do
-        cache when map_size(cache) == 0 -> usage
-        cache -> Map.merge(cache, usage || %{})
-      end
 
     cost = priv.cost_usd || cost_usd(usage)
 
