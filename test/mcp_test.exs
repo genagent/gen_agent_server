@@ -1,18 +1,26 @@
 defmodule GenAgentServer.MCPTest do
   use ExUnit.Case, async: false
 
-  setup do
+  setup context do
     for {n, _} <- GenAgent.list(), do: GenAgent.stop(n)
+
+    path = if context[:tmp_dir], do: Path.join(context.tmp_dir, "state.json")
+
+    store =
+      if path,
+        do: {GenAgentServer.Store.File, path: path},
+        else: {GenAgentServer.Store.Memory, []}
 
     start_supervised!(
       {GenAgentServer,
+       store: store,
        backends: %{"fake" => %{module: GenAgentServer.FakeBackend, atom_values: ["mode"]}},
        base: %{"backend" => "fake", "options" => %{}},
        personas: %{"tagger" => %{"description" => "tags", "options" => %{"persona_tag" => "T"}}}}
     )
 
     {:ok, client} = Snodo.Client.direct(GenAgentServer.MCP.runtime())
-    {:ok, c: client}
+    {:ok, c: client, path: path}
   end
 
   defp call(c, tool, args) do
@@ -64,6 +72,28 @@ defmodule GenAgentServer.MCPTest do
              call(c, "job_wait", %{"job_id" => id, "wait_seconds" => 5})
 
     assert {false, %{"jobs" => [%{"id" => ^id}]}} = call(c, "job_list", %{})
+  end
+
+  @tag :tmp_dir
+  test "store write failures reach MCP and leave Manager and Jobs running", %{c: c, path: path} do
+    assert {false, _} = call(c, "agent_start", %{"agent" => "a"})
+    manager = Process.whereis(GenAgentServer.Manager)
+    jobs = Process.whereis(GenAgentServer.Jobs)
+
+    File.rm!(path)
+    File.mkdir!(path)
+
+    assert {true, message} = call(c, "persona_put", %{"persona" => "added", "options" => %{}})
+    assert message =~ "change applied in memory, but store save failed"
+    assert {false, _} = call(c, "persona_get", %{"persona" => "added"})
+
+    assert {false, %{"job" => %{"status" => "completed"}}} =
+             call(c, "submit", %{"agent" => "a", "prompt" => "hi", "wait_seconds" => 5})
+
+    assert {false, %{"agents" => [%{"has_session" => true}]}} = call(c, "agent_list", %{})
+    assert Process.whereis(GenAgentServer.Manager) == manager
+    assert Process.whereis(GenAgentServer.Jobs) == jobs
+    assert File.ls!(Path.dirname(path)) == ["state.json"]
   end
 
   test "persona and agent lifecycle with readable errors", %{c: c} do

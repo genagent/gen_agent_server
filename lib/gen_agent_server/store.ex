@@ -43,10 +43,25 @@ defmodule GenAgentServer.Store.File do
 
   @impl true
   def save(path, state) do
-    File.mkdir_p!(Path.dirname(path))
-    tmp = path <> ".tmp"
-    File.write!(tmp, JSON.encode!(state))
-    File.chmod!(tmp, 0o600)
-    File.rename!(tmp, path)
+    tmp =
+      path <> "." <> Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false) <> ".tmp"
+
+    with {:ok, json} <- encode(state),
+         :ok <- File.mkdir_p(Path.dirname(path)),
+         :ok <- File.write(tmp, "", [:exclusive]) do
+      try do
+        with :ok <- File.chmod(tmp, 0o600),
+             :ok <- File.write(tmp, json),
+             do: File.rename(tmp, path)
+      after
+        File.rm(tmp)
+      end
+    end
+  end
+
+  defp encode(state) do
+    {:ok, JSON.encode!(state)}
+  rescue
+    _ -> {:error, :invalid_store_state}
   end
 end

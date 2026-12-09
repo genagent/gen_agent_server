@@ -451,6 +451,9 @@ if Code.ensure_loaded?(Snodo.Server) do
       do:
         "this change would break persona #{inspect(PublicError.label(name))}, which extends it: #{describe(reason)}"
 
+    defp describe({:store_save_failed, reason}),
+      do: "change applied in memory, but store save failed: #{PublicError.describe(reason)}"
+
     defp describe(reason), do: PublicError.describe(reason)
   end
 

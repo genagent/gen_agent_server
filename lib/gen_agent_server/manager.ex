@@ -102,8 +102,8 @@ defmodule GenAgentServer.Manager do
          {:ok, _} <- validate(s, merged, %{}),
          :ok <- valid_descendants(s, personas, n) do
       s = put_in(s.personas[n], persona)
-      save(s)
-      {:reply, {:ok, %{"persona" => n, "agents_using" => agents_using(s, n)}}, s}
+      reply = save(s, {:ok, %{"persona" => n, "agents_using" => agents_using(s, n)}})
+      {:reply, reply, s}
     else
       e -> {:reply, e, s}
     end
@@ -121,8 +121,7 @@ defmodule GenAgentServer.Manager do
 
       true ->
         s = %{s | personas: Map.delete(s.personas, n)}
-        save(s)
-        {:reply, :ok, s}
+        {:reply, save(s), s}
     end
   end
 
@@ -136,8 +135,8 @@ defmodule GenAgentServer.Manager do
          :ok <- capacity(s, ephemeral?),
          {:ok, s, spec} <- launch(n, spec, put_in(s.incarnations[n], random_id(6))) do
       s = if ephemeral?, do: put_in(s.ephemeral[n], spec), else: put_in(s.agents[n], spec)
-      save(s)
-      {:reply, {:ok, n}, notify(s, n)}
+      reply = if ephemeral?, do: {:ok, n}, else: save(s, {:ok, n})
+      {:reply, reply, notify(s, n)}
     else
       e -> {:reply, e, s}
     end
@@ -169,8 +168,9 @@ defmodule GenAgentServer.Manager do
            s <- halt(n, s),
            {:ok, s, new} <- launch(n, new, s) do
         s = store_spec(s, n, new)
-        save(s)
-        {:reply, {:ok, describe(s, n, new)}, notify(s, n)}
+        reply = {:ok, describe(s, n, new)}
+        reply = if Map.has_key?(s.agents, n), do: save(s, reply), else: reply
+        {:reply, reply, notify(s, n)}
       else
         {:error, _} = e ->
           # Keep the agent running on its old definition if the new one failed.
@@ -184,6 +184,7 @@ defmodule GenAgentServer.Manager do
 
   def handle_call({:agent_stop, n}, _f, s) do
     if known?(s, n) do
+      persistent? = Map.has_key?(s.agents, n)
       s = halt(n, s)
 
       s = %{
@@ -195,8 +196,8 @@ defmodule GenAgentServer.Manager do
           incarnations: Map.delete(s.incarnations, n)
       }
 
-      save(s)
-      {:reply, :ok, notify(s, n)}
+      reply = if persistent?, do: save(s), else: :ok
+      {:reply, reply, notify(s, n)}
     else
       {:reply, {:error, {:unknown_agent, n}}, s}
     end
@@ -659,15 +660,17 @@ defmodule GenAgentServer.Manager do
   defp or_error(:error, e), do: {:error, e}
   defp random_id(bytes), do: :crypto.strong_rand_bytes(bytes) |> Base.encode16(case: :lower)
 
-  defp save(%{store: {mod, ref}} = s) do
+  defp save(%{store: {mod, ref}} = s, reply \\ :ok) do
     case mod.save(ref, %{"personas" => s.personas, "agents" => s.agents}) do
       :ok ->
-        :ok
+        reply
 
       {:error, reason} ->
         Logger.error(
           "gen_agent_server: store save failed: #{GenAgentServer.PublicError.describe(reason)}"
         )
+
+        {:error, {:store_save_failed, reason}}
     end
   end
 end
