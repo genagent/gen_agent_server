@@ -1020,8 +1020,16 @@ defmodule GenAgentServer.Manager do
   end
 
   defp summary(s, n, spec) do
-    {backend, _} = resolve(s, spec)
-    status = (pid = s.pids[n]) && safe_status(pid)
+    {backend, options} = resolve(s, spec)
+    pid = s.pids[n]
+    status = pid && safe_status(pid)
+
+    working_dir =
+      case status do
+        %{agent_state: %{working_dir: path}} -> path
+        nil when is_nil(pid) -> Map.get(options, "working_dir", options["cwd"])
+        _ -> nil
+      end
 
     %{
       "name" => n,
@@ -1036,6 +1044,7 @@ defmodule GenAgentServer.Manager do
         end,
       "queued" => (is_map(status) && status.queued) || 0,
       "turns" => (is_map(status) && status.agent_state[:turns]) || 0,
+      "cwd_exists" => GenAgentServer.Agent.cwd_exists(working_dir),
       "runner_access" => runner_access?(spec),
       "has_session" => is_binary(spec["session_id"])
     }

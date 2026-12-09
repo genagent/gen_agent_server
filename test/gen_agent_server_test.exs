@@ -23,6 +23,107 @@ defmodule GenAgentServerTest do
 
   defp text(job), do: job["result"]["text"]
 
+  @tag :tmp_dir
+  test "queued turns check the launched working directory and recover in the same session", %{
+    path: path,
+    tmp_dir: tmp_dir
+  } do
+    dir = Path.join(tmp_dir, "worktree")
+    File.mkdir!(dir)
+
+    boot(path,
+      max_concurrent: 1,
+      base: %{"backend" => "fake", "options" => %{"working_dir" => tmp_dir}},
+      personas: %{"project" => %{"options" => %{"working_dir" => dir, "cwd" => tmp_dir}}}
+    )
+
+    assert {:ok, _} = GenAgentServer.start_agent("project", persona: "project")
+    assert {:ok, _} = GenAgentServer.start_agent("blocker")
+    assert {:ok, first} = GenAgentServer.ask("project", "first", timeout: 1_000)
+    assert %{"status" => "completed", "result" => %{"session_id" => sid}} = first
+    assert {:ok, %{"cwd_exists" => true}} = GenAgentServer.get_agent("project")
+
+    # Persona edits apply at the next launch. The running agent still uses dir.
+    assert {:ok, _} =
+             GenAgentServer.put_persona("project", %{"options" => %{"working_dir" => tmp_dir}})
+
+    pid = GenAgent.whereis("blocker")
+    :sys.suspend(pid)
+
+    {blocker, queued} =
+      try do
+        assert {:ok, blocker} = GenAgentServer.submit("blocker", "hold slot")
+        assert {:ok, queued} = GenAgentServer.submit("project", "should never reach the backend")
+        assert {:ok, %{"status" => "queued"}} = GenAgentServer.get_job(queued)
+        File.rmdir!(dir)
+        {blocker, queued}
+      after
+        :sys.resume(pid)
+      end
+
+    assert {:ok, %{"status" => "completed"}} = GenAgentServer.await(blocker, 1_000)
+
+    assert {:ok,
+            %{
+              "status" => "failed",
+              "error" => "cwd_missing",
+              "error_info" => %{"kind" => "cwd_missing"},
+              "result" => nil
+            }} = GenAgentServer.await(queued, 1_000)
+
+    assert GenAgentServer.job_error_code(queued) == "cwd_missing"
+
+    assert {:ok, %{"cwd_exists" => false, "session_id" => ^sid}} =
+             GenAgentServer.get_agent("project")
+
+    File.mkdir!(dir)
+    assert {:ok, recovered} = GenAgentServer.ask("project", "recovered", timeout: 1_000)
+    assert %{"status" => "completed", "result" => %{"session_id" => ^sid}} = recovered
+    assert text(recovered) =~ "history=1 | first=first"
+    assert {:ok, %{"cwd_exists" => true}} = GenAgentServer.get_agent("project")
+  end
+
+  @tag :tmp_dir
+  test "a missing worktree at startup preserves the saved session", %{path: path, tmp_dir: root} do
+    dir = Path.join(root, "removed")
+    spec = %{"session_id" => "saved", "options" => %{"working_dir" => dir}}
+    boot(path, agents: %{"project" => spec})
+
+    assert [%{"name" => "project", "cwd_exists" => false}] = GenAgentServer.list_agents()
+    assert {:ok, %{"error" => "cwd_missing"}} = GenAgentServer.ask("project", "blocked")
+    assert {:ok, %{"session_id" => "saved"}} = GenAgentServer.get_agent("project")
+
+    File.mkdir!(dir)
+    assert {:ok, %{"result" => %{"session_id" => "saved"}}} = GenAgentServer.ask("project", "ok")
+  end
+
+  @tag :tmp_dir
+  test "a null working_dir falls back to cwd and an unset directory keeps the backend default",
+       %{path: path, tmp_dir: tmp_dir} do
+    file = Path.join(tmp_dir, "regular-file")
+    File.write!(file, "")
+
+    boot(path, base: %{"backend" => "fake", "options" => %{"working_dir" => tmp_dir}})
+
+    assert {:ok, _} =
+             GenAgentServer.start_agent("alias",
+               options: %{"working_dir" => nil, "cwd" => file}
+             )
+
+    assert {:ok, %{"cwd_exists" => false}} = GenAgentServer.get_agent("alias")
+
+    assert {:ok, %{"status" => "failed", "error" => "cwd_missing"}} =
+             GenAgentServer.ask("alias", "blocked", timeout: 1_000)
+
+    assert {:ok, _} = GenAgentServer.start_agent("unset", options: %{"working_dir" => nil})
+    assert {:ok, %{"cwd_exists" => nil}} = GenAgentServer.get_agent("unset")
+
+    assert {:ok, %{"status" => "completed"}} =
+             GenAgentServer.ask("unset", "allowed", timeout: 1_000)
+
+    assert GenAgentServer.Agent.cwd_exists(<<"bad", 0, "path">>) == false
+  end
+
   describe "personas" do
     test "schema-less and unknown backends redact every option on reads", %{path: path} do
       options = %{"env" => %{"DEMO" => "private"}, "mode" => "private-mode"}
