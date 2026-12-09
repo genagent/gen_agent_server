@@ -373,7 +373,41 @@ start that agents of that backend inherit the server environment.
 
 Tools: `backends_list`, `options_reference`, `persona_list/get/put/delete`,
 `agent_list/get/start/update/stop/delete/notify`, `run`, `submit`, `job_wait`,
-`job_get`, `job_list`, `job_cancel`, `usage`.
+`job_get`, `job_list`, `job_cancel`, `monitor`, `usage`.
+
+### Monitoring live work
+
+Use `bin/gas monitor '{"limit":5}'` or `GenAgentServer.monitor(limit: 5)`
+to inspect the queue without fetching transcripts. The snapshot includes
+running and queued counts, the oldest queue age, an oldest-first sample of
+active jobs and the number omitted. The sample defaults to 10 jobs and
+accepts limits from 1 to 50. Terminal counts cover retained jobs and fall
+as jobs expire. A restart clears these counts.
+
+For a running job, compare `event_count` and `last_event_age_ms` across
+snapshots. A null age means no stream event has arrived. A quiet interval
+alone cannot tell you whether the provider is stuck. `elapsed_ms` starts at
+submission. `queue_ms` stops increasing at dispatch. Use the job ID with
+`job_get` for details or `job_wait` to wait for a particular result.
+
+Admins also see global limits, backend load and limits, the backend for
+each sampled job and why a job is queued. An agent can be busy even when
+its backend has a free slot. The capacity view includes up to 20 backends,
+prioritizing saturated ones. Invalid UTF-8 names and names over 64 bytes
+are omitted from capacity
+and appear as null on jobs. A null limit means unlimited.
+
+The MCP server derives the scope from the authenticated caller. Runners
+see counts and samples for runner-created work on accessible agents, plus
+retained outcomes of their one-off runs. They cannot see global capacity,
+backend names or queue reasons. Filtering happens before counting and
+sampling. All clients using the runner token share this scope. The Elixir
+API defaults to admin and accepts `role: :runner` for a restricted view.
+
+Queued work stays visible during automatic agent restarts. Restoring access
+to the same agent restores its retained counts. Reusing a removed agent's
+name does not. Each snapshot scans retained jobs inside the scheduler.
+Leave time between polls and use `job_wait` when waiting on a known job.
 
 ### Polling without loading results
 

@@ -141,12 +141,14 @@ defmodule GenAgentServer.Jobs do
           created_by: if(meta[:actor] == :runner, do: :runner, else: :admin),
           prompt: prompt,
           incarnation: target.incarnation,
+          target_ephemeral: target.ephemeral,
           revision: target[:revision],
           ref: nil,
           pid: nil,
           mon: nil,
           submitted: System.monotonic_time(),
           dispatched: nil,
+          last_event: nil,
           usage: nil,
           cost_usd: nil
         }
@@ -169,6 +171,10 @@ defmodule GenAgentServer.Jobs do
        "running_by_backend" => by_backend,
        "queued" => length(s.pending)
      }, s}
+  end
+
+  def handle_call({:monitor, role, limit}, _from, s) do
+    {:reply, GenAgentServer.Monitor.snapshot(s, role, limit, @terminal), s}
   end
 
   def handle_call({:await, id, timeout}, from, s) do
@@ -262,7 +268,8 @@ defmodule GenAgentServer.Jobs do
       first? = job["progress"]["events"] == 0
       received = System.monotonic_time()
       job = progress(job, event)
-      :ets.insert(s.table, {id, job, capture_usage(priv, event)})
+      priv = priv |> Map.put(:last_event, received) |> capture_usage(event)
+      :ets.insert(s.table, {id, job, priv})
 
       if first? do
         emit(:first_event, job, %{

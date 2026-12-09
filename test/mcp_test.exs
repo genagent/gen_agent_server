@@ -40,7 +40,7 @@ defmodule GenAgentServer.MCPTest do
 
     assert names ==
              ~w(agent_delete agent_get agent_list agent_notify agent_start agent_stop agent_update backends_list
-                       job_cancel job_get job_list job_wait options_reference persona_delete persona_get
+                       job_cancel job_get job_list job_wait monitor options_reference persona_delete persona_get
                        persona_list persona_put run submit usage)
   end
 
