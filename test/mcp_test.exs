@@ -1,0 +1,261 @@
+defmodule GenAgentServer.MCPTest do
+  use ExUnit.Case, async: false
+
+  setup context do
+    for {n, _} <- GenAgent.list(), do: GenAgent.stop(n)
+
+    path = if context[:tmp_dir], do: Path.join(context.tmp_dir, "state.json")
+
+    store =
+      if path,
+        do: {GenAgentServer.Store.File, path: path},
+        else: {GenAgentServer.Store.Memory, []}
+
+    start_supervised!(
+      {GenAgentServer,
+       store: store,
+       backends: %{"fake" => %{module: GenAgentServer.FakeBackend, atom_values: ["mode"]}},
+       base: %{"backend" => "fake", "options" => %{}},
+       personas: %{"tagger" => %{"description" => "tags", "options" => %{"persona_tag" => "T"}}}}
+    )
+
+    {:ok, client} = Snodo.Client.direct(GenAgentServer.MCP.runtime())
+    {:ok, c: client, path: path}
+  end
+
+  defp call(c, tool, args) do
+    {:ok, r} = Snodo.Client.call_tool(c, tool, args, timeout: 30_000)
+    {r["isError"], r["structuredContent"] || hd(r["content"])["text"]}
+  end
+
+  test "tool catalog", %{c: c} do
+    {:ok, tools} = Snodo.Client.list_tools(c)
+    names = Enum.map(tools, & &1["name"]) |> Enum.sort()
+
+    assert names ==
+             ~w(agent_delete agent_get agent_list agent_notify agent_start agent_stop agent_update backends_list
+                       job_cancel job_get job_list job_wait options_reference persona_delete persona_get
+                       persona_list persona_put run submit usage)
+  end
+
+  test "run waits for the subagent and returns its result", %{c: c} do
+    assert {false, %{"job" => %{"status" => "completed", "result" => %{"text" => text}}}} =
+             call(c, "run", %{"prompt" => "hello", "persona" => "tagger", "wait_seconds" => 5})
+
+    assert text =~ "[T] hello"
+  end
+
+  test "usage exposes totals and filters", %{c: c} do
+    assert {false, %{"agent" => "a"}} =
+             call(c, "agent_start", %{"agent" => "a", "persona" => "tagger"})
+
+    assert {false, %{"job" => %{"status" => "completed"}}} =
+             call(c, "submit", %{"agent" => "a", "prompt" => "hi", "wait_seconds" => 5})
+
+    assert {false, %{"total" => %{"input_tokens" => 1, "output_tokens" => 2}}} =
+             call(c, "usage", %{})
+
+    assert {false, %{"agents" => %{"a" => totals}, "total" => totals}} =
+             call(c, "usage", %{"agent" => "a", "persona" => "tagger", "backend" => "fake"})
+
+    assert {false, %{"agents" => %{}, "total" => %{"turns" => 0}}} =
+             call(c, "usage", %{"backend" => "other"})
+  end
+
+  test "run without waiting, then job_wait", %{c: c} do
+    {false, %{"job" => %{"id" => id, "status" => st}}} =
+      call(c, "run", %{"prompt" => "slow:200", "wait_seconds" => 0})
+
+    assert st in ["queued", "running"]
+
+    assert {false, %{"job" => %{"status" => "completed"}}} =
+             call(c, "job_wait", %{"job_id" => id, "wait_seconds" => 5})
+
+    assert {false, %{"jobs" => [%{"id" => ^id}]}} = call(c, "job_list", %{})
+  end
+
+  test "reads redact env but show security-relevant options, preserving saved values", %{c: c} do
+    claude = %{"working_dir" => File.cwd!(), "model" => "haiku"}
+
+    assert {false, _} =
+             call(c, "persona_put", %{
+               "persona" => "parent",
+               "backend" => "claude",
+               "options" => claude
+             })
+
+    assert {false, _} =
+             call(c, "persona_put", %{
+               "persona" => "child",
+               "extends" => "parent",
+               "options" => claude
+             })
+
+    # working_dir is `sensitive` (security-relevant) in the Claude schema, but
+    # not a secret: operators must be able to see it.
+    redacted = claude
+    assert {:ok, %{"options" => ^redacted}} = GenAgentServer.get_persona("child")
+    assert %{"child" => %{"options" => ^redacted}} = GenAgentServer.list_personas()
+
+    assert {false, %{"persona" => %{"options" => ^redacted}}} =
+             call(c, "persona_get", %{"persona" => "child"})
+
+    env = %{"FAKE_TOKEN" => "private-example"}
+
+    assert {false, _} =
+             call(c, "agent_start", %{"agent" => "a", "options" => %{"env" => env}})
+
+    assert {false,
+            %{
+              "options" => %{"env" => "[redacted]"},
+              "effective_options" => %{"env" => "[redacted]"}
+            }} =
+             call(c, "agent_get", %{"agent" => "a"})
+
+    assert {false, %{"options" => %{"env" => "[redacted]"}}} =
+             call(c, "agent_update", %{"agent" => "a", "options" => %{"mode" => "loud"}})
+
+    state = :sys.get_state(GenAgentServer.Manager)
+    assert state.agents["a"]["options"]["env"] == env
+    assert state.personas["child"]["options"] == claude
+  end
+
+  test "redacted options round trip through replacement updates", %{c: c} do
+    original = %{
+      "env" => %{"EXAMPLE" => "private"},
+      "working_dir" => File.cwd!(),
+      "model" => "haiku"
+    }
+
+    assert {false, _} =
+             call(c, "persona_put", %{
+               "persona" => "roundtrip",
+               "backend" => "claude",
+               "options" => original
+             })
+
+    assert {false, %{"persona" => persona}} = call(c, "persona_get", %{"persona" => "roundtrip"})
+    edited = Map.put(persona["options"], "model", "sonnet")
+
+    assert {false, _} =
+             call(c, "persona_put", %{
+               "persona" => "roundtrip",
+               "backend" => "claude",
+               "options" => edited
+             })
+
+    assert {false, _} =
+             call(c, "agent_start", %{
+               "agent" => "roundtrip",
+               "backend" => "claude",
+               "options" => original
+             })
+
+    assert {false, %{"options" => options}} = call(c, "agent_get", %{"agent" => "roundtrip"})
+
+    assert {false, _} =
+             call(c, "agent_update", %{
+               "agent" => "roundtrip",
+               "replace_options" => true,
+               "options" => Map.put(options, "model", "sonnet")
+             })
+
+    state = :sys.get_state(GenAgentServer.Manager)
+    expected = Map.put(original, "model", "sonnet")
+    assert state.personas["roundtrip"]["options"] == expected
+    assert state.agents["roundtrip"]["options"] == expected
+
+    assert {true, message} =
+             call(c, "agent_update", %{
+               "agent" => "roundtrip",
+               "options" => %{"extra_args" => "[redacted]"}
+             })
+
+    assert message =~ ~s(option "extra_args" has no stored value)
+
+    assert {true, message} =
+             call(c, "persona_put", %{"persona" => "new", "options" => %{"env" => "[redacted]"}})
+
+    assert message =~ ~s(option "env" has no stored value)
+  end
+
+  @tag :tmp_dir
+  test "failed persistence gives a success warning and leaves the runner alive", %{
+    c: c,
+    path: path
+  } do
+    assert {false, _} = call(c, "agent_start", %{"agent" => "a"})
+    manager = Process.whereis(GenAgentServer.Manager)
+    jobs = Process.whereis(GenAgentServer.Jobs)
+
+    File.rm!(path)
+    File.mkdir!(path)
+
+    assert {false, %{"ok" => true, "warning" => "change applied but not persisted: " <> _}} =
+             call(c, "persona_put", %{"persona" => "added", "options" => %{}})
+
+    assert {:ok, "b", [persisted: false, warning: "change applied but not persisted: " <> _]} =
+             GenAgentServer.start_agent("b")
+
+    assert is_pid(GenAgent.whereis("b"))
+
+    assert {false, %{"ok" => true, "warning" => "change applied but not persisted: " <> _}} =
+             call(c, "agent_stop", %{"agent" => "b"})
+
+    assert {:error, {:unknown_agent, "b"}} = GenAgentServer.get_agent("b")
+    assert {false, _} = call(c, "persona_get", %{"persona" => "added"})
+
+    assert {false, %{"job" => %{"status" => "completed"}}} =
+             call(c, "submit", %{"agent" => "a", "prompt" => "hi", "wait_seconds" => 5})
+
+    assert {false, %{"agents" => [%{"has_session" => true}]}} = call(c, "agent_list", %{})
+    assert Process.whereis(GenAgentServer.Manager) == manager
+    assert Process.whereis(GenAgentServer.Jobs) == jobs
+    assert File.ls!(Path.dirname(path)) == ["state.json"]
+  end
+
+  test "persona and agent lifecycle with readable errors", %{c: c} do
+    assert {true, msg} = call(c, "persona_put", %{"persona" => "x", "options" => %{"nope" => 1}})
+    assert msg =~ "unknown option \"nope\""
+
+    assert {true, msg} =
+             call(c, "persona_put", %{"persona" => "x", "backend" => "zzz", "options" => %{}})
+
+    assert msg =~ "unknown backend" and msg =~ "fake"
+
+    assert {false, _} =
+             call(c, "persona_put", %{"persona" => "loud", "options" => %{"mode" => "loud"}})
+
+    assert {false, %{"agent" => "a"}} =
+             call(c, "agent_start", %{"agent" => "a", "persona" => "loud"})
+
+    assert {false, %{"job" => %{"result" => %{"text" => "[NONE] HI" <> _}}}} =
+             call(c, "submit", %{"agent" => "a", "prompt" => "hi", "wait_seconds" => 5})
+
+    assert {false, %{"effective_options" => eff}} =
+             call(c, "agent_update", %{"agent" => "a", "options" => %{"mode" => nil}})
+
+    refute Map.has_key?(eff, "mode")
+
+    assert {false, %{"agents" => [%{"name" => "a", "has_session" => true}]}} =
+             call(c, "agent_list", %{})
+
+    assert {false, _} = call(c, "agent_stop", %{"agent" => "a"})
+    assert {true, msg} = call(c, "submit", %{"agent" => "a", "prompt" => "hi"})
+    assert msg =~ "unknown_agent"
+  end
+
+  test "persona_put accepts extends and persona_list shows it", %{c: c} do
+    assert {false, _} =
+             call(c, "persona_put", %{"persona" => "kid", "extends" => "tagger", "options" => %{}})
+
+    assert {false, %{"personas" => [%{"name" => "kid", "extends" => "tagger"}, _]}} =
+             call(c, "persona_list", %{})
+  end
+
+  # snodo's basic validator does not enforce "maximum"; the server clamps waits to 600s.
+  test "out-of-range waits are clamped, not honoured", %{c: c} do
+    assert {false, %{"job" => %{"status" => "completed"}}} =
+             call(c, "run", %{"prompt" => "slow:100", "wait_seconds" => 999_999})
+  end
+end

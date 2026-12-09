@@ -1,0 +1,686 @@
+defmodule GenAgentServer.Jobs do
+  @moduledoc false
+  # Invocation lifecycle on top of GenAgent.Client.submit_with_completion/4.
+  #
+  #   queued -> running -> completed | failed | cancelled | interrupted
+  #
+  # Admission: a job stays "queued" here until it can be dispatched, then goes
+  # "running". Dispatch requires (1) a free global slot (:max_concurrent turns
+  # in flight), (2) a free slot for the agent's backend
+  # (:max_concurrent_per_backend), and (3) no other job of ours in flight on
+  # the same agent, so each agent runs our jobs one at a time in FIFO order.
+  # Jobs of one agent never overtake each other.
+  #
+  # The manager pushes each agent's target (pid, launched backend, incarnation)
+  # here, so dispatch never makes a blocking call to the manager. A job is bound
+  # to the agent incarnation it was submitted to: if the name is stopped (and
+  # perhaps created again), its queued jobs fail instead of reaching a different
+  # agent. A job queued behind a crash waits for the restarted agent, and fails
+  # if the manager gives up on it. The pending queue is bounded (:max_pending).
+  #
+  # Known limits: an agent that dies between the liveness check and the
+  # submission fails that job as {:agent_down, _} rather than requeueing it.
+  # If Jobs itself crashes, its table and permits are gone; orphaned run
+  # agents are disposed of on restart, but turns already running on
+  # persistent agents finish unaccounted and briefly exceed the limits.
+  #
+  # Jobs live in a protected ETS table: reads never consume results. Terminal
+  # jobs expire after :job_ttl_ms. Waiters block until a job finishes or their
+  # timeout passes, then get the job as it stands. Stream events update
+  # progress (event count, tool calls, last activity). Jobs are not persisted.
+  use GenServer
+
+  alias GenAgent.Client
+  alias GenAgentServer.Usage
+
+  @terminal ~w(completed failed cancelled interrupted)
+  @sweep_ms 30_000
+  @orphan_grace_ms 2_000
+
+  def start_link(opts),
+    do: GenServer.start_link(__MODULE__, opts, name: Keyword.fetch!(opts, :name))
+
+  def table(name), do: :"#{name}.table"
+
+  @impl true
+  def init(opts) do
+    name = Keyword.fetch!(opts, :name)
+    table = :ets.new(table(name), [:named_table, :set, :protected, read_concurrency: true])
+    Process.send_after(self(), :sweep, @sweep_ms)
+    manager = Keyword.fetch!(opts, :manager)
+
+    {:ok,
+     %{
+       table: table,
+       manager: manager,
+       usage: Keyword.fetch!(opts, :usage),
+       ttl: Keyword.get(opts, :job_ttl_ms, 3_600_000),
+       max_jobs: Keyword.get(opts, :max_jobs, 1_000),
+       limit: Keyword.get(opts, :max_concurrent, 8),
+       backend_limits: Keyword.get(opts, :max_concurrent_per_backend, %{}),
+       max_pending: Keyword.get(opts, :max_pending, 1_000),
+       targets: %{},
+       target_mons: %{},
+       # name => {seq, removed_at_ms} for removed agents, so a late push for a
+       # removed name is not mistaken for news. Pruned by the sweep.
+       tombstones: %{},
+       cancelling: %{},
+       pending: [],
+       inflight: %{},
+       busy: MapSet.new(),
+       refs: %{},
+       monitors: %{},
+       waiters: %{}
+     }, {:continue, :subscribe}}
+  end
+
+  # Asynchronous: until the snapshot arrives, submits fall back to the caller's
+  # lookup like any unknown agent.
+  @impl true
+  def handle_continue(:subscribe, s) do
+    GenServer.cast(s.manager, {:subscribe, self()})
+    {:noreply, s}
+  end
+
+  # ------------------------------------------------------------------ calls
+  @impl true
+  # For an agent we have no target for, the caller looks it up in the manager
+  # and resubmits with it (meta.target); it is applied only if newer than
+  # what we know.
+  def handle_call({:submit, agent, prompt, meta}, _from, s) do
+    looked_up = meta[:target]
+    s = if looked_up, do: apply_target(s, agent, looked_up), else: s
+    target = s.targets[agent]
+
+    cond do
+      is_nil(target) and is_nil(looked_up) ->
+        {:reply, {:error, :lookup_needed}, s}
+
+      # Gone, or replaced by another agent of the same name since the lookup.
+      is_nil(target) or (looked_up && looked_up.incarnation != target.incarnation) ->
+        {:reply, {:error, {:unknown_agent, agent}}, s}
+
+      length(s.pending) >= s.max_pending ->
+        {:reply, {:error, {:queue_full, s.max_pending}}, s}
+
+      true ->
+        id = "job_" <> (:crypto.strong_rand_bytes(6) |> Base.encode16(case: :lower))
+
+        job = %{
+          "id" => id,
+          "agent" => agent,
+          "persona" => target.persona,
+          "backend" => target.backend,
+          "status" => "queued",
+          "prompt" => preview(prompt),
+          "ephemeral" => target.ephemeral or meta[:ephemeral] == true,
+          "label" => meta[:label],
+          "submitted_at" => now(),
+          "started_at" => nil,
+          "finished_at" => nil,
+          "progress" => %{"events" => 0, "tool_calls" => 0, "last_activity" => nil},
+          "result" => nil,
+          "usage" => nil,
+          "cost_usd" => nil,
+          "error" => nil,
+          "error_info" => nil
+        }
+
+        priv = %{
+          prompt: prompt,
+          incarnation: target.incarnation,
+          ref: nil,
+          pid: nil,
+          mon: nil,
+          submitted: System.monotonic_time(),
+          usage: nil,
+          cost_usd: nil,
+          raw_cache: %{}
+        }
+
+        :ets.insert(s.table, {id, job, priv})
+        emit(:submitted, job, %{system_time: System.system_time()})
+        s = dispatch_pending(%{s | pending: s.pending ++ [id]})
+        {:reply, {:ok, id}, s}
+    end
+  end
+
+  def handle_call(:capacity, _from, s) do
+    by_backend = Enum.frequencies(Map.values(s.inflight))
+
+    {:reply,
+     %{
+       "max_concurrent" => s.limit,
+       "max_concurrent_per_backend" => s.backend_limits,
+       "running" => map_size(s.inflight),
+       "running_by_backend" => by_backend,
+       "queued" => length(s.pending)
+     }, s}
+  end
+
+  def handle_call({:await, id, timeout}, from, s) do
+    case lookup(s, id) do
+      nil ->
+        {:reply, {:error, {:unknown_job, id}}, s}
+
+      %{"status" => st} = job when st in @terminal ->
+        {:reply, {:ok, job}, s}
+
+      _job ->
+        timer = Process.send_after(self(), {:await_timeout, id, from}, timeout)
+
+        {:noreply,
+         %{s | waiters: Map.update(s.waiters, id, [{from, timer}], &[{from, timer} | &1])}}
+    end
+  end
+
+  def handle_call({:cancel, id}, from, s) do
+    case :ets.lookup(s.table, id) do
+      [] ->
+        {:reply, {:error, {:unknown_job, id}}, s}
+
+      [{_, %{"status" => st} = job, _}] when st in @terminal ->
+        {:reply, {:ok, job}, s}
+
+      [{_, _job, %{ref: nil}}] ->
+        # Not dispatched yet: drop it from our queue.
+        s =
+          complete(%{s | pending: List.delete(s.pending, id)}, id, "cancelled", nil, :cancelled)
+
+        {:reply, {:ok, lookup(s, id)}, s}
+
+      [{_, _job, %{ref: ref, pid: pid}}] ->
+        # A request still queued inside the agent is removed; the in-flight one
+        # is interrupted. The agent may be stuck in a callback, so the calls run
+        # outside this process and report back; the slot stays held until the
+        # job settles.
+        me = self()
+
+        spawn(fn ->
+          result =
+            case safe(fn -> Client.cancel_request(pid, ref) end) do
+              {:error, :current} ->
+                {:interrupt, safe(fn -> Client.interrupt_request(pid, ref) end)}
+
+              other ->
+                other
+            end
+
+          send(me, {:cancel_result, id, ref, from, result})
+        end)
+
+        {:noreply, %{s | cancelling: Map.update(s.cancelling, id, [from], &[from | &1])}}
+    end
+  end
+
+  # --------------------------------------------------------------- messages
+  @impl true
+  def handle_info({:gen_agent, :admission, _name, _ref, :ok}, s),
+    do: {:noreply, s}
+
+  def handle_info({:gen_agent, :admission, _name, ref, {:error, reason}}, s),
+    do: {:noreply, settle(s, ref, "failed", nil, {:rejected, reason})}
+
+  def handle_info({:gen_agent, :event, _name, ref, event}, s) do
+    with id when is_binary(id) <- s.refs[ref],
+         [{_, job, priv}] <- :ets.lookup(s.table, id) do
+      job = progress(job, event)
+      :ets.insert(s.table, {id, job, capture_usage(priv, event)})
+    end
+
+    {:noreply, s}
+  end
+
+  def handle_info({:gen_agent, :completion, _name, ref, {:ok, resp}}, s) do
+    result = %{
+      "text" => resp.text,
+      "usage" => jsonable(resp.usage),
+      "duration_ms" => resp.duration_ms,
+      "model" => resp.model,
+      "session_id" => resp.session_id
+    }
+
+    {:noreply, settle(s, ref, "completed", result, nil)}
+  end
+
+  def handle_info({:gen_agent, :completion, _name, ref, {:error, reason}}, s) do
+    status =
+      case reason do
+        :interrupted -> "interrupted"
+        :cancelled -> "cancelled"
+        _ -> "failed"
+      end
+
+    {:noreply, settle(s, ref, status, nil, reason)}
+  end
+
+  # Callers still waiting were not answered by settlement (complete/5 answers
+  # them with the terminal job). An accepted interrupt reports "cancelling";
+  # anything else reports the job as it stands, with what the agent said.
+  def handle_info({:cancel_result, id, ref, from, result}, s) do
+    s = if result == {:ok, :cancelled}, do: settle(s, ref, "cancelled", nil, :cancelled), else: s
+    # Each worker answers its own caller, if settlement has not already.
+    waiting = Map.get(s.cancelling, id, [])
+    froms = Enum.filter(waiting, &(&1 == from))
+
+    cancelling =
+      case List.delete(waiting, from) do
+        [] -> Map.delete(s.cancelling, id)
+        rest -> Map.put(s.cancelling, id, rest)
+      end
+
+    job =
+      case {lookup(s, id), result} do
+        {nil, _} -> nil
+        {%{"status" => st} = job, _} when st in @terminal -> job
+        {job, {:interrupt, {:ok, :accepted}}} -> %{job | "status" => "cancelling"}
+        {job, other} -> Map.put(job, "cancel_result", GenAgentServer.PublicError.describe(other))
+      end
+
+    reply = if job, do: {:ok, job}, else: {:error, {:unknown_job, id}}
+    Enum.each(froms, &GenServer.reply(&1, reply))
+    {:noreply, %{s | cancelling: cancelling}}
+  end
+
+  # After a Jobs restart the snapshot can hold run agents whose jobs died with
+  # the old table. A run being set up right now has no job yet either, so
+  # wait a moment and dispose only of those that still have none.
+  def handle_info({:agent_snapshot, targets}, s) do
+    s = Enum.reduce(targets, s, fn {n, t}, s -> apply_target(s, n, t) end)
+    runs = for {n, %{ephemeral: true, incarnation: inc}} <- targets, do: {n, inc}
+    if runs != [], do: Process.send_after(self(), {:dispose_orphans, runs}, @orphan_grace_ms)
+    {:noreply, dispatch_pending(s)}
+  end
+
+  def handle_info({:dispose_orphans, runs}, s) do
+    claimed =
+      for {_, %{"agent" => n}, %{incarnation: inc}} <- :ets.tab2list(s.table),
+          into: MapSet.new(),
+          do: {n, inc}
+
+    for {n, inc} = run <- runs,
+        not MapSet.member?(claimed, run),
+        do: spawn(fn -> GenServer.call(s.manager, {:agent_dispose, n, inc}) end)
+
+    {:noreply, s}
+  end
+
+  def handle_info({:agent_target, n, target}, s),
+    do: {:noreply, s |> apply_target(n, target) |> dispatch_pending()}
+
+  def handle_info({:agent_removed, n, seq}, s) do
+    if newer?(s, n, seq) do
+      s = %{s | tombstones: Map.put(s.tombstones, n, {seq, now_ms()})}
+      {:noreply, s |> put_target(n, nil) |> dispatch_pending()}
+    else
+      {:noreply, s}
+    end
+  end
+
+  def handle_info({:DOWN, mon, :process, pid, _reason}, s) when is_map_key(s.target_mons, mon) do
+    {n, mons} = Map.pop(s.target_mons, mon)
+    s = %{s | target_mons: mons}
+
+    # Hold the agent's jobs until the manager reports the outcome.
+    s =
+      case s.targets[n] do
+        %{pid: ^pid} = t -> %{s | targets: Map.put(s.targets, n, %{t | pid: :restarting})}
+        _ -> s
+      end
+
+    {:noreply, s}
+  end
+
+  def handle_info({:DOWN, mon, :process, _pid, reason}, s) do
+    case Map.pop(s.monitors, mon) do
+      {nil, _} ->
+        {:noreply, s}
+
+      {id, monitors} ->
+        s = %{s | monitors: monitors}
+
+        case lookup(s, id) do
+          %{"status" => st} when st not in @terminal ->
+            [{_, _, %{ref: ref}}] = :ets.lookup(s.table, id)
+            {:noreply, settle(s, ref, "failed", nil, {:agent_down, reason})}
+
+          _ ->
+            {:noreply, s}
+        end
+    end
+  end
+
+  def handle_info({:await_timeout, id, from}, s) do
+    {mine, rest} = Enum.split_with(Map.get(s.waiters, id, []), fn {f, _} -> f == from end)
+    if mine != [], do: GenServer.reply(from, {:ok, lookup(s, id)})
+    {:noreply, %{s | waiters: Map.put(s.waiters, id, rest)}}
+  end
+
+  def handle_info(:sweep, s) do
+    cutoff = now_ms() - s.ttl
+
+    terminal =
+      for {id, %{"status" => st, "finished_at" => f}, _} <- :ets.tab2list(s.table),
+          st in @terminal,
+          do: {id, f}
+
+    expired = for {id, f} <- terminal, to_ms(f) <= cutoff, do: id
+    overflow = max(:ets.info(s.table, :size) - length(expired) - s.max_jobs, 0)
+
+    oldest =
+      terminal
+      |> Enum.reject(fn {id, _} -> id in expired end)
+      |> Enum.sort_by(&elem(&1, 1))
+      |> Enum.take(overflow)
+      |> Enum.map(&elem(&1, 0))
+
+    Enum.each(expired ++ oldest, &:ets.delete(s.table, &1))
+    stale = now_ms() - 60_000
+    tombstones = Map.reject(s.tombstones, fn {_, {_, at}} -> at < stale end)
+
+    Process.send_after(self(), :sweep, @sweep_ms)
+    {:noreply, %{s | tombstones: tombstones}}
+  end
+
+  def handle_info(_msg, s), do: {:noreply, s}
+
+  # ----------------------------------------------------------------- helpers
+  defp lookup(s, id) do
+    case :ets.lookup(s.table, id) do
+      [{_, job, _}] -> job
+      [] -> nil
+    end
+  end
+
+  defp capture_usage(priv, %{kind: :usage, data: data}),
+    do: %{priv | usage: jsonable(data), cost_usd: cost_usd(data) || priv.cost_usd}
+
+  defp capture_usage(priv, %{kind: :result, data: data}),
+    do: capture_terminal(priv, data, Map.get(data, :raw))
+
+  defp capture_usage(priv, %{kind: :error, data: %{reason: reason} = data}),
+    do: capture_terminal(priv, reason, Map.get(data, :data))
+
+  defp capture_usage(priv, _event), do: priv
+
+  # Claude keeps its cache counters in the raw terminal usage.
+  defp capture_terminal(priv, data, raw) do
+    cache =
+      case raw do
+        %{"usage" => %{} = usage} ->
+          for key <- ["cache_read_input_tokens", "cache_creation_input_tokens"],
+              value = Map.get(usage, key),
+              is_integer(value) and value >= 0,
+              into: %{},
+              do: {key, value}
+
+        _ ->
+          %{}
+      end
+
+    %{priv | cost_usd: cost_usd(data) || priv.cost_usd, raw_cache: cache}
+  end
+
+  defp cost_usd(%GenAgent.Backend.Error{raw: raw}), do: cost_usd(raw)
+  defp cost_usd(%_{}), do: nil
+
+  defp cost_usd(data) when is_map(data) do
+    cost = data[:cost_usd] || data["cost_usd"]
+    if is_number(cost), do: cost
+  end
+
+  defp cost_usd(_data), do: nil
+
+  defp progress(job, event) do
+    kind = Map.get(event, :kind)
+    p = job["progress"]
+    p = %{p | "events" => p["events"] + 1}
+
+    p =
+      case kind do
+        :tool_use ->
+          %{
+            p
+            | "tool_calls" => p["tool_calls"] + 1,
+              "last_activity" => "tool: " <> tool_name(event)
+          }
+
+        :text ->
+          %{p | "last_activity" => "writing"}
+
+        :thinking ->
+          %{p | "last_activity" => "thinking"}
+
+        _ ->
+          p
+      end
+
+    %{job | "progress" => p}
+  end
+
+  defp tool_name(%{data: data}) when is_map(data),
+    do:
+      to_string(data[:name] || data["name"] || data[:tool] || data["tool"] || data["type"] || "?")
+
+  defp tool_name(_), do: "?"
+
+  defp settle(s, ref, status, result, error) do
+    case Map.pop(s.refs, ref) do
+      {nil, _} -> s
+      {id, refs} -> %{s | refs: refs} |> complete(id, status, result, error) |> dispatch_pending()
+    end
+  end
+
+  # Terminal bookkeeping shared by dispatched and never-dispatched jobs.
+  # Callers run dispatch_pending/1 afterwards when a slot may have freed.
+  defp complete(s, id, status, result, error) do
+    job = finish(s, id, status, result, error)
+    [{_, _, priv}] = :ets.lookup(s.table, id)
+    if priv.mon, do: Process.demonitor(priv.mon, [:flush])
+    {waiters, rest} = Map.pop(s.waiters, id, [])
+
+    Enum.each(waiters, fn {from, timer} ->
+      Process.cancel_timer(timer)
+      GenServer.reply(from, {:ok, job})
+    end)
+
+    {cancellers, cancelling} = Map.pop(s.cancelling, id, [])
+    Enum.each(cancellers, &GenServer.reply(&1, {:ok, job}))
+
+    if job["ephemeral"] do
+      inc = priv.incarnation
+      spawn(fn -> GenServer.call(s.manager, {:agent_dispose, job["agent"], inc}) end)
+    end
+
+    busy = if Map.has_key?(s.inflight, id), do: MapSet.delete(s.busy, job["agent"]), else: s.busy
+
+    %{
+      s
+      | waiters: rest,
+        cancelling: cancelling,
+        monitors: Map.delete(s.monitors, priv.mon),
+        inflight: Map.delete(s.inflight, id),
+        busy: busy
+    }
+  end
+
+  # Walk the queue in FIFO order, dispatching every job whose agent is free
+  # and whose backend and the global limit have room. Jobs that cannot go yet
+  # keep their place.
+  defp dispatch_pending(s) do
+    # `held` collects agents with an earlier job still waiting, so later jobs
+    # of the same agent keep their place behind it.
+    {s, keep, _held} =
+      Enum.reduce(s.pending, {s, [], MapSet.new()}, fn id, {s, keep, held} ->
+        case :ets.lookup(s.table, id) do
+          [{_, %{"status" => "queued", "agent" => agent}, priv}] ->
+            t = s.targets[agent]
+
+            cond do
+              is_nil(t) or t.incarnation != priv.incarnation ->
+                {complete(s, id, "failed", nil, {:agent_gone, agent}), keep, held}
+
+              is_nil(t.pid) ->
+                {complete(s, id, "failed", nil, {:agent_not_running, agent}), keep, held}
+
+              MapSet.member?(held, agent) or MapSet.member?(s.busy, agent) or
+                not is_pid(t.pid) or not Process.alive?(t.pid) or
+                not room?(s.limit, map_size(s.inflight)) or
+                  not room?(s.backend_limits[t.backend], backend_load(s, t.backend)) ->
+                {s, [id | keep], MapSet.put(held, agent)}
+
+              true ->
+                {dispatch(s, id, agent, t), keep, held}
+            end
+
+          _gone_or_terminal ->
+            {s, keep, held}
+        end
+      end)
+
+    %{s | pending: Enum.reverse(keep)}
+  end
+
+  # Pushes and caller lookups can arrive out of order; the manager's sequence
+  # number decides which is newer.
+  defp apply_target(s, n, t) do
+    # A dead pid in a lookup means the manager's own news is on its way or
+    # already applied; installing it could strand jobs as :restarting.
+    dead? = is_pid(t.pid) and not Process.alive?(t.pid)
+
+    if newer?(s, n, t.seq) and not dead?,
+      do: put_target(%{s | tombstones: Map.delete(s.tombstones, n)}, n, t),
+      else: s
+  end
+
+  defp newer?(s, n, seq) do
+    known =
+      case {s.targets[n], s.tombstones[n]} do
+        {%{seq: k}, _} -> k
+        {nil, {k, _}} -> k
+        _ -> -1
+      end
+
+    seq >= known
+  end
+
+  defp put_target(s, n, nil), do: %{s | targets: Map.delete(s.targets, n)}
+
+  defp put_target(s, n, t) do
+    # Watch each new pid so a dead agent stops taking jobs at once.
+    mons =
+      if is_pid(t.pid) and t.pid != get_in(s.targets, [n, :pid]),
+        do: Map.put(s.target_mons, Process.monitor(t.pid), n),
+        else: s.target_mons
+
+    %{s | targets: Map.put(s.targets, n, t), target_mons: mons}
+  end
+
+  defp room?(nil, _load), do: true
+  defp room?(:infinity, _load), do: true
+  defp room?(limit, load), do: load < limit
+
+  defp backend_load(s, backend), do: Enum.count(s.inflight, fn {_, b} -> b == backend end)
+
+  defp dispatch(s, id, agent, %{pid: pid, backend: backend}) do
+    [{_, job, priv}] = :ets.lookup(s.table, id)
+    mon = Process.monitor(pid)
+    {:submitted, ref} = Client.submit_with_completion(pid, priv.prompt, self(), stream_to: self())
+
+    # The job runs on the backend the agent was launched with, which an update
+    # since submission may have changed. The prompt is no longer needed.
+    job = %{job | "status" => "running", "started_at" => now(), "backend" => backend}
+    :ets.insert(s.table, {id, job, %{priv | ref: ref, pid: pid, mon: mon, prompt: nil}})
+    emit(:started, job, %{duration_ms: elapsed_ms(priv.submitted)})
+
+    %{
+      s
+      | refs: Map.put(s.refs, ref, id),
+        monitors: Map.put(s.monitors, mon, id),
+        inflight: Map.put(s.inflight, id, backend),
+        busy: MapSet.put(s.busy, agent)
+    }
+  end
+
+  defp finish(s, id, status, result, error) do
+    [{_, job, priv}] = :ets.lookup(s.table, id)
+
+    usage = get_in(result, ["usage"]) || priv.usage
+
+    usage =
+      case priv.raw_cache do
+        cache when map_size(cache) == 0 -> usage
+        cache -> Map.merge(cache, usage || %{})
+      end
+
+    cost = priv.cost_usd || cost_usd(usage)
+
+    result =
+      if result do
+        result = Map.put(result, "usage", usage)
+        if cost, do: Map.put(result, "cost_usd", cost), else: result
+      end
+
+    job = %{
+      job
+      | "status" => status,
+        "result" => result,
+        "usage" => usage,
+        "cost_usd" => cost,
+        "finished_at" => now(),
+        "error" => error && GenAgentServer.PublicError.describe(error),
+        "error_info" => GenAgentServer.PublicError.info(error)
+    }
+
+    measurements =
+      for field <- [:input_tokens, :output_tokens],
+          value = get_in(usage, [Atom.to_string(field)]),
+          is_number(value),
+          into: %{duration_ms: elapsed_ms(priv.submitted)},
+          do: {field, value}
+
+    measurements = if cost, do: Map.put(measurements, :cost_usd, cost), else: measurements
+
+    :ok = Usage.record(s.usage, job)
+    :ets.insert(s.table, {id, job, %{priv | prompt: nil}})
+    emit(:finished, job, measurements)
+    job
+  end
+
+  defp emit(event, job, measurements) do
+    :telemetry.execute([:gen_agent_server, :job, event], measurements, %{
+      job_id: job["id"],
+      agent: job["agent"],
+      persona: job["persona"],
+      backend: job["backend"],
+      status: job["status"],
+      ephemeral: job["ephemeral"]
+    })
+  end
+
+  defp elapsed_ms(start),
+    do: System.convert_time_unit(System.monotonic_time() - start, :native, :millisecond)
+
+  defp safe(fun) do
+    fun.()
+  catch
+    :exit, reason -> {:exit, reason}
+  end
+
+  defp jsonable(nil), do: nil
+  defp jsonable(%_{} = struct), do: struct |> Map.from_struct() |> jsonable()
+
+  defp jsonable(map) when is_map(map),
+    do: Map.new(map, fn {k, v} -> {to_string(k), jsonable(v)} end)
+
+  defp jsonable(list) when is_list(list), do: Enum.map(list, &jsonable/1)
+  defp jsonable(v) when is_atom(v) and not is_boolean(v), do: to_string(v)
+  defp jsonable(v), do: v
+
+  defp preview(p) when byte_size(p) > 200, do: binary_part(p, 0, 200) <> "…"
+  defp preview(p), do: p
+
+  defp now, do: DateTime.utc_now() |> DateTime.to_iso8601()
+  defp now_ms, do: System.system_time(:millisecond)
+  defp to_ms(iso), do: iso |> DateTime.from_iso8601() |> elem(1) |> DateTime.to_unix(:millisecond)
+end

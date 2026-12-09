@@ -5,66 +5,36 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+env:
+  # Build Forcola with Cargo; its precompiled downloads have failed in CI.
+  FORCOLA_BUILD: "1"
+
 jobs:
   test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: erlef/setup-beam@v1
-        with:
-          elixir-version: "1.20"
-          otp-version: "29"
-      - run: mix deps.get
-      - run: |
-          MIX_QUIET=1 mix gen_agent_server.ops instances > /tmp/gen_agent_server_ops.json
-          python3 -c 'import json; assert "server/default" in json.load(open("/tmp/gen_agent_server_ops.json"))["instances"]'
-      - run: mix compile --warnings-as-errors
-      - run: mix format --check-formatted
-      - run: mix test
-      - run: mix run examples/ensemble_patterns.exs
-      - run: mix gen_agent_server ask echo "ci"
-      - run: MIX_ENV=prod mix release
-      - run: |
-          _build/prod/rel/gen_agent_server/bin/gen_agent_server eval \
-            'Application.ensure_all_started(:gen_agent_server); case GenAgentServer.ask("echo", "release") do {:ok, %{text: "echo: release"}} -> :ok; other -> raise inspect(other) end'
-
-  extensions:
+    name: Elixir ${{ matrix.elixir }} / OTP ${{ matrix.otp }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        extension: [mcp, public_source, selection, control, patterns, schedule, peers]
-    defaults:
-      run:
-        working-directory: extensions/${{ matrix.extension }}
+        include:
+          - elixir: "1.19"
+            otp: "27"
+          - elixir: "1.20"
+            otp: "29"
     steps:
       - uses: actions/checkout@v7
+      - name: Set up Rust for Forcola source builds
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
       - uses: erlef/setup-beam@v1
         with:
-          elixir-version: "1.20"
-          otp-version: "29"
+          elixir-version: ${{ matrix.elixir }}
+          otp-version: ${{ matrix.otp }}
       - run: mix deps.get
-      - run: mix compile --warnings-as-errors
       - run: mix format --check-formatted
-      - run: mix test
-      - if: matrix.extension == 'mcp'
-        run: |
-          MIX_ENV=prod mix deps.get
-          MIX_ENV=prod mix release
-          MIX_ENV=prod mix run examples/mcp_release_smoke.exs
-
-  operator_view:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: examples/operator_view
-    steps:
-      - uses: actions/checkout@v7
-      - uses: erlef/setup-beam@v1
-        with:
-          elixir-version: "1.20"
-          otp-version: "29"
-      - run: mix deps.get
       - run: mix compile --warnings-as-errors
-      - run: mix format --check-formatted
       - run: mix test

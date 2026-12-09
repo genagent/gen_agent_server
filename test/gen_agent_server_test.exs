@@ -1,492 +1,1094 @@
 defmodule GenAgentServerTest do
-  use ExUnit.Case
-  import ExUnit.CaptureIO
-  import ExUnit.CaptureLog
+  use ExUnit.Case, async: false
 
-  defmodule ErrorBackend do
-    @behaviour GenAgent.Backend
+  @backends %{"fake" => %{module: GenAgentServer.FakeBackend, atom_values: ["mode"]}}
+  @base %{"backend" => "fake", "options" => %{"persona_tag" => "base"}}
 
-    def start_session(_opts), do: {:ok, %{}}
-    def prompt(session, _prompt), do: {:error, {:fixture_failure, session}}
-    def update_session(session, _event), do: session
-    def terminate_session(_session), do: :ok
+  setup do
+    for {n, _} <- GenAgent.list(), do: GenAgent.stop(n)
+    path = Path.join(System.tmp_dir!(), "gas-#{System.unique_integer([:positive])}.json")
+    on_exit(fn -> File.rm(path) end)
+    {:ok, path: path}
   end
 
-  defmodule FailingStatus do
-    use GenServer
+  defp boot(path, extra \\ []) do
+    opts =
+      Keyword.merge(
+        [store: {GenAgentServer.Store.File, path: path}, backends: @backends, base: @base],
+        extra
+      )
 
-    def init(owner), do: {:ok, owner}
+    start_supervised!({GenAgentServer, opts}, restart: :temporary)
+  end
 
-    def handle_call(:status, _from, owner) do
-      monitor = Process.monitor(owner)
-      Process.exit(owner, :kill)
+  defp text(job), do: job["result"]["text"]
 
-      receive do
-        {:DOWN, ^monitor, :process, ^owner, _reason} -> :ok
-      end
+  describe "personas" do
+    test "schema-less and unknown backends redact every option on reads", %{path: path} do
+      options = %{"env" => %{"DEMO" => "private"}, "mode" => "private-mode"}
+      masked = %{"env" => "[redacted]", "mode" => "[redacted]"}
 
-      {:stop, :fixture_failure, owner}
+      boot(path,
+        backends: Map.put(@backends, "legacy", GenAgent.Backends.Mock),
+        personas: %{
+          "legacy" => %{"backend" => "legacy", "options" => options},
+          "unknown" => %{"backend" => "unknown", "options" => options}
+        }
+      )
+
+      assert %{"legacy" => %{"options" => ^masked}, "unknown" => %{"options" => ^masked}} =
+               GenAgentServer.list_personas()
+
+      assert {:ok, "a"} = GenAgentServer.start_agent("a", persona: "legacy", options: options)
+
+      assert {:ok, %{"options" => ^masked, "effective_options" => effective}} =
+               GenAgentServer.get_agent("a")
+
+      assert effective == Map.put(masked, "persona_tag", "[redacted]")
+    end
+
+    test "validated by the backend before saving", %{path: path} do
+      boot(path)
+
+      assert {:error, {:unknown_option, "frob"}} =
+               GenAgentServer.put_persona("p", %{"options" => %{"frob" => 1}})
+
+      assert {:error, {:invalid_option, :mode, "yolo"}} =
+               GenAgentServer.put_persona("p", %{"options" => %{"mode" => "yolo"}})
+
+      assert {:error, {:reserved_option, "backend"}} =
+               GenAgentServer.put_persona("p", %{"options" => %{"backend" => "x"}})
+
+      assert {:error, {:unknown_backend, "nope", _}} =
+               GenAgentServer.put_persona("p", %{"backend" => "nope", "options" => %{}})
+
+      assert {:error, {:invalid_name, "Bad!"}} =
+               GenAgentServer.put_persona("Bad!", %{"options" => %{}})
+
+      assert {:ok, %{"persona" => "loud"}} =
+               GenAgentServer.put_persona("loud", %{
+                 "options" => %{"mode" => "loud", "persona_tag" => "L"}
+               })
+
+      assert {:ok, %{"options" => %{"mode" => "loud"}}} = GenAgentServer.get_persona("loud")
+    end
+
+    test "layers: base <- persona <- agent; null unsets", %{path: path} do
+      boot(path)
+
+      {:ok, _} =
+        GenAgentServer.put_persona("tagged", %{
+          "options" => %{"persona_tag" => "P", "mode" => "loud"}
+        })
+
+      {:ok, _} = GenAgentServer.start_agent("a", persona: "tagged", options: %{"mode" => nil})
+
+      assert {:ok, %{"effective_options" => %{"persona_tag" => "P"} = eff}} =
+               GenAgentServer.get_agent("a")
+
+      refute Map.has_key?(eff, "mode")
+      assert {:ok, job} = GenAgentServer.ask("a", "hi")
+      assert text(job) =~ "[P] hi"
+    end
+
+    test "per-backend base defaults apply only to that backend", %{path: path} do
+      backends =
+        Map.put(@backends, "fake2", %{module: GenAgentServer.FakeBackend, atom_values: ["mode"]})
+
+      boot(path,
+        backends: backends,
+        base: %{
+          "backend" => "fake",
+          "options" => %{"persona_tag" => "common"},
+          "backends" => %{"fake" => %{"mode" => "loud"}}
+        }
+      )
+
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, _} = GenAgentServer.start_agent("b", backend: "fake2")
+
+      assert {:ok, %{"effective_options" => %{"mode" => "loud", "persona_tag" => "common"}}} =
+               GenAgentServer.get_agent("a")
+
+      assert {:ok, %{"effective_options" => eff}} = GenAgentServer.get_agent("b")
+      assert eff == %{"persona_tag" => "common"}
+    end
+
+    test "in-use personas cannot be deleted", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.put_persona("p", %{"options" => %{}})
+      {:ok, _} = GenAgentServer.start_agent("a", persona: "p")
+
+      assert {:error, {:persona_in_use, %{"agents" => ["a"], "personas" => []}}} =
+               GenAgentServer.delete_persona("p")
+
+      :ok = GenAgentServer.stop_agent("a")
+      assert :ok = GenAgentServer.delete_persona("p")
     end
   end
 
-  test "application serves the Echo agent through one local API" do
-    assert {:ok, ["echo"]} = GenAgentServer.agents()
-    assert {:ok, %{text: "echo: hello"}} = GenAgentServer.ask("echo", "hello")
-    assert {:error, {:unknown_agent, "missing"}} = GenAgentServer.ask("missing", "hello")
-  end
+  describe "persona inheritance" do
+    defp put!(name, attrs), do: {:ok, _} = GenAgentServer.put_persona(name, attrs)
 
-  test "status immediately after stopping an instance returns not found" do
-    agents = [{"echo", GenAgentEnsemble.Agents.Simple, [backend: GenAgentEnsemble.Backends.Echo]}]
-    prefix = "stopped-status-#{System.unique_integer([:positive])}"
+    test "an agent from a child persona gets the merged chain; null unsets", %{path: path} do
+      boot(path)
 
-    for first <- [:status, :agents], i <- 1..200 do
-      name = "#{prefix}-#{first}-#{i}"
-      assert {:ok, _pid} = GenAgentServer.start_instance(name, agents)
-      assert :ok = GenAgentServer.stop_instance(name)
+      put!("root", %{"options" => %{"mode" => "loud", "persona_tag" => "R"}})
+      put!("mid", %{"extends" => "root", "options" => %{"mode" => nil}})
+      put!("leaf", %{"extends" => "mid", "options" => %{"persona_tag" => "L"}})
 
-      case first do
-        :status ->
-          assert {:error, :instance_not_found} = GenAgentServer.status(name)
-          assert {:error, :instance_not_found} = GenAgentServer.agents(name)
+      {:ok, _} = GenAgentServer.start_agent("a", persona: "leaf")
+      assert {:ok, %{"effective_options" => eff}} = GenAgentServer.get_agent("a")
+      assert eff == %{"persona_tag" => "L"}
+      assert {:ok, job} = GenAgentServer.ask("a", "hi")
+      assert text(job) =~ "[L] hi"
 
-        :agents ->
-          assert {:error, :instance_not_found} = GenAgentServer.agents(name)
-          assert {:error, :instance_not_found} = GenAgentServer.status(name)
+      # An inherited null also unsets a base key.
+      put!("bare", %{"options" => %{"persona_tag" => nil}})
+      put!("child", %{"extends" => "bare"})
+      {:ok, _} = GenAgentServer.start_agent("b", persona: "child")
+      assert {:ok, %{"effective_options" => eff}} = GenAgentServer.get_agent("b")
+      assert eff == %{}
+
+      # A later level can set an unset key again, and update picks it up.
+      put!("again", %{"extends" => "mid", "options" => %{"mode" => "loud"}})
+
+      assert {:ok, %{"effective_options" => %{"mode" => "loud", "persona_tag" => "R"}}} =
+               GenAgentServer.update_agent("b", %{"persona" => "again"})
+    end
+
+    test "backend and description are inherited unless set", %{path: path} do
+      fake = %{module: GenAgentServer.FakeBackend, atom_values: ["mode"]}
+      boot(path, backends: Map.put(@backends, "fake2", fake))
+
+      put!("root", %{"backend" => "fake2", "description" => "R", "options" => %{}})
+      put!("child", %{"extends" => "root"})
+      put!("own", %{"extends" => "child", "backend" => "fake", "description" => "O"})
+
+      {:ok, _} = GenAgentServer.start_agent("a", persona: "child")
+      {:ok, _} = GenAgentServer.start_agent("b", persona: "own")
+      assert {:ok, %{"backend" => "fake2"}} = GenAgentServer.get_agent("a")
+      assert {:ok, %{"backend" => "fake"}} = GenAgentServer.get_agent("b")
+
+      personas = GenAgentServer.list_personas()
+
+      assert {:ok, %{"backend" => "fake2", "description" => "R"}} =
+               GenAgentServer.Persona.effective(personas, "child")
+
+      assert {:ok, %{"backend" => "fake", "description" => "O"}} =
+               GenAgentServer.Persona.effective(personas, "own")
+    end
+
+    test "the merged options are validated before saving", %{path: path} do
+      boot(path, backends: Map.put(@backends, "strict", %{module: GenAgentServer.FakeBackend}))
+      put!("root", %{"options" => %{"mode" => "loud"}})
+
+      # "strict" has no atom_values, so the inherited string mode is invalid there.
+      assert {:error, {:invalid_option, :mode, "loud"}} =
+               GenAgentServer.put_persona("child", %{"extends" => "root", "backend" => "strict"})
+
+      assert {:error, {:unknown_persona, "child"}} = GenAgentServer.get_persona("child")
+    end
+
+    test "unknown parents and cycles are rejected", %{path: path} do
+      boot(path)
+
+      assert {:error, {:unknown_persona, "ghost"}} =
+               GenAgentServer.put_persona("a", %{"extends" => "ghost"})
+
+      assert {:error, {:persona_cycle, ["a", "a"]}} =
+               GenAgentServer.put_persona("a", %{"extends" => "a"})
+
+      put!("a", %{})
+      put!("b", %{"extends" => "a"})
+      put!("c", %{"extends" => "b"})
+
+      assert {:error, {:persona_cycle, ["a", "c", "b", "a"]}} =
+               GenAgentServer.put_persona("a", %{"extends" => "c"})
+
+      assert {:ok, persona} = GenAgentServer.get_persona("a")
+      refute Map.has_key?(persona, "extends")
+    end
+
+    test "chains are limited to 8, including those of descendants", %{path: path} do
+      boot(path)
+      put!("p1", %{})
+      for i <- 2..8, do: put!("p#{i}", %{"extends" => "p#{i - 1}"})
+
+      assert {:error, {:persona_chain_too_deep, chain}} =
+               GenAgentServer.put_persona("p9", %{"extends" => "p8"})
+
+      assert length(chain) == 9
+
+      # Giving the root a parent would push p8 over the limit.
+      put!("top", %{})
+
+      assert {:error, {:persona_chain_too_deep, _}} =
+               GenAgentServer.put_persona("p1", %{"extends" => "top"})
+    end
+
+    test "a persona that others extend cannot be deleted", %{path: path} do
+      boot(path)
+      put!("root", %{})
+      put!("child", %{"extends" => "root"})
+      {:ok, _} = GenAgentServer.start_agent("a", persona: "root")
+
+      assert {:error, {:persona_in_use, %{"agents" => ["a"], "personas" => ["child"]}}} =
+               GenAgentServer.delete_persona("root")
+
+      :ok = GenAgentServer.stop_agent("a")
+
+      assert {:error, {:persona_in_use, %{"agents" => [], "personas" => ["child"]}}} =
+               GenAgentServer.delete_persona("root")
+
+      :ok = GenAgentServer.delete_persona("child")
+      assert :ok = GenAgentServer.delete_persona("root")
+    end
+
+    test "a parent change that breaks a descendant is rejected", %{path: path} do
+      boot(path, backends: Map.put(@backends, "strict", %{module: GenAgentServer.FakeBackend}))
+      put!("root", %{})
+      put!("mid", %{"extends" => "root"})
+      put!("leaf", %{"extends" => "mid", "backend" => "strict"})
+
+      assert {:error, {:invalid_descendant, "leaf", {:invalid_option, :mode, "loud"}}} =
+               GenAgentServer.put_persona("root", %{"options" => %{"mode" => "loud"}})
+
+      assert {:ok, %{"options" => options}} = GenAgentServer.get_persona("root")
+      assert options == %{}
+
+      # A descendant that unsets the key is unaffected by it.
+      put!("leaf", %{"extends" => "mid", "backend" => "strict", "options" => %{"mode" => nil}})
+      put!("root", %{"options" => %{"mode" => "loud"}})
+    end
+
+    test "extends must be a string; nil means no parent", %{path: path} do
+      boot(path)
+
+      for bad <- [false, 1, ["root"], %{}] do
+        assert {:error, {:invalid_extends, ^bad}} =
+                 GenAgentServer.put_persona("p", %{"extends" => bad})
       end
+
+      assert {:error, {:unknown_persona, "p"}} = GenAgentServer.get_persona("p")
+
+      put!("p", %{"extends" => nil})
+      assert {:ok, persona} = GenAgentServer.get_persona("p")
+      refute Map.has_key?(persona, "extends")
+    end
+
+    test "inheritance and inherited nulls survive a file store reload", %{path: path} do
+      fake = %{module: GenAgentServer.FakeBackend, atom_values: ["mode"]}
+      opts = [backends: Map.put(@backends, "fake2", fake)]
+      boot(path, opts)
+
+      put!("root", %{"backend" => "fake2", "options" => %{"persona_tag" => nil}})
+      put!("child", %{"extends" => "root", "options" => %{"mode" => "loud"}})
+      {:ok, _} = GenAgentServer.start_agent("a", persona: "child")
+      {:ok, _} = GenAgentServer.ask("a", "remember-me")
+      Process.sleep(50)
+      stop_supervised!(GenAgentServer)
+      for {n, _} <- GenAgent.list(), do: GenAgent.stop(n)
+
+      boot(path, opts)
+
+      assert {:ok, %{"extends" => "root"}} = GenAgentServer.get_persona("child")
+
+      assert {:ok, %{"backend" => "fake2", "effective_options" => eff, "has_session" => true}} =
+               GenAgentServer.get_agent("a")
+
+      assert eff == %{"mode" => "loud"}
+      {:ok, job} = GenAgentServer.ask("a", "second")
+      assert text(job) =~ "HISTORY=1 | FIRST=REMEMBER-ME"
+    end
+
+    test "a broken seeded chain is reported without taking the server down", %{path: path} do
+      boot(path, personas: %{"orphan" => %{"extends" => "ghost"}})
+
+      assert {:error, {:unknown_persona, "ghost"}} =
+               GenAgentServer.start_agent("a", persona: "orphan")
+
+      assert [] = GenAgentServer.list_agents()
     end
   end
 
-  test "status preserves an unrelated Ensemble exit after the instance owner dies" do
-    name = "failed-status-#{System.unique_integer([:positive])}"
-    parent = self()
+  test "minimal seeded agents can be updated and malformed seeds are reported", %{path: path} do
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        boot(path,
+          agents: %{
+            "seed" => %{"persona" => nil},
+            "bad-options" => %{"options" => []},
+            "bad-spec" => false,
+            "Bad-name\n\e[31mBearer private-log" => %{}
+          }
+        )
 
-    owner =
-      spawn(fn ->
-        {:ok, _} = Registry.register(GenAgentServer.Registry, {:instance, name}, nil)
-        send(parent, :instance_registered)
+        assert %{"name" => "seed", "state" => "idle"} = List.last(GenAgentServer.list_agents())
 
-        receive do
-          :keep_alive -> :ok
-        end
+        assert {:ok, %{"options" => %{"mode" => "loud"}}} =
+                 GenAgentServer.update_agent("seed", %{"options" => %{"mode" => "loud"}})
       end)
 
-    assert_receive :instance_registered
-
-    assert {:ok, _pid} =
-             GenServer.start(FailingStatus, owner,
-               name: {:via, Registry, {GenAgentEnsemble.Registry, name}}
-             )
-
-    capture_log(fn ->
-      assert {:fixture_failure, {GenServer, :call, _}} = catch_exit(GenAgentServer.status(name))
-    end)
+    assert log =~ ~s(invalid agent seed "bad-options": options_must_be_an_object)
+    assert log =~ ~s(invalid agent seed "bad-spec": agent_spec_must_be_an_object)
+    assert log =~ ~s(invalid agent seed "Bad-name Bearer [redacted]": invalid_name)
+    refute log =~ "private-log"
   end
 
-  test "invocation results survive the caller and can be read repeatedly" do
-    parent = self()
+  test "quarantine preserves invalid definitions through saves and supports deletion", %{
+    path: path
+  } do
+    bad = %{"backend" => "missing", "options" => %{"env" => %{"EXAMPLE" => "private"}}}
+    File.write!(path, JSON.encode!(%{"agents" => %{"persisted" => bad, "broken" => false}}))
+    seeds = %{"configured" => %{"options" => []}}
+    boot(path, agents: seeds)
 
-    spawn(fn ->
-      send(parent, {:invocation, GenAgentServer.invoke("echo", "later")})
-    end)
+    assert Enum.map(GenAgentServer.list_agents(), & &1["status"]) == [
+             "invalid",
+             "invalid",
+             "invalid"
+           ]
 
-    assert_receive {:invocation, {:ok, id}}
-    assert {:ok, :completed, response} = await_result(id)
-    assert response.text == "echo: later"
-    assert {:ok, :completed, ^response} = GenAgentServer.result(id)
-    assert {:ok, :completed, ^response} = GenAgentServer.result(id)
+    assert {:ok, %{"status" => "invalid", "reason" => "unknown_backend"} = invalid} =
+             GenAgentServer.get_agent("persisted")
+
+    refute Map.has_key?(invalid, "options")
+    assert {:ok, _} = GenAgentServer.put_persona("new", %{})
+
+    assert JSON.decode!(File.read!(path))["agents"] ==
+             Map.merge(seeds, %{"persisted" => bad, "broken" => false})
+
+    assert :ok = GenAgentServer.delete_agent("configured")
+    assert :ok = GenAgentServer.delete_agent("persisted")
+    stop_supervised!(GenAgentServer)
+    boot(path, agents: seeds)
+    assert [%{"name" => "broken", "status" => "invalid"}] = GenAgentServer.list_agents()
   end
 
-  test "instances isolate results and retain only the configured number" do
-    name = "test-instance-#{System.unique_integer([:positive])}"
+  describe "sessions stay with the backend that issued them" do
+    @two_backends Map.put(@backends, "fake2", %{
+                    module: GenAgentServer.FakeBackend,
+                    atom_values: ["mode"]
+                  })
 
-    agents = [
-      {"echo", GenAgentEnsemble.Agents.Simple,
-       [backend: GenAgentEnsemble.Backends.Echo, transform: &String.upcase/1]}
-    ]
-
-    assert {:ok, _pid} = GenAgentServer.start_instance(name, agents, max_results: 1)
-    on_exit(fn -> GenAgentServer.stop_instance(name) end)
-
-    assert {:ok, ["echo"]} = GenAgentServer.agents(name)
-    assert {:ok, first} = GenAgentServer.invoke(name, "echo", "first")
-    assert {:ok, :completed, %{text: "FIRST"}} = await_result(name, first)
-    assert {:error, :not_found} = GenAgentServer.result(first)
-
-    assert {:ok, second} = GenAgentServer.invoke(name, "echo", "second")
-    assert {:ok, :completed, %{text: "SECOND"}} = await_result(name, second)
-    assert {:error, :not_found} = GenAgentServer.result(name, first)
-    assert {:ok, :completed, %{text: "SECOND"}} = GenAgentServer.result(name, second)
-    assert :ok = GenAgentServer.stop_instance(name)
-    assert {:error, :instance_not_found} = GenAgentServer.result(name, second)
-  end
-
-  test "a managed Pipeline uses one external route and retains its result" do
-    name = "test-pipeline-#{System.unique_integer([:positive])}"
-    simple = GenAgentEnsemble.Agents.Simple
-    echo = GenAgentEnsemble.Backends.Echo
-    stages = [{"draft", simple, [backend: echo]}, {"revise", simple, [backend: echo]}]
-
-    assert {:ok, _pid} =
-             GenAgentServer.start_pattern_instance(
-               name,
-               "pipeline",
-               GenAgentEnsemble.Strategies.Pipeline,
-               stages: stages
-             )
-
-    on_exit(fn -> GenAgentServer.stop_instance(name) end)
-
-    assert {:ok, ["pipeline"]} = GenAgentServer.agents(name)
-    assert {:ok, %{routes: ["pipeline"], agents: internal}} = GenAgentServer.status(name)
-    assert Enum.sort(internal) == ["draft", "revise"]
-    assert {:error, {:unknown_agent, "draft"}} = GenAgentServer.invoke(name, "draft", "task")
-
-    assert {:ok, id} = GenAgentServer.CLI.run(["--instance", name, "invoke", "pipeline", "task"])
-    assert {:ok, :completed, %{text: "echo: echo: task"}} = await_result(name, id)
-    assert {:ok, "echo: echo: task"} = GenAgentServer.CLI.run(["--instance", name, "result", id])
-  end
-
-  test "a managed Supervisor fans out and returns through one invocation ID" do
-    name = "test-supervisor-#{System.unique_integer([:positive])}"
-    simple = GenAgentEnsemble.Agents.Simple
-    echo = GenAgentEnsemble.Backends.Echo
-
-    opts = [
-      coordinator: {"coordinator", simple, [backend: echo]},
-      worker_template: {"worker", simple, [backend: echo]},
-      decomposer: fn _text -> ["first", "second"] end
-    ]
-
-    assert {:ok, _pid} =
-             GenAgentServer.start_pattern_instance(
-               name,
-               "review",
-               GenAgentEnsemble.Strategies.Supervisor,
-               opts
-             )
-
-    on_exit(fn -> GenAgentServer.stop_instance(name) end)
-
-    assert {:ok, id} = GenAgentServer.invoke(name, "review", "two parts")
-
-    assert {:ok, :completed, %{text: "### first\n\necho: first\n\n### second\n\necho: second"}} =
-             await_result(name, id)
-
-    assert {:ok, %{agents: ["coordinator"], routes: ["review"]}} = GenAgentServer.status(name)
-  end
-
-  test "in-flight admission is bounded and unknown agents are rejected" do
-    name = "test-bounded-#{System.unique_integer([:positive])}"
-
-    agents = [
-      {"slow", GenAgentEnsemble.Agents.Simple,
-       [backend: GenAgentEnsemble.Backends.Echo, delay_ms: 200]}
-    ]
-
-    assert {:ok, _pid} = GenAgentServer.start_instance(name, agents, max_in_flight: 1)
-    on_exit(fn -> GenAgentServer.stop_instance(name) end)
-
-    assert {:error, {:unknown_agent, "missing"}} =
-             GenAgentServer.invoke(name, "missing", "hello")
-
-    assert {:ok, id} = GenAgentServer.invoke(name, "slow", "one")
-    assert {:error, :busy} = GenAgentServer.invoke(name, "slow", "two")
-    assert {:ok, :completed, %{text: "echo: one"}} = await_result(name, id)
-    assert {:ok, _id} = GenAgentServer.invoke(name, "slow", "two")
-  end
-
-  test "new admission collects a finished turn before applying the in-flight limit" do
-    name = "test-admission-#{System.unique_integer([:positive])}"
-    agents = [{"echo", GenAgentEnsemble.Agents.Simple, [backend: GenAgentEnsemble.Backends.Echo]}]
-
-    assert {:ok, _pid} =
-             GenAgentServer.start_instance(name, agents,
-               max_in_flight: 1,
-               poll_interval_ms: 1_000
-             )
-
-    on_exit(fn -> GenAgentServer.stop_instance(name) end)
-
-    assert {:ok, first} = GenAgentServer.invoke(name, "echo", "one")
-    await_ensemble_idle(name)
-    assert {:ok, second} = GenAgentServer.invoke(name, "echo", "two")
-    assert {:ok, :completed, %{text: "echo: one"}} = GenAgentServer.result(name, first)
-    assert {:ok, :completed, %{text: "echo: two"}} = await_result(name, second)
-  end
-
-  test "failed turns are retained for repeatable reads" do
-    name = "test-failure-#{System.unique_integer([:positive])}"
-
-    agents = [{"broken", GenAgentEnsemble.Agents.Simple, [backend: ErrorBackend]}]
-
-    assert {:ok, _pid} = GenAgentServer.start_instance(name, agents)
-    on_exit(fn -> GenAgentServer.stop_instance(name) end)
-
-    assert {:ok, id} = GenAgentServer.invoke(name, "broken", "hello")
-    assert {:ok, :failed, reason} = await_result(name, id)
-    assert reason == {:fixture_failure, %{}}
-    assert {:ok, :failed, ^reason} = GenAgentServer.result(name, id)
-  end
-
-  test "CLI lists agents and routes an ask" do
-    assert {:ok, instances} = GenAgentServer.CLI.run(["instances"])
-    assert "server/default" in String.split(instances, "\n")
-    assert capture_io(fn -> assert :ok = GenAgentServer.CLI.main(["agents"]) end) == "echo\n"
-
-    assert capture_io(fn -> assert :ok = GenAgentServer.CLI.main(["ask", "echo", "hello"]) end) ==
-             "echo: hello\n"
-
-    assert {:ok, id} = GenAgentServer.CLI.run(["invoke", "echo", "from CLI"])
-    assert {:ok, :completed, %{text: "echo: from CLI"}} = await_result(id)
-    assert {:ok, "echo: from CLI"} = GenAgentServer.CLI.run(["result", id])
-  end
-
-  test "named profiles route CLI invocations and results independently" do
-    name = "project-#{System.unique_integer([:positive])}"
-    directory = Path.join(System.tmp_dir!(), name)
-    File.mkdir_p!(directory)
-    path = Path.join(directory, "profiles.json")
-    File.write!(path, Jason.encode!(%{profiles: [%{name: name, cwd: ".", providers: ["echo"]}]}))
-
-    on_exit(fn -> File.rm_rf!(directory) end)
-    assert [{^name, agents}] = GenAgentServer.Profiles.load!(path)
-    assert {:ok, _pid} = GenAgentServer.start_instance(name, agents)
-    on_exit(fn -> GenAgentServer.stop_instance(name) end)
-
-    assert name in GenAgentServer.instances()
-    assert {:ok, "echo"} = GenAgentServer.CLI.run(["--instance", name, "agents"])
-    assert {:ok, id} = GenAgentServer.CLI.run(["--instance", name, "invoke", "echo", "task"])
-    assert {:ok, :completed, %{text: "echo: task"}} = await_result(name, id)
-    assert {:ok, "echo: task"} = GenAgentServer.CLI.run(["--instance", name, "result", id])
-    assert {:error, :not_found} = GenAgentServer.CLI.run(["result", id])
-  end
-
-  test "profile files reject duplicate names and missing project directories" do
-    directory = Path.join(System.tmp_dir!(), "profiles-#{System.unique_integer([:positive])}")
-    File.mkdir_p!(directory)
-    path = Path.join(directory, "profiles.json")
-    on_exit(fn -> File.rm_rf!(directory) end)
-
-    profile = %{name: "same", cwd: ".", providers: ["echo"]}
-    File.write!(path, Jason.encode!(%{profiles: [profile, profile]}))
-
-    assert_raise ArgumentError, ~r/duplicate profile names/, fn ->
-      GenAgentServer.Profiles.load!(path)
+    # An agent on a child persona, holding a session issued by "fake".
+    defp agent_with_session(path) do
+      boot(path, backends: @two_backends)
+      put!("root", %{"backend" => "fake"})
+      put!("child", %{"extends" => "root"})
+      {:ok, _} = GenAgentServer.start_agent("a", persona: "child")
+      {:ok, _} = GenAgentServer.ask("a", "on-fake")
+      Process.sleep(50)
+      {:ok, %{"session_id" => sid}} = GenAgentServer.get_agent("a")
+      assert is_binary(sid)
+      sid
     end
 
-    File.write!(path, Jason.encode!(%{profiles: [%{profile | cwd: "missing"}]}))
+    defp assert_fresh_on_fake2 do
+      assert {:ok, %{"backend" => "fake2", "session_id" => nil}} = GenAgentServer.get_agent("a")
+      {:ok, job} = GenAgentServer.ask("a", "on-fake2")
+      assert text(job) =~ "history=0"
+    end
 
-    assert_raise ArgumentError, ~r/cwd is not a directory/, fn ->
-      GenAgentServer.Profiles.load!(path)
+    defp reboot(path) do
+      stop_supervised!(GenAgentServer)
+      for {n, _} <- GenAgent.list(), do: GenAgent.stop(n)
+      boot(path, backends: @two_backends)
+    end
+
+    test "on update after an ancestor changes backend", %{path: path} do
+      old = agent_with_session(path)
+      put!("root", %{"backend" => "fake2"})
+      {:ok, _} = GenAgentServer.update_agent("a", %{})
+      assert_fresh_on_fake2()
+
+      # A late report from the old backend does not replace the new session.
+      Process.sleep(50)
+      {:ok, %{"session_id" => new}} = GenAgentServer.get_agent("a")
+      send(Process.whereis(GenAgentServer.Manager), {:session, "a", "fake", old})
+      assert {:ok, %{"session_id" => ^new}} = GenAgentServer.get_agent("a")
+    end
+
+    test "on crash restart", %{path: path} do
+      agent_with_session(path)
+      put!("root", %{"backend" => "fake2"})
+      Process.exit(GenAgent.whereis("a"), :kill)
+      Process.sleep(200)
+      assert_fresh_on_fake2()
+    end
+
+    test "on boot", %{path: path} do
+      agent_with_session(path)
+      put!("root", %{"backend" => "fake2"})
+      reboot(path)
+      assert_fresh_on_fake2()
+    end
+
+    test "state saved without the issuing backend still resumes", %{path: path} do
+      sid = agent_with_session(path)
+      stop_supervised!(GenAgentServer)
+      for {n, _} <- GenAgent.list(), do: GenAgent.stop(n)
+
+      saved = path |> File.read!() |> JSON.decode!()
+      assert saved["agents"]["a"]["session_backend"] == "fake"
+      {_, saved} = pop_in(saved, ["agents", "a", "session_backend"])
+      File.write!(path, JSON.encode!(saved))
+
+      boot(path, backends: @two_backends)
+
+      assert {:ok, %{"session_id" => ^sid}} = GenAgentServer.get_agent("a")
+      {:ok, job} = GenAgentServer.ask("a", "again")
+      assert text(job) =~ "first=on-fake"
+      saved = path |> File.read!() |> JSON.decode!()
+      assert saved["agents"]["a"]["session_backend"] == "fake"
     end
   end
 
-  test "profile names cannot forge extra CLI instances with control characters" do
-    directory = Path.join(System.tmp_dir!(), "profile-name-#{System.unique_integer([:positive])}")
-    File.mkdir_p!(directory)
-    path = Path.join(directory, "profiles.json")
-    on_exit(fn -> File.rm_rf!(directory) end)
+  describe "jobs" do
+    test "lifecycle, progress and non-destructive reads", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, id} = GenAgentServer.submit("a", "tool")
+      assert {:ok, %{"status" => "completed"} = job} = GenAgentServer.await(id, 5_000)
+      assert job["progress"]["tool_calls"] == 1
+      assert job["result"]["usage"]["output_tokens"] == 2
+      assert {:ok, ^job} = GenAgentServer.get_job(id)
+      assert {:ok, ^job} = GenAgentServer.get_job(id)
+      assert [%{"id" => ^id}] = GenAgentServer.list_jobs(agent: "a")
+    end
 
-    File.write!(
-      path,
-      Jason.encode!(%{profiles: [%{name: "real\nforged", cwd: ".", providers: ["echo"]}]})
-    )
+    test "await times out and returns the job as it stands", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, id} = GenAgentServer.submit("a", "slow:400")
+      assert {:ok, %{"status" => st}} = GenAgentServer.await(id, 50)
+      assert st in ["queued", "running"]
+      assert {:ok, %{"status" => "completed"}} = GenAgentServer.await(id, 5_000)
+    end
 
-    assert_raise ArgumentError, ~r/control characters/, fn ->
-      GenAgentServer.Profiles.load!(path)
+    test "cancel a queued job and interrupt a running one", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, running} = GenAgentServer.submit("a", "slow:2000")
+      {:ok, queued} = GenAgentServer.submit("a", "after")
+      Process.sleep(50)
+      assert {:ok, %{"status" => "cancelled"}} = GenAgentServer.cancel(queued)
+      assert {:ok, _} = GenAgentServer.cancel(running)
+      assert {:ok, %{"status" => "interrupted"}} = GenAgentServer.await(running, 5_000)
+      assert {:ok, %{"status" => "cancelled"}} = GenAgentServer.get_job(queued)
+      assert GenAgentServer.usage()["total"]["jobs"] == %{"cancelled" => 1, "interrupted" => 1}
+    end
+
+    test "failures are reported, unknown agents rejected", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, id} = GenAgentServer.submit("a", "fail")
+      assert {:ok, %{"status" => "failed", "error" => err}} = GenAgentServer.await(id, 5_000)
+      assert err =~ "fake_failure"
+      assert {:error, {:unknown_agent, "zzz"}} = GenAgentServer.submit("zzz", "hi")
+    end
+
+    test "terminal jobs expire", %{path: path} do
+      boot(path, job_ttl_ms: 0)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, id} = GenAgentServer.ask("a", "hi") |> then(fn {:ok, j} -> {:ok, j["id"]} end)
+      send(Process.whereis(GenAgentServer.Jobs), :sweep)
+      Process.sleep(50)
+      assert {:error, {:unknown_job, ^id}} = GenAgentServer.get_job(id)
+      assert GenAgentServer.usage()["total"]["jobs"] == %{"completed" => 1}
     end
   end
 
-  test "profiles require explicit provider-specific write modes" do
-    directory = Path.join(System.tmp_dir!(), "modes-#{System.unique_integer([:positive])}")
-    File.mkdir_p!(directory)
-    path = Path.join(directory, "profiles.json")
-    on_exit(fn -> File.rm_rf!(directory) end)
+  describe "usage" do
+    test "totals and intersecting filters across agents, personas and backends", %{path: path} do
+      boot(path, backends: Map.put(@backends, "other", @backends["fake"]))
+      {:ok, _} = GenAgentServer.put_persona("p", %{})
+      {:ok, _} = GenAgentServer.put_persona("q", %{"backend" => "other"})
+      {:ok, _} = GenAgentServer.start_agent("a", persona: "p")
+      {:ok, _} = GenAgentServer.start_agent("b", persona: "q")
 
-    profile = %{
-      name: "editing",
-      cwd: ".",
-      providers: ["claude", "codex"],
-      claude_permission_mode: "accept_edits",
-      codex_sandbox: "workspace_write",
-      codex_user_config: "ignore"
-    }
+      assert {:ok, %{"status" => "completed"}} = GenAgentServer.ask("a", "priced")
+      assert {:ok, %{"status" => "completed"}} = GenAgentServer.ask("a", "hi")
+      assert {:ok, %{"status" => "failed"}} = GenAgentServer.ask("b", "fail")
 
-    File.write!(path, Jason.encode!(%{profiles: [profile]}))
-    assert [{"editing", agents}] = GenAgentServer.Profiles.load!(path)
-    assert {"claude", _, claude_opts} = Enum.find(agents, &(elem(&1, 0) == "claude"))
-    assert {"codex", _, codex_opts} = Enum.find(agents, &(elem(&1, 0) == "codex"))
-    assert claude_opts[:permission_mode] == :accept_edits
-    assert codex_opts[:sandbox] == :workspace_write
-    assert codex_opts[:approval_policy] == :never
-    assert codex_opts[:ignore_user_config] == true
-    assert codex_opts[:response_text] == :all_messages
+      assert %{
+               "agents" => %{"a" => a, "b" => b},
+               "personas" => %{"p" => a, "q" => b},
+               "backends" => %{"fake" => a, "other" => b},
+               "total" => %{
+                 "jobs" => %{"completed" => 2, "failed" => 1},
+                 "turns" => 3,
+                 "input_tokens" => 3,
+                 "output_tokens" => 6,
+                 "cached_input_tokens" => 3,
+                 "cache_write_input_tokens" => 4,
+                 "cost_usd" => 0.125
+               }
+             } = GenAgentServer.usage()
 
-    File.write!(
-      path,
-      Jason.encode!(%{profiles: [Map.put(profile, :codex_user_config, "inherit")]})
-    )
-
-    assert [{"editing", inherited_agents}] = GenAgentServer.Profiles.load!(path)
-
-    assert {"codex", _, inherited_opts} =
-             Enum.find(inherited_agents, &(elem(&1, 0) == "codex"))
-
-    refute Keyword.has_key?(inherited_opts, :ignore_user_config)
-
-    File.write!(
-      path,
-      Jason.encode!(%{profiles: [Map.put(profile, :codex_response_text, "final_message")]})
-    )
-
-    assert [{"editing", final_message_agents}] = GenAgentServer.Profiles.load!(path)
-
-    assert {"codex", _, final_message_opts} =
-             Enum.find(final_message_agents, &(elem(&1, 0) == "codex"))
-
-    assert final_message_opts[:response_text] == :final_message
-
-    File.write!(
-      path,
-      Jason.encode!(%{profiles: [Map.put(profile, :codex_user_config, "unknown")]})
-    )
-
-    assert_raise ArgumentError, ~r/invalid codex_user_config/, fn ->
-      GenAgentServer.Profiles.load!(path)
-    end
-
-    File.write!(
-      path,
-      Jason.encode!(%{profiles: [%{profile | codex_sandbox: "danger_full_access"}]})
-    )
-
-    assert_raise ArgumentError, ~r/invalid codex_sandbox/, fn ->
-      GenAgentServer.Profiles.load!(path)
-    end
-
-    File.write!(
-      path,
-      Jason.encode!(%{profiles: [Map.put(profile, :codex_response_text, "last_message")]})
-    )
-
-    assert_raise ArgumentError, ~r/invalid codex_response_text/, fn ->
-      GenAgentServer.Profiles.load!(path)
-    end
-
-    File.write!(
-      path,
-      Jason.encode!(%{
-        profiles: [
-          %{name: "claude-only", cwd: ".", providers: ["claude"], codex_user_config: "inherit"}
-        ]
-      })
-    )
-
-    assert_raise ArgumentError, ~r/sets codex_user_config without codex/, fn ->
-      GenAgentServer.Profiles.load!(path)
-    end
-
-    File.write!(
-      path,
-      Jason.encode!(%{
-        profiles: [
-          %{
-            name: "claude-only",
-            cwd: ".",
-            providers: ["claude"],
-            codex_response_text: "final_message"
-          }
-        ]
-      })
-    )
-
-    assert_raise ArgumentError, ~r/sets codex_response_text without codex/, fn ->
-      GenAgentServer.Profiles.load!(path)
-    end
-  end
-
-  test "one-shot Mix task rejects result commands that need a persistent release" do
-    assert_raise Mix.Error, ~r/require a running server/, fn ->
-      Mix.Tasks.GenAgentServer.run(["invoke", "echo", "hello"])
-    end
-
-    assert_raise Mix.Error, ~r/require a running server/, fn ->
-      Mix.Tasks.GenAgentServer.run(["result", "inv-1"])
-    end
-
-    assert_raise Mix.Error, ~r/require a running server/, fn ->
-      Mix.Tasks.GenAgentServer.run(["--instance", "project", "result", "inv-1"])
-    end
-
-    assert_raise Mix.Error, ~r/require a running server/, fn ->
-      Mix.Tasks.GenAgentServer.run(["run-job", "probe"])
-    end
-  end
-
-  test "remote command encodes quoted prompts as data" do
-    prompt = ~S|What's "next"; #{GenAgentServer.stop()}|
-    expression = GenAgentServer.Remote.expression(["ask", "echo", prompt])
-
-    output = capture_io(fn -> Code.eval_string(expression) end)
-    assert {:ok, "echo: " <> ^prompt} = GenAgentServer.Remote.decode_response(output)
-  end
-
-  test "remote command reports an inaccessible release executable" do
-    previous = System.get_env("GEN_AGENT_SERVER_RELEASE_BIN")
-    System.put_env("GEN_AGENT_SERVER_RELEASE_BIN", Path.expand("README.md"))
-
-    try do
-      assert_raise Mix.Error, ~r/server RPC could not start/, fn ->
-        Mix.Tasks.GenAgentServer.Remote.run(["agents"])
+      for opts <- [[agent: "a"], [persona: "p"], [backend: "fake"]] do
+        assert GenAgentServer.usage(opts) == %{
+                 "agents" => %{"a" => a},
+                 "personas" => %{"p" => a},
+                 "backends" => %{"fake" => a},
+                 "total" => a
+               }
       end
-    after
-      if previous do
-        System.put_env("GEN_AGENT_SERVER_RELEASE_BIN", previous)
-      else
-        System.delete_env("GEN_AGENT_SERVER_RELEASE_BIN")
+
+      assert %{"agents" => %{}, "total" => %{"jobs" => %{}, "turns" => 0}} =
+               GenAgentServer.usage(agent: "a", backend: "other")
+    end
+
+    test "provider errors expose bounded fields without raw details", %{path: path} do
+      boot(path)
+      assert {:ok, _} = GenAgentServer.start_agent("a")
+
+      assert {:ok, %{"status" => "failed", "error" => error, "error_info" => info}} =
+               GenAgentServer.ask("a", "provider-error")
+
+      assert error == String.duplicate("x", 256)
+
+      assert info == %{
+               "provider" => "claude",
+               "kind" => "authentication",
+               "retryable" => false,
+               "status" => 401
+             }
+    end
+
+    test "job and cancellation errors retain readable details", %{path: path} do
+      boot(path)
+      assert {:ok, "a"} = GenAgentServer.start_agent("a")
+
+      assert {:ok, %{"error" => "CLI exited unexpectedly", "error_info" => nil}} =
+               GenAgentServer.ask("a", "binary-error")
+
+      assert {:ok, id} = GenAgentServer.submit("a", "slow:2000")
+      jobs = Process.whereis(GenAgentServer.Jobs)
+      [{^id, _, %{ref: ref}}] = :ets.lookup(GenAgentServer.Jobs.table(GenAgentServer.Jobs), id)
+
+      tag = make_ref()
+      from = {self(), tag}
+      :sys.replace_state(jobs, fn state -> put_in(state.cancelling[id], [from]) end)
+      send(jobs, {:cancel_result, id, ref, from, {:interrupt, {:error, :not_found}}})
+      assert_receive {^tag, {:ok, %{"cancel_result" => "interrupt: error: not_found"}}}
+
+      send(jobs, {:gen_agent, :admission, "a", ref, {:error, :queue_full}})
+      assert {:ok, %{"error" => "rejected: queue_full"}} = GenAgentServer.await(id, 1000)
+    end
+
+    test "a struct error settles without restarting Jobs", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      jobs = Process.whereis(GenAgentServer.Jobs)
+
+      assert {:ok,
+              %{
+                "status" => "failed",
+                "result" => nil,
+                "usage" => %{"input_tokens" => 1},
+                "cost_usd" => nil,
+                "error" => error
+              }} = GenAgentServer.ask("a", "struct-error")
+
+      assert error =~ "RuntimeError"
+      assert Process.whereis(GenAgentServer.Jobs) == jobs
+      assert GenAgentServer.usage()["total"]["cost_usd"] == nil
+      assert {:ok, %{"status" => "completed"}} = GenAgentServer.ask("a", "hi")
+    end
+
+    test "failed jobs report Claude-shaped cache usage and cost without a result", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+
+      assert {:ok,
+              %{
+                "status" => "failed",
+                "result" => nil,
+                "cost_usd" => 0.125,
+                "usage" => %{
+                  "input_tokens" => 1,
+                  "output_tokens" => 2,
+                  "cache_read_input_tokens" => 3,
+                  "cache_creation_input_tokens" => 4
+                }
+              }} = GenAgentServer.ask("a", "priced-failure")
+
+      assert %{
+               "jobs" => %{"failed" => 1},
+               "cached_input_tokens" => 3,
+               "cache_write_input_tokens" => 4,
+               "cost_usd" => 0.125
+             } = GenAgentServer.usage()["total"]
+    end
+
+    test "ephemeral jobs contribute without creating per-agent totals", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.put_persona("p", %{})
+
+      for _ <- 1..2 do
+        {:ok, id} = GenAgentServer.run("hi", persona: "p")
+        assert {:ok, %{"agent" => agent, "status" => "completed"}} = GenAgentServer.await(id)
+        assert %{"turns" => 0} = GenAgentServer.usage(agent: agent)["total"]
+      end
+
+      assert %{
+               "agents" => %{},
+               "personas" => %{"p" => totals},
+               "backends" => %{"fake" => totals},
+               "total" => totals
+             } = GenAgentServer.usage()
+
+      assert %{"jobs" => %{"completed" => 2}, "cost_usd" => nil} = totals
+    end
+
+    test "totals survive a Manager crash", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      assert {:ok, %{"status" => "completed"}} = GenAgentServer.ask("a", "priced")
+      :ok = GenAgentServer.stop_agent("a")
+      totals = GenAgentServer.usage()
+      manager = Process.whereis(GenAgentServer.Manager)
+      jobs = Process.whereis(GenAgentServer.Jobs)
+      monitor = Process.monitor(jobs)
+
+      Process.exit(manager, :kill)
+      assert_receive {:DOWN, ^monitor, :process, ^jobs, :shutdown}, 2_000
+
+      assert Enum.any?(Supervisor.which_children(GenAgentServer), fn
+               {GenAgentServer.Manager, pid, :worker, _} -> is_pid(pid) and pid != manager
+               _ -> false
+             end)
+
+      assert GenAgentServer.usage() == totals
+    end
+
+    test "jobs emit lifecycle telemetry from Jobs and return reported cost", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.put_persona("p", %{})
+
+      events =
+        for stage <- [:submitted, :started, :finished], do: [:gen_agent_server, :job, stage]
+
+      handler = {__MODULE__, self()}
+
+      :ok =
+        :telemetry.attach_many(handler, events, &__MODULE__.forward_telemetry/4, self())
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+      jobs = Process.whereis(GenAgentServer.Jobs)
+
+      assert {:ok, id} = GenAgentServer.run("priced", persona: "p")
+
+      assert {:ok,
+              %{
+                "agent" => agent,
+                "usage" => usage,
+                "cost_usd" => 0.125,
+                "result" => %{"usage" => usage, "cost_usd" => 0.125}
+              }} = GenAgentServer.await(id, 5_000)
+
+      assert %{
+               "input_tokens" => 1,
+               "output_tokens" => 2,
+               "cache_read_input_tokens" => 3,
+               "cache_creation_input_tokens" => 4
+             } = usage
+
+      for {event, status} <- Enum.zip(events, ["queued", "running", "completed"]) do
+        assert_receive {^jobs, ^event, measurements,
+                        %{
+                          job_id: ^id,
+                          agent: ^agent,
+                          persona: "p",
+                          backend: "fake",
+                          status: ^status,
+                          ephemeral: true
+                        }}
+
+        if status == "completed" do
+          assert %{duration_ms: duration, input_tokens: 1, output_tokens: 2, cost_usd: 0.125} =
+                   measurements
+
+          assert duration >= 0
+        end
+      end
+
+      refute_received {^jobs, [:gen_agent_server, :job, _], _, %{job_id: ^id}}
+    end
+  end
+
+  def forward_telemetry(event, measurements, metadata, recipient),
+    do: send(recipient, {self(), event, measurements, metadata})
+
+  describe "run (subagents)" do
+    test "ephemeral agent is disposed after its job", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.put_persona("p", %{"options" => %{"persona_tag" => "sub"}})
+      {:ok, id} = GenAgentServer.run("do it", persona: "p")
+      {:ok, job} = GenAgentServer.await(id, 5_000)
+      assert text(job) =~ "[sub] do it"
+      assert job["ephemeral"]
+      Process.sleep(100)
+      refute Enum.any?(GenAgentServer.list_agents(), &(&1["name"] == job["agent"]))
+      # ephemeral agents are never persisted
+      refute File.read!(path) =~ job["agent"]
+    end
+
+    test "parallel runs are independent", %{path: path} do
+      boot(path)
+
+      ids =
+        for i <- 1..4,
+            do: elem(GenAgentServer.run("slow:300", options: %{"persona_tag" => "r#{i}"}), 1)
+
+      {us, jobs} = :timer.tc(fn -> Enum.map(ids, &elem(GenAgentServer.await(&1, 5_000), 1)) end)
+      assert Enum.all?(jobs, &(&1["status"] == "completed"))
+      assert us < 1_000_000, "runs should overlap, took #{div(us, 1000)}ms"
+    end
+  end
+
+  describe "runner options" do
+    test "watchdog_ms bounds a turn and is not passed to the backend", %{path: path} do
+      boot(path)
+
+      assert {:error, {:invalid_option, "watchdog_ms", "soon"}} =
+               GenAgentServer.start_agent("bad", options: %{"watchdog_ms" => "soon"})
+
+      {:ok, _} = GenAgentServer.start_agent("a", options: %{"watchdog_ms" => 100})
+      {:ok, job} = GenAgentServer.ask("a", "slow:500", timeout: 2_000)
+      assert job["status"] == "failed" and job["error"] =~ "timeout"
+      {:ok, ok} = GenAgentServer.ask("a", "quick", timeout: 2_000)
+      assert ok["status"] == "completed"
+    end
+  end
+
+  describe "concurrency" do
+    defp running_count, do: GenAgentServer.capacity()["running"]
+
+    test "global limit queues excess runs and drains them", %{path: path} do
+      boot(path, max_concurrent: 2)
+      ids = for _ <- 1..5, do: elem(GenAgentServer.run("slow:200"), 1)
+      Process.sleep(50)
+      assert %{"running" => 2, "queued" => 3} = GenAgentServer.capacity()
+      statuses = Enum.map(ids, &elem(GenAgentServer.get_job(&1), 1)["status"])
+      assert Enum.count(statuses, &(&1 == "running")) == 2
+      assert Enum.count(statuses, &(&1 == "queued")) == 3
+      jobs = Enum.map(ids, &elem(GenAgentServer.await(&1, 5_000), 1))
+      assert Enum.all?(jobs, &(&1["status"] == "completed"))
+      assert running_count() == 0
+    end
+
+    test "per-backend limit leaves other backends unaffected", %{path: path} do
+      backends =
+        Map.put(@backends, "fake2", %{module: GenAgentServer.FakeBackend, atom_values: ["mode"]})
+
+      boot(path,
+        backends: backends,
+        max_concurrent: 10,
+        max_concurrent_per_backend: %{"fake" => 1}
+      )
+
+      a = for _ <- 1..3, do: elem(GenAgentServer.run("slow:200"), 1)
+      b = for _ <- 1..3, do: elem(GenAgentServer.run("slow:200", backend: "fake2"), 1)
+      Process.sleep(50)
+      assert %{"running_by_backend" => %{"fake" => 1, "fake2" => 3}} = GenAgentServer.capacity()
+      Enum.each(a ++ b, &({:ok, %{"status" => "completed"}} = GenAgentServer.await(&1, 5_000)))
+    end
+
+    test "one job per agent at a time, in submission order", %{path: path} do
+      boot(path, max_concurrent: 10)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      ids = for i <- 1..3, do: elem(GenAgentServer.submit("a", "slow:5#{i}"), 1)
+      Process.sleep(20)
+
+      assert [%{"status" => "running"}, %{"status" => "queued"}, %{"status" => "queued"}] =
+               Enum.map(ids, &elem(GenAgentServer.get_job(&1), 1))
+
+      jobs = Enum.map(ids, &elem(GenAgentServer.await(&1, 5_000), 1))
+      starts = Enum.map(jobs, & &1["started_at"])
+      assert starts == Enum.sort(starts)
+    end
+
+    test "cancelling a job that is waiting for capacity", %{path: path} do
+      boot(path, max_concurrent: 1)
+      {:ok, first} = GenAgentServer.run("slow:300")
+      {:ok, waiting} = GenAgentServer.run("hi")
+      assert {:ok, %{"status" => "cancelled"}} = GenAgentServer.cancel(waiting)
+      assert {:ok, %{"status" => "completed"}} = GenAgentServer.await(first, 5_000)
+      assert GenAgentServer.capacity()["queued"] == 0
+      Process.sleep(100)
+      # the cancelled run's ephemeral agent is disposed too
+      assert Enum.all?(GenAgentServer.list_agents(), &(not &1["ephemeral"]))
+    end
+
+    test "a queued job reaches the agent after it crashes and restarts", %{path: path} do
+      boot(path, max_concurrent: 1)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, _} = GenAgentServer.start_agent("b")
+      {:ok, blocker} = GenAgentServer.submit("b", "slow:300")
+      {:ok, queued} = GenAgentServer.submit("a", "after-restart")
+      Process.exit(GenAgent.whereis("a"), :kill)
+      assert {:ok, %{"status" => "completed"}} = GenAgentServer.await(blocker, 5_000)
+
+      assert {:ok, %{"status" => "completed", "result" => %{"text" => t}}} =
+               GenAgentServer.await(queued, 5_000)
+
+      assert t =~ "after-restart"
+    end
+
+    test "a job queued before a backend switch runs on, and is limited by, the new backend",
+         %{path: path} do
+      backends =
+        Map.put(@backends, "fake2", %{module: GenAgentServer.FakeBackend, atom_values: ["mode"]})
+
+      boot(path, backends: backends, max_concurrent_per_backend: %{"fake" => 1})
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, blocker} = GenAgentServer.run("slow:400")
+      Process.sleep(20)
+      {:ok, first} = GenAgentServer.submit("a", "one")
+      {:ok, second} = GenAgentServer.submit("a", "two")
+      assert {:ok, %{"status" => "queued"}} = GenAgentServer.get_job(first)
+      {:ok, _} = GenAgentServer.update_agent("a", %{"backend" => "fake2"})
+
+      # Neither waits for the busy "fake" slot, and order is kept.
+      assert {:ok, %{"status" => "completed", "backend" => "fake2"} = j1} =
+               GenAgentServer.await(first, 300)
+
+      assert {:ok, %{"status" => "completed"} = j2} = GenAgentServer.await(second, 300)
+      assert j1["started_at"] <= j2["started_at"]
+      assert {:ok, %{"status" => "running"}} = GenAgentServer.get_job(blocker)
+    end
+
+    test "queued jobs never reach a new agent created under the same name", %{path: path} do
+      boot(path, max_concurrent: 1)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, _} = GenAgentServer.start_agent("b")
+      {:ok, _blocker} = GenAgentServer.submit("b", "slow:200")
+      {:ok, stale} = GenAgentServer.submit("a", "stale-prompt")
+      :ok = GenAgentServer.stop_agent("a")
+      {:ok, _} = GenAgentServer.start_agent("a")
+
+      assert {:ok, %{"status" => "failed", "error" => error}} = GenAgentServer.await(stale, 1_000)
+      assert error =~ "agent_gone"
+      {:ok, job} = GenAgentServer.ask("a", "fresh", timeout: 5_000)
+      refute text(job) =~ "stale-prompt"
+    end
+
+    test "dispatch and settlement do not wait on a blocked manager", %{path: path} do
+      boot(path, max_concurrent: 4)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, first} = GenAgentServer.submit("a", "slow:100")
+      manager = Process.whereis(GenAgentServer.Manager)
+      :sys.suspend(manager)
+
+      try do
+        {:ok, second} = GenAgentServer.submit("a", "two")
+        assert {:ok, %{"status" => "completed"}} = GenAgentServer.await(first, 2_000)
+        assert {:ok, %{"status" => "completed"}} = GenAgentServer.await(second, 2_000)
+      after
+        :sys.resume(manager)
       end
     end
-  end
 
-  defp await_result(id), do: await_result(GenAgentServer.session_name(), id)
+    test "jobs queued behind a crash wait for the restarted agent", %{path: path} do
+      boot(path, max_concurrent: 10)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, running} = GenAgentServer.submit("a", "slow:300")
+      {:ok, queued} = GenAgentServer.submit("a", "after-crash")
+      Process.sleep(30)
+      Process.exit(GenAgent.whereis("a"), :kill)
 
-  defp await_ensemble_idle(name) do
-    deadline = System.monotonic_time(:millisecond) + 2_000
-    wait_ensemble_idle(name, deadline)
-  end
+      assert {:ok, %{"status" => "failed"}} = GenAgentServer.await(running, 2_000)
 
-  defp wait_ensemble_idle(name, deadline) do
-    case GenAgentEnsemble.status(name) do
-      {:ok, %{in_flight: 0}} ->
-        :ok
+      assert {:ok, %{"status" => "completed", "result" => %{"text" => t}}} =
+               GenAgentServer.await(queued, 2_000)
 
-      _ ->
-        if System.monotonic_time(:millisecond) < deadline do
-          Process.sleep(10)
-          wait_ensemble_idle(name, deadline)
-        else
-          flunk("timed out waiting for ensemble #{name}")
-        end
+      assert t =~ "after-crash"
+    end
+
+    test "the queue is bounded and prompts are dropped once dispatched", %{path: path} do
+      boot(path, max_concurrent: 1, max_pending: 2)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, running} = GenAgentServer.submit("a", "slow:200")
+      {:ok, _} = GenAgentServer.submit("a", "q1")
+      {:ok, _} = GenAgentServer.submit("a", "q2")
+      assert {:error, {:queue_full, 2}} = GenAgentServer.submit("a", "q3")
+
+      table = GenAgentServer.Jobs.table(GenAgentServer.Jobs)
+      assert [{_, _, %{prompt: nil}}] = :ets.lookup(table, running)
+    end
+
+    test "settling an old run never stops a new agent that reused its name", %{path: path} do
+      boot(path, max_concurrent: 1)
+      {:ok, _} = GenAgentServer.start_agent("b")
+      {:ok, _blocker} = GenAgentServer.submit("b", "slow:200")
+      {:ok, run} = GenAgentServer.run("hi")
+      {:ok, %{"agent" => name}} = GenAgentServer.get_job(run)
+      :ok = GenAgentServer.stop_agent(name)
+      {:ok, _} = GenAgentServer.start_agent(name)
+
+      assert {:ok, %{"status" => "failed"}} = GenAgentServer.await(run, 1_000)
+      Process.sleep(100)
+      assert {:ok, %{"ephemeral" => false}} = GenAgentServer.get_agent(name)
+      assert {:ok, %{"status" => "completed"}} = GenAgentServer.ask(name, "still here")
+    end
+
+    test "a stale manager push does not override a newer target", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, _} = GenAgentServer.ask("a", "warm")
+      jobs = Process.whereis(GenAgentServer.Jobs)
+      send(jobs, {:agent_removed, "a", 0})
+
+      send(
+        jobs,
+        {:agent_target, "a",
+         %{pid: nil, backend: "fake", persona: nil, ephemeral: false, incarnation: "old", seq: 0}}
+      )
+
+      assert {:ok, %{"status" => "completed"}} = GenAgentServer.ask("a", "after", timeout: 2_000)
+    end
+
+    test "queued jobs fail when their agent exits normally", %{path: path} do
+      boot(path, max_concurrent: 1)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, _} = GenAgentServer.start_agent("b")
+      {:ok, _blocker} = GenAgentServer.submit("b", "slow:200")
+      {:ok, queued} = GenAgentServer.submit("a", "never")
+      GenAgent.stop("a")
+
+      assert {:ok, %{"status" => "failed", "error" => e}} = GenAgentServer.await(queued, 1_000)
+      assert e =~ "agent_not_running"
+    end
+
+    test "a restarted Jobs disposes of orphaned run agents", %{path: path} do
+      boot(path, max_ephemeral: 1, max_concurrent: 1)
+      {:ok, _} = GenAgentServer.start_agent("b")
+      {:ok, _} = GenAgentServer.submit("b", "slow:300")
+      {:ok, _orphaned} = GenAgentServer.run("hi")
+      jobs = Process.whereis(GenAgentServer.Jobs)
+      Process.exit(jobs, :kill)
+      # orphans are disposed of after a grace period
+      Process.sleep(2_300)
+      assert Process.whereis(GenAgentServer.Jobs) not in [nil, jobs]
+      assert {:ok, id} = GenAgentServer.run("again")
+      assert {:ok, %{"status" => "completed"}} = GenAgentServer.await(id, 2_000)
+    end
+
+    test "a lookup made before the name was recreated is refused", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      manager = Process.whereis(GenAgentServer.Manager)
+      jobs = Process.whereis(GenAgentServer.Jobs)
+      old = GenServer.call(manager, {:job_target, "a"})
+      :ok = GenAgentServer.stop_agent("a")
+
+      # Stale lookup with a dead pid, after the removal record has expired.
+      :sys.replace_state(jobs, &%{&1 | tombstones: %{}})
+
+      assert {:error, {:unknown_agent, "a"}} =
+               GenServer.call(jobs, {:submit, "a", "p", %{target: old}})
+
+      # Stale lookup while a new agent holds the name.
+      {:ok, _} = GenAgentServer.start_agent("a")
+
+      assert {:error, {:unknown_agent, "a"}} =
+               GenServer.call(jobs, {:submit, "a", "p", %{target: old}})
+
+      assert {:ok, %{"status" => "completed"}} = GenAgentServer.ask("a", "fresh", timeout: 2_000)
+    end
+
+    test "submitting to an unknown agent while the manager is stuck returns an error",
+         %{path: path} do
+      boot(path)
+      manager = Process.whereis(GenAgentServer.Manager)
+      :sys.suspend(manager)
+
+      try do
+        assert {:error, :manager_unavailable} = GenAgentServer.submit("ghost", "hi")
+        assert %{"running" => 0} = GenAgentServer.capacity()
+      after
+        :sys.resume(manager)
+      end
+    end
+
+    test "fan-out beyond max_agents works for ephemeral runs", %{path: path} do
+      boot(path, max_agents: 2, max_concurrent: 4)
+      ids = for _ <- 1..10, do: elem(GenAgentServer.run("hi"), 1)
+
+      assert Enum.all?(
+               ids,
+               &match?({:ok, %{"status" => "completed"}}, GenAgentServer.await(&1, 5_000))
+             )
     end
   end
 
-  defp await_result(instance, id) do
-    deadline = System.monotonic_time(:millisecond) + 2_000
-    poll_result(instance, id, deadline)
-  end
+  describe "persistence and recovery" do
+    test "agents and sessions survive a restart", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, _} = GenAgentServer.ask("a", "remember-me")
+      Process.sleep(50)
+      stop_supervised!(GenAgentServer)
+      for {n, _} <- GenAgent.list(), do: GenAgent.stop(n)
 
-  defp poll_result(instance, id, deadline) do
-    case GenAgentServer.result(instance, id) do
-      {:ok, :pending} ->
-        if System.monotonic_time(:millisecond) < deadline do
-          Process.sleep(10)
-          poll_result(instance, id, deadline)
-        else
-          flunk("timed out waiting for invocation #{id}")
-        end
+      boot(path)
 
-      outcome ->
-        outcome
+      assert [%{"name" => "a", "has_session" => true, "state" => "idle"}] =
+               GenAgentServer.list_agents()
+
+      {:ok, job} = GenAgentServer.ask("a", "second")
+      assert text(job) =~ "history=1 | first=remember-me"
+      assert GenAgentServer.usage()["total"]["jobs"] == %{"completed" => 1}
+    end
+
+    test "update keeps the session unless reset; bad update keeps old agent", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, _} = GenAgentServer.ask("a", "one")
+      Process.sleep(50)
+
+      {:ok, %{"session_id" => sid}} =
+        GenAgentServer.update_agent("a", %{"options" => %{"mode" => "loud"}})
+
+      assert is_binary(sid)
+      {:ok, job} = GenAgentServer.ask("a", "two")
+      assert text(job) =~ "HISTORY=1"
+
+      assert {:error, {:invalid_option, :mode, "no_such_mode_q9"}} =
+               GenAgentServer.update_agent("a", %{"options" => %{"mode" => "no_such_mode_q9"}})
+
+      assert [%{"state" => "idle"}] = GenAgentServer.list_agents()
+      {:ok, %{"session_id" => nil}} = GenAgentServer.update_agent("a", %{"reset_session" => true})
+      {:ok, job} = GenAgentServer.ask("a", "three")
+      assert text(job) =~ "HISTORY=0"
+    end
+
+    test "a crashed agent is restarted with its session", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, _} = GenAgentServer.ask("a", "before-crash")
+      Process.sleep(50)
+      pid = GenAgent.whereis("a")
+      Process.exit(pid, :kill)
+      Process.sleep(200)
+      assert is_pid(new = GenAgent.whereis("a")) and new != pid
+      {:ok, job} = GenAgentServer.ask("a", "after")
+      assert text(job) =~ "first=before-crash"
+    end
+
+    test "jobs on a dying agent fail instead of hanging", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, id} = GenAgentServer.submit("a", "slow:2000")
+      Process.sleep(50)
+      Process.exit(GenAgent.whereis("a"), :kill)
+      assert {:ok, %{"status" => "failed", "error" => err}} = GenAgentServer.await(id, 2_000)
+      assert err == "agent_down: killed"
+      # A dispatched turn counts even if the agent dies before streaming anything.
+      assert %{"jobs" => %{"failed" => 1}, "turns" => 1} = GenAgentServer.usage()["total"]
     end
   end
 end

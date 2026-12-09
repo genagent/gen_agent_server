@@ -1,0 +1,63 @@
+defmodule GenAgentServer.PublicError do
+  @moduledoc false
+
+  @ansi ~r/(?:\e\[|\x{009B})[0-?]*[ -\/]*[@-~]|(?:\e\]|\x{009D})[^\a\e\x{009C}]*(?:\a|\e\\|\x{009C}|$)|\e[P^_X][^\e]*(?:\e\\|$)|\e[ -\/]*[0-~]/u
+  @controls ~r/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u
+  @authorization ~r/\b(Bearer|Basic)\s+(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s"'<>;,]+)/iu
+  @query_secret ~r/\b((?:[a-z0-9]+[_-])*(?:key|token|secret)=)(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^&#\s"'<>]*)/iu
+  @key_token ~r/\b(?:sk-[\w*-]+|(?:sk_|pk_live_|key[-_]|gh[pousr]_|github_pat_|xox[baprs]-|AIza|AKIA)[\w*-]{6,})/iu
+
+  def info(%GenAgent.Backend.Error{} = error) do
+    %{
+      "provider" => label(error.provider),
+      "kind" => label(error.kind),
+      "retryable" => error.retryable? == true,
+      "status" => if(is_integer(error.status), do: error.status)
+    }
+  end
+
+  def info(_reason), do: nil
+
+  def describe(%GenAgent.Backend.Error{} = error) do
+    case message(error.message) do
+      text when text not in [nil, ""] -> text
+      _ -> message("#{label(error.provider)}: #{label(error.kind)}")
+    end
+  end
+
+  def describe(reason) when is_atom(reason) or is_binary(reason), do: label(reason)
+
+  def describe({:interrupt, {kind, reason}}) when is_atom(kind) and is_atom(reason),
+    do: message("interrupt: #{kind}: #{reason}")
+
+  def describe({kind, reason}) when is_atom(kind) and is_atom(reason),
+    do: message("#{kind}: #{reason}")
+
+  def describe({kind, _}) when is_atom(kind), do: label(kind)
+  def describe({kind, _, _}) when is_atom(kind), do: label(kind)
+  def describe(%{__struct__: module}) when is_atom(module), do: label(module)
+  def describe(_reason), do: "operation failed"
+
+  def label(value) when is_atom(value) or is_binary(value), do: message(to_string(value))
+  def label(_value), do: "unknown"
+
+  def log_label(value), do: inspect(label(value))
+
+  defp message(value) when is_binary(value) do
+    value
+    |> String.replace_invalid("")
+    |> String.replace(@ansi, "")
+    |> String.replace(~r/[\t\r\n]+/, " ")
+    |> String.replace(@controls, "")
+    |> String.replace(@authorization, "\\1 [redacted]")
+    |> String.replace(@query_secret, "\\1[redacted]")
+    |> String.replace(@key_token, "[redacted]")
+    |> limit()
+  end
+
+  defp message(_value), do: nil
+
+  defp limit(value) do
+    value |> binary_part(0, min(byte_size(value), 256)) |> String.replace_invalid("")
+  end
+end

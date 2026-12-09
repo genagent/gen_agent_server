@@ -1,0 +1,157 @@
+defmodule GenAgentServer.FakeBackend do
+  @moduledoc """
+  Deterministic test backend. Conversations are kept in a public ETS table
+  keyed by session id, so resuming a session id restores its history across
+  agent restarts. Prompts: "slow:<ms>" sleeps, "crash" raises in the turn
+  task, "tool" emits a tool_use, "fail" returns an error terminal, and "priced"
+  reports cost and cache tokens.
+  """
+  @behaviour GenAgent.Backend
+  alias GenAgent.Event
+
+  @known [:persona_tag, :delay_ms, :mode, :env]
+
+  @impl true
+  def options_schema do
+    [
+      persona_tag: %{type: :string},
+      delay_ms: %{type: :integer},
+      mode: %{type: :atom},
+      env: %{type: :map, sensitive: true}
+    ]
+  end
+
+  def table do
+    if :ets.whereis(:fake_conversations) == :undefined,
+      do: :ets.new(:fake_conversations, [:named_table, :public, :set])
+
+    :fake_conversations
+  end
+
+  @impl true
+  def start_session(opts) do
+    case Enum.find(opts, fn {k, _} -> k not in @known end) do
+      {k, _} ->
+        {:error, {:unknown_option, k}}
+
+      nil ->
+        if opts[:mode] not in [nil, :normal, :loud],
+          do: {:error, {:invalid_option, :mode, opts[:mode]}},
+          else: {:ok, %{opts: opts, session_id: nil}}
+    end
+  end
+
+  @impl true
+  def resume_session(sid, opts) do
+    with {:ok, s} <- start_session(opts), do: {:ok, %{s | session_id: sid}}
+  end
+
+  @impl true
+  def prompt(session, prompt) do
+    sid = session.session_id || "sess-" <> Integer.to_string(System.unique_integer([:positive]))
+
+    history =
+      case :ets.lookup(table(), sid) do
+        [{_, h}] -> h
+        [] -> []
+      end
+
+    :ets.insert(table(), {sid, history ++ [prompt]})
+
+    stream =
+      Stream.resource(
+        fn -> :start end,
+        fn
+          :start ->
+            case prompt do
+              "slow:" <> ms -> Process.sleep(String.to_integer(ms))
+              "crash" -> raise "boom"
+              _ -> :ok
+            end
+
+            tag = session.opts[:persona_tag] || "none"
+
+            text =
+              "[#{tag}] #{prompt} | history=#{length(history)} | first=#{List.first(history) || "-"}"
+
+            text = if session.opts[:mode] == :loud, do: String.upcase(text), else: text
+
+            tools =
+              if prompt == "tool",
+                do: [Event.new(:tool_use, %{name: "Read", input: %{}})],
+                else: []
+
+            usage = %{input_tokens: 1, output_tokens: 2}
+            result = %{text: text, session_id: sid}
+
+            raw = %{
+              "usage" => %{
+                "input_tokens" => 1,
+                "output_tokens" => 2,
+                "cache_read_input_tokens" => 3,
+                "cache_creation_input_tokens" => 4
+              }
+            }
+
+            terminal =
+              case prompt do
+                "fail" ->
+                  Event.new(:error, %{reason: :fake_failure})
+
+                "struct-error" ->
+                  Event.new(:error, %{reason: %RuntimeError{message: "fake struct error"}})
+
+                "binary-error" ->
+                  Event.new(:error, %{reason: "CLI exited unexpectedly"})
+
+                "provider-error" ->
+                  reason =
+                    GenAgent.Backend.Error.new(
+                      :claude,
+                      :authentication,
+                      %{headers: ["authorization: Bearer sk-TEST-SECRET"]},
+                      status: 401,
+                      message: String.duplicate("x", 400)
+                    )
+
+                  Event.new(:error, %{reason: reason})
+
+                "priced-failure" ->
+                  reason = GenAgent.Backend.Error.normalize(:claude, %{cost_usd: 0.125})
+                  Event.new(:error, %{reason: reason, data: raw})
+
+                "priced" ->
+                  Event.new(:result, Map.merge(result, %{cost_usd: 0.125, raw: raw}))
+
+                _ ->
+                  Event.new(:result, result)
+              end
+
+            {tools ++
+               [
+                 Event.new(:text, %{text: text}),
+                 Event.new(:usage, usage),
+                 terminal
+               ], :done}
+
+          :done ->
+            {:halt, :done}
+        end,
+        fn _ -> :ok end
+      )
+
+    {:ok, stream, session}
+  end
+
+  @impl true
+  def update_session(session, %{session_id: sid}) when is_binary(sid),
+    do: %{session | session_id: sid}
+
+  def update_session(session, _), do: session
+
+  @impl true
+  def reset_session(session), do: {:ok, %{session | session_id: nil}}
+
+  @impl true
+  def terminate_session(_), do: :ok
+end

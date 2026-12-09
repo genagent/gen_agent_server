@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""gas: call a gen_agent_server MCP tool over HTTP from the shell.
+
+  gas <tool> ['{"json": "args"}']      e.g. gas run '{"prompt": "hi", "persona": "reader"}'
+  gas tools                             list tools
+
+Env: GEN_AGENT_SERVER_URL (default http://127.0.0.1:4790/mcp),
+     GEN_AGENT_SERVER_TOKEN_FILE (default ~/.config/gen_agent_server/token).
+Prints the tool's structured result as JSON; exits 1 on a tool error.
+"""
+import json, os, sys, urllib.request
+
+url = os.environ.get("GEN_AGENT_SERVER_URL", "http://127.0.0.1:4790/mcp")
+token_file = os.path.expanduser(os.environ.get("GEN_AGENT_SERVER_TOKEN_FILE", "~/.config/gen_agent_server/token"))
+headers = {"content-type": "application/json", "accept": "application/json, text/event-stream",
+           "mcp-protocol-version": "2025-06-18"}
+if os.path.exists(token_file):
+    headers["authorization"] = "Bearer " + open(token_file).read().strip()
+
+def rpc(method, params, id=1):
+    body = json.dumps({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).encode()
+    req = urllib.request.Request(url, body, headers)
+    with urllib.request.urlopen(req, timeout=700) as r:
+        raw = r.read().decode()
+    if raw.startswith("event:") or raw.startswith("data:"):
+        raw = [l[5:].strip() for l in raw.splitlines() if l.startswith("data:")][-1]
+    return json.loads(raw)
+
+if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+    print(__doc__); sys.exit(0)
+if sys.argv[1] == "tools":
+    for t in rpc("tools/list", {})["result"]["tools"]:
+        print(f'{t["name"]:20} {t.get("description", "")[:100]}')
+    sys.exit(0)
+
+args = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
+resp = rpc("tools/call", {"name": sys.argv[1], "arguments": args})
+if "error" in resp:
+    print(json.dumps(resp["error"], indent=2)); sys.exit(1)
+res = resp["result"]
+out = res.get("structuredContent") or {"text": "".join(c.get("text", "") for c in res.get("content", []))}
+print(json.dumps(out, indent=2))
+sys.exit(1 if res.get("isError") else 0)

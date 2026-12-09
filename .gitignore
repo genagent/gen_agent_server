@@ -1,6 +1,6 @@
 /_build/
 /deps/
-/.elixir_ls/
-/erl_crash.dump
-/extensions/*/_build/
-/extensions/*/deps/
+/doc/
+erl_crash.dump
+*.ez
+/tmp/

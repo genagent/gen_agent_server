@@ -1,3 +1,1 @@
-[
-  inputs: ["{config,lib,test,examples}/**/*.{ex,exs}", "mix.exs"]
-]
+[inputs: ["{mix,.formatter}.exs", "{config,lib,test}/**/*.{ex,exs}"]]

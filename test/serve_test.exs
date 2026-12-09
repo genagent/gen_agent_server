@@ -1,0 +1,120 @@
+defmodule GenAgentServer.ServeTest do
+  use ExUnit.Case
+  alias GenAgentServer.MCP.HTTPPost
+  alias Mix.Tasks.GenAgentServer.Serve
+  alias Snodo.Transport.StreamableHTTP.Server
+
+  @init ~s({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}})
+
+  @tag :tmp_dir
+  test "HTTP serving rejects unreadable and blank token files", %{tmp_dir: dir} do
+    blank = Path.join(dir, "blank")
+    File.write!(blank, " \n")
+
+    for path <- [dir, blank, Path.join(blank, "token")] do
+      error =
+        assert_raise Mix.Error, ~r/could not obtain HTTP bearer token/, fn ->
+          Serve.run([
+            "--http",
+            "--port",
+            "65536",
+            "--state",
+            Path.join(dir, "state"),
+            "--token-file",
+            path
+          ])
+        end
+
+      assert error.message =~ path
+      if path == blank, do: assert(error.message =~ "remove the file and restart")
+    end
+  end
+
+  @tag :tmp_dir
+  test "allow-remote cannot waive authentication", %{tmp_dir: dir} do
+    assert_raise Mix.Error, ~r/--no-token is only allowed on loopback/, fn ->
+      Serve.run([
+        "--http",
+        "--host",
+        "0.0.0.0",
+        "--allow-remote",
+        "--no-token",
+        "--port",
+        "65536",
+        "--token-file",
+        Path.join(dir, "unused-token"),
+        "--state",
+        Path.join(dir, "state")
+      ])
+    end
+  end
+
+  @tag :tmp_dir
+  test "loopback HTTP can explicitly disable authentication", %{tmp_dir: dir} do
+    url = serve(dir, dir, ["--no-token"])
+    assert {:ok, 200, _, _} = initialize(url)
+  end
+
+  @tag :tmp_dir
+  test "first HTTP start creates a private token and authenticates with it", %{tmp_dir: dir} do
+    path = Path.join([dir, "private", "token"])
+    url = serve(dir, path, [])
+
+    assert {:ok, %{mode: mode}} = File.stat(path)
+    assert Bitwise.band(mode, 0o777) == 0o600
+    assert File.ls!(Path.dirname(path)) == ["token"]
+    token = File.read!(path)
+    assert {:ok, <<_::256>>} = Base.url_decode64(token, padding: false)
+    assert {:ok, 401, _, _} = initialize(url)
+    assert {:ok, 200, _, _} = initialize(url, [{"authorization", "Bearer " <> token}])
+  end
+
+  defp serve(dir, token, extra) do
+    cfg = Path.join(dir, "config.json")
+    File.write!(cfg, "{}")
+
+    args =
+      [
+        "--http",
+        "--port",
+        "0",
+        "--config",
+        cfg,
+        "--state",
+        Path.join(dir, "state"),
+        "--token-file",
+        token
+      ] ++ extra
+
+    task = start_supervised!({Task, fn -> Serve.run(args) end})
+    listener_url(task, 100)
+  end
+
+  defp listener_url(task, retries) do
+    assert {:links, links} = Process.info(task, :links)
+
+    listener =
+      Enum.find_value(links, fn supervisor ->
+        Enum.find_value(Supervisor.which_children(supervisor), fn
+          {Server, pid, _, _} -> pid
+          _ -> nil
+        end)
+      end)
+
+    cond do
+      listener ->
+        Server.url(listener)
+
+      retries == 0 ->
+        flunk("HTTP listener did not start")
+
+      true ->
+        Process.sleep(20)
+        listener_url(task, retries - 1)
+    end
+  end
+
+  defp initialize(url, headers \\ []) do
+    HTTPPost.post(url, [{"accept", "application/json, text/event-stream"} | headers], @init, 2000)
+  end
+end

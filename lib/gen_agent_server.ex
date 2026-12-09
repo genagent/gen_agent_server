@@ -1,247 +1,279 @@
 defmodule GenAgentServer do
   @moduledoc """
-  Local control API for this runnable GenAgent application.
+  A general agent runner on top of `GenAgent`.
 
-  Each instance owns an Ensemble session and a bounded, non-destructive
-  invocation result store. Results survive the submitting caller but not an
-  instance or VM restart. Pattern instances can use another Ensemble strategy
-  with one external route; each configured backend keeps its own session.
+    * **Personas** — named agent definitions: a backend (`"claude"`, `"codex"`,
+      or one you register) plus that backend's options (model, tools,
+      permissions, working directory, MCP servers, budget, ...).
+    * **Agents** — long-lived, named, built from a persona plus overrides.
+      Persisted with their backend session id; resumed after a crash or restart.
+    * **Jobs** — every prompt is a job with a string id and an explicit
+      lifecycle (`queued → running → completed | failed | cancelled | interrupted`).
+      Reads never consume results; jobs expire after a TTL; jobs can be awaited
+      with a timeout or cancelled.
+    * **`run/2`** — the subagent primitive: start a throwaway agent from a
+      persona, give it one task, dispose of it when the job finishes.
+
+  ## As a dependency
+
+      children = [
+        {GenAgentServer,
+         store: {GenAgentServer.Store.File, path: "priv/agents.json"},
+         base: %{"backend" => "claude",
+                 "options" => %{"working_dir" => "/srv/repo"},
+                 "backends" => %{"claude" => %{"model" => "haiku"}, "codex" => %{"sandbox" => "read-only"}}},
+         personas: %{"reader" => %{"options" => %{"tools" => ["Read", "Grep"]}}}}
+      ]
+
+      {:ok, "reviewer"} = GenAgentServer.start_agent("reviewer", persona: "reader")
+      {:ok, job} = GenAgentServer.ask("reviewer", "Summarize lib/foo.ex")
+      job["result"]["text"]
+
+      {:ok, job_id} = GenAgentServer.run("Find dead code in lib/", persona: "reader")
+      {:ok, job} = GenAgentServer.await(job_id, 120_000)
+
+  ## Standalone
+
+  `mix gen_agent_server.serve --http` or `--stdio` exposes everything as MCP
+  tools (requires the optional `:snodo` dependency). See `GenAgentServer.MCP`.
+
+  ## Options
+
+    * `:name` — instance name (default `GenAgentServer`). Every function takes
+      `server:` to address a non-default instance.
+    * `:store` — `{module, opts}` implementing `GenAgentServer.Store`
+      (default `GenAgentServer.Store.Memory`).
+    * `:base` — base layer under every persona: `"backend"` (default backend),
+      `"options"` (backend-neutral, e.g. `working_dir`) and `"backends"`
+      (per-backend defaults, e.g. `%{"claude" => %{"model" => "haiku"}}`).
+    * `:personas`, `:agents` — seeds; saved state wins on conflict.
+    * `:backends` — extra or replacement backends, see `GenAgentServer.Backends`.
+    * `:max_concurrent` (8) — turns in flight across all agents; further jobs
+      wait as `"queued"`. `:infinity` disables the limit.
+    * `:max_concurrent_per_backend` — e.g. `%{"codex" => 2}`.
+    * `:max_agents` (32 persistent), `:max_ephemeral` (256 `run` agents),
+      `:job_ttl_ms` (1h), `:max_jobs` (1000 retained), `:max_pending` (1000 queued).
   """
 
-  def session_name, do: Application.fetch_env!(:gen_agent_server, :session_name)
+  use Supervisor
 
-  def instances do
-    Registry.select(GenAgentServer.Registry, [
-      {{{:instance, :"$1"}, :_, :_}, [], [:"$1"]}
-    ])
-    |> Enum.sort()
+  @default __MODULE__
+  @call 15_000
+
+  def child_spec(opts) do
+    %{
+      id: Keyword.get(opts, :name, @default),
+      start: {__MODULE__, :start_link, [opts]},
+      type: :supervisor
+    }
   end
 
-  def start_instance(name, agents, opts \\ [])
-      when is_binary(name) and is_list(agents) and is_list(opts) do
-    DynamicSupervisor.start_child(
-      GenAgentServer.InstanceSupervisor,
-      {GenAgentServer.Instance, Keyword.merge(opts, name: name, agents: agents)}
-    )
+  def start_link(opts \\ []) do
+    name = Keyword.get(opts, :name, @default)
+    Supervisor.start_link(__MODULE__, Keyword.put(opts, :name, name), name: name)
   end
 
-  @doc "Start a managed Ensemble pattern with one external invocation route."
-  def start_pattern_instance(name, route, strategy, strategy_opts, opts \\ [])
-      when is_binary(name) and is_binary(route) and route != "" and is_atom(strategy) and
-             is_list(strategy_opts) and is_list(opts) do
-    start_instance(
-      name,
-      [],
-      Keyword.merge(opts, strategy: strategy, strategy_opts: strategy_opts, routes: [route])
-    )
+  @impl true
+  def init(opts) do
+    name = Keyword.fetch!(opts, :name)
+    manager = manager(name)
+
+    children = [
+      {GenAgentServer.Usage, name: usage_server(name)},
+      {GenAgentServer.Manager, Keyword.put(opts, :name, manager)},
+      {GenAgentServer.Jobs,
+       Keyword.merge(
+         Keyword.take(opts, [
+           :job_ttl_ms,
+           :max_jobs,
+           :max_pending,
+           :max_concurrent,
+           :max_concurrent_per_backend
+         ]),
+         name: jobs(name),
+         manager: manager,
+         usage: usage_server(name)
+       )}
+    ]
+
+    Supervisor.init(children, strategy: :rest_for_one)
+  end
+
+  # ------------------------------------------------------------- personas
+
+  @doc "Names of available backends."
+  def backends(opts \\ []), do: GenServer.call(manager(opts), :backends)
+
+  @doc "All personas as `%{name => persona}`."
+  def list_personas(opts \\ []), do: GenServer.call(manager(opts), :persona_list)
+
+  def get_persona(name, opts \\ []), do: GenServer.call(manager(opts), {:persona_get, name})
+
+  @doc """
+  Create or replace a persona. `attrs` is
+  `%{"description", "backend", "options", "extends"}`; see `GenAgentServer.Persona`.
+  The resolved options are validated by the backend before anything is saved,
+  as are those of every persona extending this one
+  (`{:error, {:invalid_descendant, name, reason}}`).
+  Running agents pick up changes on `update_agent/3`.
+  """
+  def put_persona(name, attrs, opts \\ []),
+    do: GenServer.call(manager(opts), {:persona_put, name, stringify(attrs)})
+
+  def delete_persona(name, opts \\ []), do: GenServer.call(manager(opts), {:persona_delete, name})
+
+  # --------------------------------------------------------------- agents
+
+  @doc """
+  Start a persistent agent. Options: `:persona`, `:backend`, `:options`
+  (string-keyed overrides on top of the persona).
+  """
+  def start_agent(name, opts \\ []) do
+    attrs = %{
+      "persona" => opts[:persona],
+      "backend" => opts[:backend],
+      "options" => stringify(opts[:options] || %{})
+    }
+
+    GenServer.call(manager(opts), {:agent_start, name, attrs}, @call)
   end
 
   @doc """
-  Start a switchboard instance from a JSON-safe configuration.
-
-  The configuration is validated by `GenAgentServer.InstanceSpec` before
-  anything starts and is fixed for the life of the instance. Returns the same
-  description as `describe_instance/1`, or `{:error, :instance_exists}`,
-  `{:error, {:invalid_instance_name, name}}`, `{:error, {:invalid_config,
-  detail}}`, or `{:error, :instance_start_failed}`.
+  Change an agent's definition and restart it, keeping its conversation.
+  `changes`: `"persona"`, `"backend"`, `"options"` (merged; null unsets),
+  `"replace_options"`, `"reset_session"`, `"force"` (interrupt if busy).
+  Switching backend always starts a new session.
   """
-  def create_instance(name, config) when is_binary(name) and is_map(config) do
-    with {:ok, spec} <- GenAgentServer.InstanceSpec.parse(name, config),
-         :ok <- ensure_absent(name) do
-      opts = Keyword.put(spec.opts, :description, spec.description)
+  def update_agent(name, changes, opts \\ []),
+    do: GenServer.call(manager(opts), {:agent_update, name, stringify(changes)}, @call)
 
-      case start_instance(name, spec.agents, opts) do
-        {:ok, _pid} -> describe_instance(name)
-        {:error, {:already_started, _pid}} -> {:error, :instance_exists}
-        {:error, _reason} -> {:error, :instance_start_failed}
-      end
+  @doc "Stop and forget an agent."
+  def stop_agent(name, opts \\ []), do: GenServer.call(manager(opts), {:agent_stop, name}, @call)
+
+  @doc "Delete an agent, including a quarantined definition."
+  def delete_agent(name, opts \\ []), do: stop_agent(name, opts)
+
+  def get_agent(name, opts \\ []), do: GenServer.call(manager(opts), {:agent_get, name})
+  def list_agents(opts \\ []), do: GenServer.call(manager(opts), :agent_list)
+
+  @doc "Push an external event into an agent (`handle_event/2` turns it into a turn)."
+  def notify(name, event, opts \\ []) do
+    case GenServer.call(manager(opts), {:whereis, name}) do
+      nil -> {:error, {:unknown_agent, name}}
+      pid -> GenAgent.Client.notify(pid, event)
     end
   end
 
-  defp ensure_absent(name) do
-    case Registry.lookup(GenAgentServer.Registry, {:instance, name}) do
-      [] -> :ok
-      _ -> {:error, :instance_exists}
-    end
-  end
+  # ----------------------------------------------------------------- jobs
 
-  @doc """
-  Routes, selected providers, models, efforts, and limits of an instance.
+  @doc "Queue a prompt on an agent. Returns a job id immediately."
+  def submit(agent, prompt, opts \\ []) when is_binary(prompt) do
+    meta = Map.new(Keyword.take(opts, [:label, :ephemeral]))
 
-  Instances not started by `create_instance/2` report `configured: false` and
-  route names only; their backend options are not exposed.
-  """
-  def describe_instance(name \\ session_name()) when is_binary(name) do
-    GenAgentServer.Invocations.describe(name)
-  end
+    # Jobs never waits on the manager: for an agent it has not heard of yet, we
+    # look it up and resubmit with what we found.
+    case GenServer.call(jobs(opts), {:submit, agent, prompt, meta}, @call) do
+      {:error, :lookup_needed} ->
+        case lookup_target(agent, opts) do
+          nil ->
+            {:error, {:unknown_agent, agent}}
 
-  def stop_instance(name) when is_binary(name) do
-    if name == session_name() do
-      {:error, :default_instance}
-    else
-      case Registry.lookup(GenAgentServer.Registry, {:instance, name}) do
-        [{pid, _}] -> DynamicSupervisor.terminate_child(GenAgentServer.InstanceSupervisor, pid)
-        [] -> {:error, :not_found}
-      end
-    end
-  end
+          {:error, _} = e ->
+            e
 
-  def agents(instance \\ session_name()) do
-    GenAgentServer.Invocations.routes(instance)
-  end
-
-  def status(instance \\ session_name()) do
-    case Registry.lookup(GenAgentServer.Registry, {:instance, instance}) do
-      [{pid, _}] ->
-        try do
-          with {:ok, status} <- GenAgentEnsemble.status(instance),
-               {:ok, routes} <- agents(instance) do
-            {:ok, Map.put(status, :routes, routes)}
-          end
-        catch
-          :exit, {:noproc, {GenServer, :call, _}} = reason ->
-            if Process.alive?(pid), do: exit(reason), else: {:error, :instance_not_found}
-
-          :exit, reason ->
-            exit(reason)
+          t ->
+            GenServer.call(jobs(opts), {:submit, agent, prompt, Map.put(meta, :target, t)}, @call)
         end
 
-      [] ->
-        {:error, :instance_not_found}
+      other ->
+        other
     end
   end
 
-  def invoke(agent, prompt) when is_binary(agent) and is_binary(prompt) do
-    invoke(session_name(), agent, prompt, [])
+  defp lookup_target(agent, opts) do
+    GenServer.call(manager(opts), {:job_target, agent}, 5_000)
+  catch
+    :exit, _ -> {:error, :manager_unavailable}
   end
 
-  def invoke(instance, agent, prompt)
-      when is_binary(instance) and is_binary(agent) and is_binary(prompt) do
-    invoke(instance, agent, prompt, [])
-  end
-
-  @doc """
-  Admit a turn with an optional `recipient: pid | nil` (default nil).
-  The owner attempts one `{:gen_agent_server, :completion, metadata, result}`
-  send per observed terminal result, before eviction. Metadata contains instance,
-  agent, invocation_id, ensemble_token and source; cancellation adds cancellation_ack.
-  Delivery is not durable and is not guaranteed after instance shutdown.
-  Invalid recipients return `{:error, :invalid_recipient}` before admission.
-  """
-  def invoke(instance, agent, prompt, opts)
-      when is_binary(instance) and is_binary(agent) and is_binary(prompt) and is_list(opts) do
-    GenAgentServer.Invocations.invoke(instance, agent, prompt, opts)
+  @doc "Submit and wait. Returns the job (possibly still running if `timeout` passed)."
+  def ask(agent, prompt, opts \\ []) do
+    with {:ok, id} <- submit(agent, prompt, opts),
+         do: await(id, Keyword.get(opts, :timeout, 300_000), opts)
   end
 
   @doc """
-  Read content-free summaries of retained invocations, newest admission first.
-
-  Requires an instance name. `:limit` defaults to 50 and must be an integer
-  from 1 through 200; invalid limits return `{:error, :invalid_limit}`.
-  Pending summaries have nil completion time and duration. Timestamps use Unix
-  milliseconds; terminal durations use monotonic elapsed milliseconds.
-  Terminal times are recorded when the owner collects the completion, rather
-  than a provider-supplied finish time.
-  Reads collect available completions and do not refresh retention. Summaries
-  disappear with result eviction or instance restart.
+  The subagent primitive: start a throwaway agent (from `:persona`,
+  `:backend`, `:options`), submit `prompt`, and dispose of the agent when the
+  job finishes. Returns `{:ok, job_id}`.
   """
-  def invocations(instance, opts \\ []) do
-    GenAgentServer.Invocations.invocations(instance, opts)
-  end
+  def run(prompt, opts \\ []) do
+    attrs = %{
+      "persona" => opts[:persona],
+      "backend" => opts[:backend],
+      "options" => stringify(opts[:options] || %{}),
+      "ephemeral" => true
+    }
 
-  def result(id) when is_binary(id), do: result(session_name(), id)
+    with {:ok, agent, inc} <- GenServer.call(manager(opts), {:agent_start_run, attrs}, @call) do
+      case submit(agent, prompt, Keyword.put(opts, :ephemeral, true)) do
+        {:ok, id} ->
+          {:ok, id}
 
-  def result(instance, id) when is_binary(instance) and is_binary(id),
-    do: result(instance, id, [])
-
-  @doc """
-  Read an invocation result, optionally waiting up to `wait_ms` milliseconds.
-
-  The default is 0 (an immediate read); valid waits range from 0 to 600_000.
-  A wait that expires returns `{:ok, :pending}` without cancelling the invocation.
-  """
-  @spec result(String.t(), String.t(), keyword()) :: GenAgentServer.Invocations.result()
-  def result(instance, id, opts) when is_binary(instance) and is_binary(id) do
-    GenAgentServer.Invocations.result(instance, id, opts)
-  end
-
-  @doc """
-  Cancel a pending invocation after collecting available completions.
-
-  Returns `{:ok, :cancelled | :cancelled_unconfirmed}` if cancellation wins,
-  or `{:error, :already_finished | :not_found | :instance_not_found | :unsupported}`.
-  Unsupported cancellation leaves work pending. Retained cancellation results
-  remain `{:ok, :failed, :cancelled}`; all retained terminal IDs are already finished.
-  An external cancellation has notification acknowledgement `:cancelled_unconfirmed`.
-
-  This synchronous call can block the invocation owner for potentially unbounded
-  time. Acknowledgement does not guarantee external provider process settlement.
-  Finalization releases raw admission capacity while unrelated work continues.
-  """
-  def cancel(instance, id) when is_binary(instance) and is_binary(id) do
-    GenAgentServer.Invocations.cancel(instance, id)
-  end
-
-  def ask(agent, prompt, opts \\ []) when is_binary(agent) and is_binary(prompt) do
-    ask_instance(session_name(), agent, prompt, opts)
-  end
-
-  def ask_instance(instance, agent, prompt, opts \\ [])
-      when is_binary(instance) and is_binary(agent) and is_binary(prompt) and is_list(opts) do
-    {timeout, route_opts} = Keyword.pop(opts, :timeout, :infinity)
-    source = Keyword.get(route_opts, :source, :api)
-
-    with {:ok, id} <- invoke(instance, agent, prompt, route_opts) do
-      started_at_ms = System.monotonic_time(:millisecond)
-
-      case await_result(instance, id, timeout) do
-        {:error, :timeout} = error ->
-          GenAgentServer.Telemetry.wait_timeout(
-            instance,
-            agent,
-            id,
-            source,
-            started_at_ms
-          )
-
+        error ->
+          GenServer.call(manager(opts), {:agent_dispose, agent, inc}, @call)
           error
-
-        result ->
-          result
       end
     end
   end
 
-  defp await_result(instance, id, timeout) do
-    deadline =
-      case timeout do
-        :infinity -> :infinity
-        ms when is_integer(ms) and ms >= 0 -> System.monotonic_time(:millisecond) + ms
-      end
+  @doc "Wait up to `timeout` ms for a job to finish; returns the job either way."
+  def await(job_id, timeout \\ 300_000, opts \\ []),
+    do: GenServer.call(jobs(opts), {:await, job_id, timeout}, timeout + 5_000)
 
-    await_until(instance, id, deadline)
-  end
-
-  defp await_until(instance, id, deadline) do
-    case result(instance, id) do
-      {:ok, :pending} ->
-        now = System.monotonic_time(:millisecond)
-
-        if deadline != :infinity and now >= deadline do
-          {:error, :timeout}
-        else
-          Process.sleep(if(deadline == :infinity, do: 25, else: min(25, deadline - now)))
-          await_until(instance, id, deadline)
-        end
-
-      {:ok, :completed, response} ->
-        {:ok, response}
-
-      {:ok, :failed, reason} ->
-        {:error, reason}
-
-      error ->
-        error
+  @doc "Read a job without consuming it."
+  def get_job(job_id, opts \\ []) do
+    case :ets.lookup(GenAgentServer.Jobs.table(jobs(opts)), job_id) do
+      [{_, job, _}] -> {:ok, job}
+      [] -> {:error, {:unknown_job, job_id}}
     end
   end
+
+  @doc "List jobs, newest first. Filters: `:agent`, `:status`, `:limit` (50)."
+  def list_jobs(opts \\ []) do
+    GenAgentServer.Jobs.table(jobs(opts))
+    |> :ets.tab2list()
+    |> Enum.map(&elem(&1, 1))
+    |> Enum.filter(&(is_nil(opts[:agent]) or &1["agent"] == opts[:agent]))
+    |> Enum.filter(&(is_nil(opts[:status]) or &1["status"] == opts[:status]))
+    |> Enum.sort_by(& &1["submitted_at"], :desc)
+    |> Enum.take(Keyword.get(opts, :limit, 50))
+  end
+
+  @doc "Concurrency limits and current load: running, running_by_backend, queued."
+  def capacity(opts \\ []), do: GenServer.call(jobs(opts), :capacity)
+
+  @doc "Cancel a queued job or interrupt a running one."
+  def cancel(job_id, opts \\ []), do: GenServer.call(jobs(opts), {:cancel, job_id}, @call)
+
+  @doc """
+  Return in-memory usage totals for settled jobs, broken down by agent, persona,
+  and backend. The optional string filters `:agent`, `:persona`, and `:backend`
+  apply together to every breakdown and the overall total.
+  """
+  def usage(opts \\ []), do: GenAgentServer.Usage.snapshot(usage_server(opts), opts)
+
+  # -------------------------------------------------------------- helpers
+
+  defp instance(opts) when is_list(opts), do: Keyword.get(opts, :server, @default)
+  defp instance(name) when is_atom(name), do: name
+  defp manager(opts), do: Module.concat(instance(opts), Manager)
+  defp jobs(opts), do: Module.concat(instance(opts), Jobs)
+  defp usage_server(opts), do: Module.concat(instance(opts), Usage)
+
+  defp stringify(%{} = map) when not is_struct(map),
+    do: Map.new(map, fn {k, v} -> {to_string(k), stringify(v)} end)
+
+  defp stringify(list) when is_list(list), do: Enum.map(list, &stringify/1)
+  defp stringify(v), do: v
 end
