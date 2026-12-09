@@ -73,11 +73,18 @@ defmodule GenAgentServer.Manager do
 
   def handle_call({:persona_put, n, attrs}, _f, s) do
     persona =
-      Map.take(attrs, ["description", "backend", "options"]) |> Map.put_new("options", %{})
+      attrs
+      |> Map.take(["description", "backend", "options", "extends"])
+      |> Map.reject(fn {k, v} -> k == "extends" and is_nil(v) end)
+      |> Map.put_new("options", %{})
+
+    personas = Map.put(s.personas, n, persona)
 
     with :ok <- valid_name(n),
          :ok <- object(persona["options"]),
-         {:ok, _} <- resolve_opts(s, persona, %{}) do
+         {:ok, merged} <- Persona.effective(personas, n),
+         :ok <- descendants_within_depth(personas, n),
+         {:ok, _} <- validate(s, merged, %{}) do
       s = put_in(s.personas[n], persona)
       save(s)
       {:reply, {:ok, %{"persona" => n, "agents_using" => agents_using(s, n)}}, s}
@@ -87,11 +94,13 @@ defmodule GenAgentServer.Manager do
   end
 
   def handle_call({:persona_delete, n}, _f, s) do
+    users = %{"agents" => agents_using(s, n), "personas" => personas_extending(s, n)}
+
     cond do
       not Map.has_key?(s.personas, n) ->
         {:reply, {:error, {:unknown_persona, n}}, s}
 
-      (users = agents_using(s, n)) != [] ->
+      users != %{"agents" => [], "personas" => []} ->
         {:reply, {:error, {:persona_in_use, users}}, s}
 
       true ->
@@ -266,29 +275,43 @@ defmodule GenAgentServer.Manager do
   defp abnormal?(reason),
     do: reason not in [:normal, :shutdown] and not match?({:shutdown, _}, reason)
 
-  defp resolve(s, spec), do: Persona.resolve(s.base, s.personas[spec["persona"]], spec)
+  # For describing agents: a broken chain (possible only from seeds) falls back
+  # to the persona's own definition; launching it reports the error.
+  defp resolve(s, spec) do
+    persona =
+      case Persona.effective(s.personas, spec["persona"]) do
+        {:ok, persona} -> persona
+        {:error, _} -> s.personas[spec["persona"]]
+      end
 
-  defp resolve_opts(s, persona_or_spec, agent \\ nil) do
-    {persona, agent} =
-      if agent,
-        do: {persona_or_spec, agent},
-        else: {s.personas[persona_or_spec["persona"]], persona_or_spec}
+    Persona.resolve(s.base, persona, spec)
+  end
 
-    cond do
-      agent["persona"] && is_nil(persona) ->
-        {:error, {:unknown_persona, agent["persona"]}}
+  defp resolve_opts(s, spec) do
+    with {:ok, persona} <- Persona.effective(s.personas, spec["persona"]),
+         do: validate(s, persona, spec)
+  end
 
-      true ->
-        {backend, options} = Persona.resolve(s.base, persona, agent)
+  defp validate(s, persona, agent) do
+    {backend, options} = Persona.resolve(s.base, persona, agent)
 
-        case Map.fetch(s.backends, backend) do
-          {:ok, spec} ->
-            with {:ok, opts} <- Backends.validate(spec, options), do: {:ok, {spec.module, opts}}
+    case Map.fetch(s.backends, backend) do
+      {:ok, spec} ->
+        with {:ok, opts} <- Backends.validate(spec, options), do: {:ok, {spec.module, opts}}
 
-          :error ->
-            {:error, {:unknown_backend, backend, Map.keys(s.backends)}}
-        end
+      :error ->
+        {:error, {:unknown_backend, backend, Map.keys(s.backends)}}
     end
+  end
+
+  # Re-parenting `n` also lengthens the chains of everything that extends it.
+  defp descendants_within_depth(personas, n) do
+    Enum.find_value(Map.keys(personas), :ok, fn name ->
+      case Persona.chain(personas, name) do
+        {:error, {:persona_chain_too_deep, chain}} = error -> if n in chain, do: error
+        _ -> nil
+      end
+    end)
   end
 
   defp launch(n, spec, s) do
@@ -411,6 +434,9 @@ defmodule GenAgentServer.Manager do
 
   defp agents_using(s, p),
     do: for({a, spec} <- Map.merge(s.agents, s.ephemeral), spec["persona"] == p, do: a)
+
+  defp personas_extending(s, p),
+    do: Enum.sort(for({n, persona} <- s.personas, persona["extends"] == p, do: n))
 
   defp valid_name(n),
     do:

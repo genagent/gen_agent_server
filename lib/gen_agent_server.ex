@@ -97,7 +97,8 @@ defmodule GenAgentServer do
   def get_persona(name, opts \\ []), do: GenServer.call(manager(opts), {:persona_get, name})
 
   @doc """
-  Create or replace a persona. `attrs` is `%{"description", "backend", "options"}`.
+  Create or replace a persona. `attrs` is
+  `%{"description", "backend", "options", "extends"}`; see `GenAgentServer.Persona`.
   The resolved options are validated by the backend before anything is saved.
   Running agents pick up changes on `update_agent/3`.
   """

@@ -95,9 +95,140 @@ defmodule GenAgentServerTest do
       boot(path)
       {:ok, _} = GenAgentServer.put_persona("p", %{"options" => %{}})
       {:ok, _} = GenAgentServer.start_agent("a", persona: "p")
-      assert {:error, {:persona_in_use, ["a"]}} = GenAgentServer.delete_persona("p")
+
+      assert {:error, {:persona_in_use, %{"agents" => ["a"], "personas" => []}}} =
+               GenAgentServer.delete_persona("p")
+
       :ok = GenAgentServer.stop_agent("a")
       assert :ok = GenAgentServer.delete_persona("p")
+    end
+  end
+
+  describe "persona inheritance" do
+    defp put!(name, attrs), do: {:ok, _} = GenAgentServer.put_persona(name, attrs)
+
+    test "an agent from a child persona gets the merged chain; null unsets", %{path: path} do
+      boot(path)
+
+      put!("root", %{"options" => %{"mode" => "loud", "persona_tag" => "R"}})
+      put!("mid", %{"extends" => "root", "options" => %{"mode" => nil}})
+      put!("leaf", %{"extends" => "mid", "options" => %{"persona_tag" => "L"}})
+
+      {:ok, _} = GenAgentServer.start_agent("a", persona: "leaf")
+      assert {:ok, %{"effective_options" => eff}} = GenAgentServer.get_agent("a")
+      assert eff == %{"persona_tag" => "L"}
+      assert {:ok, job} = GenAgentServer.ask("a", "hi")
+      assert text(job) =~ "[L] hi"
+
+      # An inherited null also unsets a base key.
+      put!("bare", %{"options" => %{"persona_tag" => nil}})
+      put!("child", %{"extends" => "bare"})
+      {:ok, _} = GenAgentServer.start_agent("b", persona: "child")
+      assert {:ok, %{"effective_options" => eff}} = GenAgentServer.get_agent("b")
+      assert eff == %{}
+
+      # A later level can set an unset key again, and update picks it up.
+      put!("again", %{"extends" => "mid", "options" => %{"mode" => "loud"}})
+
+      assert {:ok, %{"effective_options" => %{"mode" => "loud", "persona_tag" => "R"}}} =
+               GenAgentServer.update_agent("b", %{"persona" => "again"})
+    end
+
+    test "backend and description are inherited unless set", %{path: path} do
+      fake = %{module: GenAgentServer.FakeBackend, atom_values: ["mode"]}
+      boot(path, backends: Map.put(@backends, "fake2", fake))
+
+      put!("root", %{"backend" => "fake2", "description" => "R", "options" => %{}})
+      put!("child", %{"extends" => "root"})
+      put!("own", %{"extends" => "child", "backend" => "fake", "description" => "O"})
+
+      {:ok, _} = GenAgentServer.start_agent("a", persona: "child")
+      {:ok, _} = GenAgentServer.start_agent("b", persona: "own")
+      assert {:ok, %{"backend" => "fake2"}} = GenAgentServer.get_agent("a")
+      assert {:ok, %{"backend" => "fake"}} = GenAgentServer.get_agent("b")
+
+      personas = GenAgentServer.list_personas()
+
+      assert {:ok, %{"backend" => "fake2", "description" => "R"}} =
+               GenAgentServer.Persona.effective(personas, "child")
+
+      assert {:ok, %{"backend" => "fake", "description" => "O"}} =
+               GenAgentServer.Persona.effective(personas, "own")
+    end
+
+    test "the merged options are validated before saving", %{path: path} do
+      boot(path, backends: Map.put(@backends, "strict", %{module: GenAgentServer.FakeBackend}))
+      put!("root", %{"options" => %{"mode" => "loud"}})
+
+      # "strict" has no atom_values, so the inherited string mode is invalid there.
+      assert {:error, {:invalid_option, :mode, "loud"}} =
+               GenAgentServer.put_persona("child", %{"extends" => "root", "backend" => "strict"})
+
+      assert {:error, {:unknown_persona, "child"}} = GenAgentServer.get_persona("child")
+    end
+
+    test "unknown parents and cycles are rejected", %{path: path} do
+      boot(path)
+
+      assert {:error, {:unknown_persona, "ghost"}} =
+               GenAgentServer.put_persona("a", %{"extends" => "ghost"})
+
+      assert {:error, {:persona_cycle, ["a", "a"]}} =
+               GenAgentServer.put_persona("a", %{"extends" => "a"})
+
+      put!("a", %{})
+      put!("b", %{"extends" => "a"})
+      put!("c", %{"extends" => "b"})
+
+      assert {:error, {:persona_cycle, ["a", "c", "b", "a"]}} =
+               GenAgentServer.put_persona("a", %{"extends" => "c"})
+
+      assert {:ok, persona} = GenAgentServer.get_persona("a")
+      refute Map.has_key?(persona, "extends")
+    end
+
+    test "chains are limited to 8, including those of descendants", %{path: path} do
+      boot(path)
+      put!("p1", %{})
+      for i <- 2..8, do: put!("p#{i}", %{"extends" => "p#{i - 1}"})
+
+      assert {:error, {:persona_chain_too_deep, chain}} =
+               GenAgentServer.put_persona("p9", %{"extends" => "p8"})
+
+      assert length(chain) == 9
+
+      # Giving the root a parent would push p8 over the limit.
+      put!("top", %{})
+
+      assert {:error, {:persona_chain_too_deep, _}} =
+               GenAgentServer.put_persona("p1", %{"extends" => "top"})
+    end
+
+    test "a persona that others extend cannot be deleted", %{path: path} do
+      boot(path)
+      put!("root", %{})
+      put!("child", %{"extends" => "root"})
+      {:ok, _} = GenAgentServer.start_agent("a", persona: "root")
+
+      assert {:error, {:persona_in_use, %{"agents" => ["a"], "personas" => ["child"]}}} =
+               GenAgentServer.delete_persona("root")
+
+      :ok = GenAgentServer.stop_agent("a")
+
+      assert {:error, {:persona_in_use, %{"agents" => [], "personas" => ["child"]}}} =
+               GenAgentServer.delete_persona("root")
+
+      :ok = GenAgentServer.delete_persona("child")
+      assert :ok = GenAgentServer.delete_persona("root")
+    end
+
+    test "a broken seeded chain is reported without taking the server down", %{path: path} do
+      boot(path, personas: %{"orphan" => %{"extends" => "ghost"}})
+
+      assert {:error, {:unknown_persona, "ghost"}} =
+               GenAgentServer.start_agent("a", persona: "orphan")
+
+      assert [] = GenAgentServer.list_agents()
     end
   end
 
