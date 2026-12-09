@@ -94,31 +94,22 @@ defmodule GenAgentServer.Manager do
 
   def handle_call({:backend_spec, name}, _f, s), do: {:reply, Map.fetch(s.backends, name), s}
 
-  # The backend a run/start with this persona and backend override would use.
-  def handle_call({:effective_backend, persona, backend}, _f, s) do
-    reply =
-      with {:ok, p} <- Persona.effective(s.personas, persona) do
-        {name, _} = Persona.resolve(s.base, p, %{"backend" => backend})
+  def handle_call(:persona_list, f, s), do: handle_call({:persona_list, :admin}, f, s)
 
-        case Map.fetch(s.backends, name) do
-          {:ok, spec} -> {:ok, name, spec}
-          :error -> {:error, {:unknown_backend, name, Map.keys(s.backends)}}
-        end
-      end
-
-    {:reply, reply, s}
-  end
-
-  def handle_call(:persona_list, _f, s) do
+  def handle_call({:persona_list, role}, _f, s) do
     personas =
-      Map.new(s.personas, fn {name, persona} -> {name, describe_persona(s, name, persona)} end)
+      Map.new(s.personas, fn {name, persona} ->
+        {name, describe_persona(s, name, persona, role)}
+      end)
 
     {:reply, personas, s}
   end
 
-  def handle_call({:persona_get, n}, _f, s) do
+  def handle_call({:persona_get, n}, f, s), do: handle_call({:persona_get, n, :admin}, f, s)
+
+  def handle_call({:persona_get, n, role}, _f, s) do
     case Map.fetch(s.personas, n) do
-      {:ok, persona} -> {:reply, {:ok, describe_persona(s, n, persona)}, s}
+      {:ok, persona} -> {:reply, {:ok, describe_persona(s, n, persona, role)}, s}
       :error -> {:reply, {:error, {:unknown_persona, n}}, s}
     end
   end
@@ -289,9 +280,14 @@ defmodule GenAgentServer.Manager do
   def handle_call({:agent_get, n}, _f, s) when is_map_key(s.quarantined, n),
     do: {:reply, {:ok, invalid_summary(n, s.quarantined[n])}, s}
 
-  def handle_call({:agent_get, n}, _f, s) do
+  def handle_call({:agent_get, n}, f, s), do: handle_call({:agent_get, n, :admin}, f, s)
+
+  def handle_call({:agent_get, n, _role}, _f, s) when is_map_key(s.quarantined, n),
+    do: {:reply, {:ok, invalid_summary(n, s.quarantined[n])}, s}
+
+  def handle_call({:agent_get, n, role}, _f, s) do
     case fetch_spec(s, n) do
-      {:ok, spec} -> {:reply, {:ok, describe(s, n, spec)}, s}
+      {:ok, spec} -> {:reply, {:ok, describe(s, n, spec, role)}, s}
       e -> {:reply, e, s}
     end
   end
@@ -309,8 +305,17 @@ defmodule GenAgentServer.Manager do
   # manager pushes changes, so Jobs never blocks on the manager to dispatch.
   # A run agent, with the incarnation its creator must dispose of on failure.
   def handle_call({:agent_start_run, attrs}, f, s) do
-    case handle_call({:agent_start, nil, Map.put(attrs, "ephemeral", true)}, f, s) do
-      {:reply, {:ok, n}, s} -> {:reply, {:ok, n, s.incarnations[n]}, s}
+    {runner?, attrs} = Map.pop(attrs, "runner")
+
+    # Runner clients are checked here, in the operation that resolves the
+    # persona and launches, against the raw override keys (an explicit null
+    # is still a key).
+    with :ok <- if(runner? == true, do: runner_policy(s, attrs), else: :ok),
+         {:reply, {:ok, n}, s} <-
+           handle_call({:agent_start, nil, Map.put(attrs, "ephemeral", true)}, f, s) do
+      {:reply, {:ok, n, s.incarnations[n]}, s}
+    else
+      {:error, _} = e -> {:reply, e, s}
       other -> other
     end
   end
@@ -807,7 +812,37 @@ defmodule GenAgentServer.Manager do
     end
   end
 
-  defp describe_persona(s, name, %{"options" => options} = persona) do
+  # A runner run must name an existing persona, may not override the backend,
+  # and may set only options the persona's backend describes and does not
+  # mark sensitive or internal.
+  defp runner_policy(s, attrs) do
+    persona = attrs["persona"]
+    overrides = attrs["options"] || %{}
+
+    cond do
+      not is_binary(persona) ->
+        {:error, :runner_persona_required}
+
+      not is_nil(attrs["backend"]) ->
+        {:error, :runner_backend_override}
+
+      true ->
+        with {:ok, effective} <- Persona.effective(s.personas, persona),
+             {backend, _} = Persona.resolve(s.base, effective, %{}),
+             {:ok, spec} <- fetch_backend(s, backend) do
+          Backends.check_runner_overrides(spec, overrides)
+        end
+    end
+  end
+
+  defp fetch_backend(s, backend) do
+    case Map.fetch(s.backends, backend) do
+      {:ok, spec} -> {:ok, spec}
+      :error -> {:error, {:unknown_backend, backend, Map.keys(s.backends)}}
+    end
+  end
+
+  defp describe_persona(s, name, %{"options" => options} = persona, role) do
     names =
       case Persona.chain(s.personas, name) do
         {:ok, names} -> Enum.reverse(names)
@@ -815,18 +850,18 @@ defmodule GenAgentServer.Manager do
       end
 
     backend = Enum.find_value(names, &s.personas[&1]["backend"]) || s.base["backend"] || "claude"
-    %{persona | "options" => Backends.redact_options(s.backends[backend], options)}
+    %{persona | "options" => Backends.redact_options(s.backends[backend], options, role)}
   end
 
-  defp describe_persona(_s, _name, persona), do: persona
+  defp describe_persona(_s, _name, persona, _role), do: persona
 
-  defp describe(s, n, spec) do
+  defp describe(s, n, spec, role \\ :admin) do
     {backend, options} = resolve(s, spec)
 
     Map.merge(summary(s, n, spec), %{
-      "options" => Backends.redact_options(s.backends[backend], spec["options"]),
+      "options" => Backends.redact_options(s.backends[backend], spec["options"], role),
       "backend" => backend,
-      "effective_options" => Backends.redact_options(s.backends[backend], options),
+      "effective_options" => Backends.redact_options(s.backends[backend], options, role),
       "session_id" => spec["session_id"]
     })
   end

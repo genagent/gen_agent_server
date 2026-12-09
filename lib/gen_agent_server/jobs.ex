@@ -115,6 +115,7 @@ defmodule GenAgentServer.Jobs do
           "prompt" => preview(prompt),
           "ephemeral" => target.ephemeral or meta[:ephemeral] == true,
           "label" => meta[:label],
+          "created_by" => if(meta[:actor] == :runner, do: "runner", else: "admin"),
           "submitted_at" => now(),
           "started_at" => nil,
           "finished_at" => nil,

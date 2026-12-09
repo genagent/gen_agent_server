@@ -100,17 +100,119 @@ defmodule GenAgentServer.RunnerPolicyTest do
     assert {true, msg} =
              call(ctx.runner, "run", %{
                "prompt" => "hi",
+               "persona" => "tagger",
                "options" => %{"env" => nil}
              })
 
     assert msg =~ ~s("env")
 
-    # Admins may set them (here the backend rejects the internal one itself).
+    # Only keys the schema describes are allowed; unknown ones are named.
+    assert {true, msg} =
+             call(ctx.runner, "run", %{
+               "prompt" => "hi",
+               "persona" => "tagger",
+               "options" => %{"nonsense" => "SECRET-V", "watchdog_ms" => nil}
+             })
+
+    assert msg =~ ~s("nonsense")
+    assert msg =~ ~s("watchdog_ms")
+    refute msg =~ "SECRET-V"
+
+    # Admins may set them.
     assert {false, _} =
              call(ctx.admin, "run", %{
                "prompt" => "hi",
                "options" => %{"env" => %{"A" => "1"}}
              })
+  end
+
+  test "runner run needs an existing persona and may not override the backend", ctx do
+    assert {true, msg} = call(ctx.runner, "run", %{"prompt" => "hi"})
+    assert msg =~ "requires an existing persona"
+
+    assert {true, msg} =
+             call(ctx.runner, "run", %{"prompt" => "hi", "persona" => "nope"})
+
+    assert msg =~ "nope"
+
+    assert {true, msg} =
+             call(ctx.runner, "run", %{
+               "prompt" => "hi",
+               "persona" => "tagger",
+               "backend" => "plain"
+             })
+
+    assert msg =~ "cannot override the backend"
+    assert GenAgentServer.list_agents() == []
+  end
+
+  test "runner reads redact sensitive, internal and secret options and schemaless values", ctx do
+    {:ok, _} =
+      GenAgentServer.put_persona("rich", %{
+        "options" => %{"persona_tag" => "vis", "env" => %{"K" => "v"}, "token_note" => "SECRET-V"}
+      })
+
+    {:ok, _} =
+      GenAgentServer.put_persona("plainer", %{"backend" => "plain", "options" => %{"mode" => "m"}})
+
+    {:ok, _} = GenAgentServer.start_agent("ag", persona: "rich")
+
+    assert {false, %{"persona" => %{"options" => opts}}} =
+             call(ctx.runner, "persona_get", %{"persona" => "rich"})
+
+    assert opts == %{"persona_tag" => "vis", "env" => "[redacted]", "token_note" => "[redacted]"}
+
+    assert {false, %{"persona" => %{"options" => %{"mode" => "[redacted]"}}}} =
+             call(ctx.runner, "persona_get", %{"persona" => "plainer"})
+
+    assert {false, %{"effective_options" => eff}} =
+             call(ctx.runner, "agent_get", %{"agent" => "ag"})
+
+    assert eff["persona_tag"] == "vis"
+    assert eff["token_note"] == "[redacted]"
+
+    # Admins see everything except env.
+    assert {false, %{"persona" => %{"options" => %{"token_note" => "SECRET-V"}}}} =
+             call(ctx.admin, "persona_get", %{"persona" => "rich"})
+  end
+
+  test "runners get full details only for jobs a runner created", ctx do
+    {:ok, _} = GenAgentServer.start_agent("a", persona: "tagger")
+    {:ok, admin_job} = GenAgentServer.ask("a", "admin prompt")
+
+    assert {false, %{"job" => seen}} = call(ctx.runner, "job_get", %{"job_id" => admin_job["id"]})
+    assert admin_job["created_by"] == "admin"
+
+    assert Map.keys(seen) --
+             ~w(id label agent status submitted_at started_at finished_at usage cost_usd created_by) ==
+             []
+
+    refute Map.has_key?(seen, "prompt")
+    refute Map.has_key?(seen, "result")
+
+    assert {false, %{"job" => waited}} =
+             call(ctx.runner, "job_wait", %{"job_id" => admin_job["id"], "wait_seconds" => 1})
+
+    refute Map.has_key?(waited, "result")
+
+    assert {false, %{"job" => %{"id" => rid}}} =
+             call(ctx.runner, "submit", %{
+               "agent" => "a",
+               "prompt" => "runner prompt",
+               "wait_seconds" => 5
+             })
+
+    assert {false, %{"job" => mine}} = call(ctx.runner, "job_get", %{"job_id" => rid})
+    assert mine["created_by"] == "runner"
+    assert mine["result"]["text"] =~ "runner prompt"
+
+    assert {false, %{"jobs" => jobs}} = call(ctx.runner, "job_list", %{})
+    assert Enum.find(jobs, &(&1["id"] == admin_job["id"])) |> Map.has_key?("prompt") == false
+    assert Enum.find(jobs, &(&1["id"] == rid))["prompt"] =~ "runner prompt"
+
+    # Admin responses are unchanged.
+    assert {false, %{"job" => full}} = call(ctx.admin, "job_get", %{"job_id" => admin_job["id"]})
+    assert full["result"]["text"] =~ "admin prompt"
   end
 
   test "backends without a schema accept no option overrides from runners", ctx do
@@ -121,7 +223,8 @@ defmodule GenAgentServer.RunnerPolicyTest do
                "options" => %{"mode" => "loud"}
              })
 
-    assert msg =~ "without an option schema"
+    assert msg =~ "no option schema"
+    assert msg =~ ~s("mode")
     refute msg =~ "loud"
 
     assert {false, %{"job" => %{"status" => "completed"}}} =

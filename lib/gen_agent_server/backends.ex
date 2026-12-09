@@ -162,7 +162,27 @@ defmodule GenAgentServer.Backends do
   end
 
   @doc false
-  def redact_options(spec, options) when is_map(options) do
+  def redact_options(spec, options, role \\ :admin)
+
+  # A runner sees only the values of options the backend describes and marks
+  # neither sensitive, internal nor secret (`secret` arrives with gen_agent
+  # 0.14; it is read when present). `env` is always hidden. Everything is
+  # hidden for an unknown or schemaless backend and for keys the schema lacks.
+  def redact_options(spec, options, :runner) when is_map(options) do
+    schema = (spec && GenAgent.Backend.options_schema(spec.module)) || []
+
+    Map.new(options, fn {key, value} ->
+      meta = Enum.find_value(schema, fn {k, m} -> Atom.to_string(k) == to_string(key) && m end)
+
+      visible? =
+        is_map(meta) and to_string(key) != "env" and
+          not Enum.any?([:sensitive, :internal, :secret], &(meta[&1] == true))
+
+      {key, if(visible?, do: value, else: "[redacted]")}
+    end)
+  end
+
+  def redact_options(spec, options, _admin) when is_map(options) do
     schema = if spec, do: GenAgent.Backend.options_schema(spec.module)
 
     case schema do
@@ -181,7 +201,34 @@ defmodule GenAgentServer.Backends do
     end
   end
 
-  def redact_options(_spec, options), do: options
+  def redact_options(_spec, options, _role), do: options
+
+  @doc """
+  Checks the raw override keys of a runner client against the backend: each
+  must exist in the schema and be neither sensitive nor internal. Without a
+  schema every override is refused. Values are never part of the error.
+  """
+  def check_runner_overrides(_spec, overrides) when overrides == %{}, do: :ok
+
+  def check_runner_overrides(spec, overrides) when is_map(overrides) do
+    keys = overrides |> Map.keys() |> Enum.map(&to_string/1) |> Enum.sort()
+
+    case schema(spec) do
+      nil ->
+        {:error, {:runner_options_without_schema, keys}}
+
+      schema ->
+        allowed =
+          for {k, m} <- schema,
+              m[:sensitive] != true and m[:internal] != true and m[:secret] != true,
+              do: Atom.to_string(k)
+
+        case Enum.reject(keys, &(&1 in allowed and &1 != "env")) do
+          [] -> :ok
+          bad -> {:error, {:runner_forbidden_options, bad}}
+        end
+    end
+  end
 
   defp maybe_terminate(mod, session) do
     if function_exported?(mod, :terminate_session, 1), do: mod.terminate_session(session)

@@ -109,8 +109,8 @@ if Code.ensure_loaded?(Snodo.Server) do
     tool "persona_list",
       description: "Saved personas: reusable agent definitions (backend + options)." do
       @impl true
-      def call(_args, _ctx) do
-        personas = GenAgentServer.list_personas(server: GenAgentServer.MCP.instance())
+      def call(_args, ctx) do
+        personas = GenAgentServer.list_personas(GenAgentServer.MCP.Helpers.read_opts(ctx))
 
         {:ok,
          %{
@@ -131,10 +131,10 @@ if Code.ensure_loaded?(Snodo.Server) do
     tool "persona_get", description: "A persona's full definition." do
       argument("persona", :string, required: true)
       @impl true
-      def call(%{"persona" => p}, _ctx),
+      def call(%{"persona" => p}, ctx),
         do:
           GenAgentServer.MCP.Helpers.reply(
-            GenAgentServer.get_persona(p, server: GenAgentServer.MCP.instance()),
+            GenAgentServer.get_persona(p, GenAgentServer.MCP.Helpers.read_opts(ctx)),
             &%{"name" => p, "persona" => &1}
           )
     end
@@ -208,10 +208,10 @@ if Code.ensure_loaded?(Snodo.Server) do
       description: "An agent's persona, overrides, effective options, and session id." do
       argument("agent", :string, required: true)
       @impl true
-      def call(%{"agent" => n}, _ctx),
+      def call(%{"agent" => n}, ctx),
         do:
           GenAgentServer.MCP.Helpers.reply(
-            GenAgentServer.get_agent(n, server: GenAgentServer.MCP.instance())
+            GenAgentServer.get_agent(n, GenAgentServer.MCP.Helpers.read_opts(ctx))
           )
     end
 
@@ -335,20 +335,17 @@ if Code.ensure_loaded?(Snodo.Server) do
       def call(%{"prompt" => p} = a, ctx) do
         inst = GenAgentServer.MCP.instance()
 
-        with :ok <- GenAgentServer.MCP.Helpers.runner_options(ctx, a, inst) do
-          res =
-            GenAgentServer.run(p,
-              persona: a["persona"],
-              backend: a["backend"],
-              options: a["options"] || %{},
-              label: a["label"],
-              server: inst
-            )
+        res =
+          GenAgentServer.run(p,
+            persona: a["persona"],
+            backend: a["backend"],
+            options: a["options"] || %{},
+            label: a["label"],
+            actor: GenAgentServer.MCP.Helpers.actor(ctx),
+            server: inst
+          )
 
-          GenAgentServer.MCP.Helpers.wait_job(res, Map.get(a, "wait_seconds", 120), inst)
-        else
-          {:error, _} = error -> GenAgentServer.MCP.Helpers.reply(error)
-        end
+        GenAgentServer.MCP.Helpers.wait_job(res, Map.get(a, "wait_seconds", 120), inst, ctx)
       end
     end
 
@@ -360,13 +357,18 @@ if Code.ensure_loaded?(Snodo.Server) do
       argument("wait_seconds", :integer, minimum: 0, maximum: 600)
       argument("label", :string)
       @impl true
-      def call(%{"agent" => n, "prompt" => p} = a, _ctx) do
+      def call(%{"agent" => n, "prompt" => p} = a, ctx) do
         inst = GenAgentServer.MCP.instance()
 
         GenAgentServer.MCP.Helpers.wait_job(
-          GenAgentServer.submit(n, p, label: a["label"], server: inst),
+          GenAgentServer.submit(n, p,
+            label: a["label"],
+            actor: GenAgentServer.MCP.Helpers.actor(ctx),
+            server: inst
+          ),
           Map.get(a, "wait_seconds", 0),
-          inst
+          inst,
+          ctx
         )
       end
     end
@@ -377,12 +379,13 @@ if Code.ensure_loaded?(Snodo.Server) do
       argument("job_id", :string, required: true)
       argument("wait_seconds", :integer, minimum: 0, maximum: 600)
       @impl true
-      def call(%{"job_id" => id} = a, _ctx),
+      def call(%{"job_id" => id} = a, ctx),
         do:
           GenAgentServer.MCP.Helpers.wait_job(
             {:ok, id},
             Map.get(a, "wait_seconds", 60),
-            GenAgentServer.MCP.instance()
+            GenAgentServer.MCP.instance(),
+            ctx
           )
     end
 
@@ -391,11 +394,11 @@ if Code.ensure_loaded?(Snodo.Server) do
         "Read a job: status, progress (events, tool calls, last activity), result, error." do
       argument("job_id", :string, required: true)
       @impl true
-      def call(%{"job_id" => id}, _ctx),
+      def call(%{"job_id" => id}, ctx),
         do:
           GenAgentServer.MCP.Helpers.reply(
             GenAgentServer.get_job(id, server: GenAgentServer.MCP.instance()),
-            &%{"job" => &1}
+            &%{"job" => GenAgentServer.MCP.Helpers.project_job(&1, ctx)}
           )
     end
 
@@ -408,7 +411,7 @@ if Code.ensure_loaded?(Snodo.Server) do
 
       argument("limit", :integer, minimum: 1, maximum: 200)
       @impl true
-      def call(a, _ctx) do
+      def call(a, ctx) do
         jobs =
           GenAgentServer.list_jobs(
             agent: a["agent"],
@@ -417,7 +420,13 @@ if Code.ensure_loaded?(Snodo.Server) do
             server: GenAgentServer.MCP.instance()
           )
 
-        {:ok, %{"jobs" => Enum.map(jobs, &GenAgentServer.MCP.Helpers.brief/1)}}
+        {:ok,
+         %{
+           "jobs" =>
+             jobs
+             |> Enum.map(&GenAgentServer.MCP.Helpers.project_job(&1, ctx))
+             |> Enum.map(&GenAgentServer.MCP.Helpers.brief/1)
+         }}
       end
     end
 
@@ -443,11 +452,11 @@ if Code.ensure_loaded?(Snodo.Server) do
     tool "job_cancel", description: "Cancel a queued job or interrupt a running one." do
       argument("job_id", :string, required: true)
       @impl true
-      def call(%{"job_id" => id}, _ctx),
+      def call(%{"job_id" => id}, ctx),
         do:
           GenAgentServer.MCP.Helpers.reply(
             GenAgentServer.cancel(id, server: GenAgentServer.MCP.instance()),
-            &%{"job" => &1}
+            &%{"job" => GenAgentServer.MCP.Helpers.project_job(&1, ctx)}
           )
     end
   end
@@ -486,39 +495,7 @@ if Code.ensure_loaded?(Snodo.Server) do
       if runner?(ctx), do: reply({:error, {:admin_only, tool}}), else: fun.()
     end
 
-    # A runner client may not set options the backend marks sensitive or
-    # internal, and may set none for a backend without an option schema.
-    # Setting a key to null counts: it unsets a safer value from a lower layer.
-    def runner_options(ctx, args, inst) do
-      options = args["options"] || %{}
-
-      if not runner?(ctx) or map_size(options) == 0 do
-        :ok
-      else
-        with {:ok, _name, spec} <-
-               GenAgentServer.effective_backend(args["persona"], args["backend"], server: inst) do
-          check_runner_options(GenAgentServer.Backends.schema(spec), options)
-        end
-      end
-    end
-
-    defp check_runner_options(nil, _options), do: {:error, :runner_options_without_schema}
-
-    defp check_runner_options(schema, options) do
-      restricted =
-        for {key, spec} <- schema, spec[:sensitive] == true or spec[:internal] == true, do: key
-
-      options
-      |> Map.keys()
-      |> Enum.sort()
-      |> Enum.find(fn k -> Enum.any?(restricted, &(Atom.to_string(&1) == k)) end)
-      |> case do
-        nil -> :ok
-        k -> {:error, {:runner_forbidden_option, k}}
-      end
-    end
-
-    def wait_job({:ok, id}, seconds, inst) do
+    def wait_job({:ok, id}, seconds, inst, ctx) do
       seconds = seconds |> max(0) |> min(600)
 
       result =
@@ -526,10 +503,27 @@ if Code.ensure_loaded?(Snodo.Server) do
           do: GenAgentServer.await(id, seconds * 1000, server: inst),
           else: GenAgentServer.get_job(id, server: inst)
 
-      reply(result, &%{"job" => &1})
+      reply(result, &%{"job" => project_job(&1, ctx)})
     end
 
-    def wait_job(error, _seconds, _inst), do: reply(error)
+    def wait_job(error, _seconds, _inst, _ctx), do: reply(error)
+
+    @doc false
+    def actor(ctx), do: if(runner?(ctx), do: :runner, else: :admin)
+
+    @doc false
+    def read_opts(ctx),
+      do: [server: GenAgentServer.MCP.instance(), role: actor(ctx)]
+
+    # A runner sees full details only for jobs a runner created. For other
+    # jobs it gets metadata and usage totals, no prompt, result, error,
+    # progress or session id. Admin responses are unchanged.
+    @runner_visible ~w(id label agent status submitted_at started_at finished_at usage cost_usd created_by)
+    def project_job(job, ctx) do
+      if runner?(ctx) and job["created_by"] != "runner",
+        do: Map.take(job, @runner_visible),
+        else: job
+    end
 
     def brief(job),
       do:
@@ -550,14 +544,21 @@ if Code.ensure_loaded?(Snodo.Server) do
     defp describe({:admin_only, tool}),
       do: "#{tool} requires the admin token; this client has runner access"
 
-    defp describe({:runner_forbidden_option, k}),
+    defp describe({:runner_forbidden_options, keys}),
       do:
-        "option #{inspect(PublicError.label(k))} is sensitive or internal for this backend and " <>
-          "cannot be set with runner access; use an existing persona or agent (see options_reference)"
+        "option(s) #{labels(keys)} cannot be set with runner access: only options the backend " <>
+          "describes and does not mark sensitive or internal are allowed (see options_reference)"
 
-    defp describe(:runner_options_without_schema),
+    defp describe({:runner_options_without_schema, keys}),
       do:
-        "option overrides are not allowed with runner access for a backend without an option schema"
+        "option(s) #{labels(keys)} cannot be set with runner access: this backend has no option schema, " <>
+          "so runners cannot override any option"
+
+    defp describe(:runner_persona_required),
+      do: "runner access requires an existing persona; name one (see persona_list)"
+
+    defp describe(:runner_backend_override),
+      do: "runner access cannot override the backend; the persona's backend is used"
 
     defp describe({:unknown_option, k}),
       do:
@@ -580,6 +581,8 @@ if Code.ensure_loaded?(Snodo.Server) do
         "this change would break persona #{inspect(PublicError.label(name))}, which extends it: #{describe(reason)}"
 
     defp describe(reason), do: PublicError.describe(reason)
+
+    defp labels(keys), do: Enum.map_join(keys, ", ", &inspect(PublicError.label(&1)))
   end
 
   defmodule GenAgentServer.MCP.RequestGate do

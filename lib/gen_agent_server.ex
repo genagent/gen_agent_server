@@ -107,14 +107,12 @@ defmodule GenAgentServer do
   @doc "The registered spec (`%{module: ..}`) for a backend name."
   def backend_spec(name, opts \\ []), do: GenServer.call(manager(opts), {:backend_spec, name})
 
-  @doc false
-  def effective_backend(persona, backend, opts \\ []),
-    do: GenServer.call(manager(opts), {:effective_backend, persona, backend})
-
   @doc "All personas as `%{name => persona}`."
-  def list_personas(opts \\ []), do: GenServer.call(manager(opts), :persona_list)
+  def list_personas(opts \\ []),
+    do: GenServer.call(manager(opts), {:persona_list, Keyword.get(opts, :role, :admin)})
 
-  def get_persona(name, opts \\ []), do: GenServer.call(manager(opts), {:persona_get, name})
+  def get_persona(name, opts \\ []),
+    do: GenServer.call(manager(opts), {:persona_get, name, Keyword.get(opts, :role, :admin)})
 
   @doc """
   Create or replace a persona. `attrs` is
@@ -160,7 +158,9 @@ defmodule GenAgentServer do
   @doc "Delete an agent, including a quarantined definition."
   def delete_agent(name, opts \\ []), do: stop_agent(name, opts)
 
-  def get_agent(name, opts \\ []), do: GenServer.call(manager(opts), {:agent_get, name})
+  def get_agent(name, opts \\ []),
+    do: GenServer.call(manager(opts), {:agent_get, name, Keyword.get(opts, :role, :admin)})
+
   def list_agents(opts \\ []), do: GenServer.call(manager(opts), :agent_list)
 
   @doc "Push an external event into an agent (`handle_event/2` turns it into a turn)."
@@ -175,7 +175,7 @@ defmodule GenAgentServer do
 
   @doc "Queue a prompt on an agent. Returns a job id immediately."
   def submit(agent, prompt, opts \\ []) when is_binary(prompt) do
-    meta = Map.new(Keyword.take(opts, [:label, :ephemeral]))
+    meta = Map.new(Keyword.take(opts, [:label, :ephemeral, :actor]))
 
     # Jobs never waits on the manager: for an agent it has not heard of yet, we
     # look it up and resubmit with what we found.
@@ -219,7 +219,8 @@ defmodule GenAgentServer do
       "persona" => opts[:persona],
       "backend" => opts[:backend],
       "options" => stringify(opts[:options] || %{}),
-      "ephemeral" => true
+      "ephemeral" => true,
+      "runner" => opts[:actor] == :runner
     }
 
     with {:ok, agent, inc} <- GenServer.call(manager(opts), {:agent_start_run, attrs}, @call) do
