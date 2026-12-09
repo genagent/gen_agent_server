@@ -9,7 +9,7 @@ defmodule GenAgentServer.Backends do
 
       backends: %{"fake" => %{module: MyFakeBackend}}
 
-  A backend that implements `GenAgent.Backend.options_schema/0` describes its
+  A backend that implements `c:GenAgent.Backend.options_schema/0` describes its
   own options: enum and atom values come from the schema, options marked
   `internal: true` are reserved (the runner and the backend manage them), and
   validation runs through `GenAgent.Backend.validate_options/2`.
