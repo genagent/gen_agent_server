@@ -31,6 +31,90 @@ defmodule GenAgentServer.HTTPTest do
     assert %{"result" => %{"serverInfo" => %{"name" => "gen-agent-server"}}} = JSON.decode!(body)
   end
 
+  # Run the actual stdio loop in a separate VM so that input stays open
+  # while the bridge writes asynchronous replies.
+  defp bridge(url) do
+    Port.open({:spawn_executable, System.find_executable("elixir")}, [
+      :binary,
+      {:line, 1_000_000},
+      args: [
+        "--erl",
+        "+S 2:2",
+        "-pa",
+        Application.app_dir(:gen_agent_server, "ebin"),
+        "-pa",
+        Application.app_dir(:snodo, "ebin"),
+        "-e",
+        ~s|GenAgentServer.MCP.Bridge.run("#{url}", "s3cret")|
+      ]
+    ])
+  end
+
+  defp call_bridge(port, msg) do
+    assert Port.command(port, [JSON.encode!(msg), ?\n])
+    assert_receive {^port, {:data, {:eol, reply}}}, 5_000
+    JSON.decode!(reply)
+  end
+
+  test "the bridge mirrors stateless discovery, list and named tool requests", %{url: url} do
+    port = bridge(url)
+
+    meta = %{
+      "io.modelcontextprotocol/protocolVersion" => "2026-07-28",
+      "io.modelcontextprotocol/clientCapabilities" => %{}
+    }
+
+    call = fn id, method, params ->
+      call_bridge(port, %{
+        "jsonrpc" => "2.0",
+        "id" => id,
+        "method" => method,
+        "params" => Map.put(params, "_meta", meta)
+      })
+    end
+
+    assert %{"result" => %{"supportedVersions" => _}} = call.(1, "server/discover", %{})
+    assert %{"result" => %{"tools" => [_ | _]}} = call.(2, "tools/list", %{})
+
+    assert %{"result" => %{"content" => [_ | _]}} =
+             call.(3, "tools/call", %{"name" => "persona_list", "arguments" => %{}})
+
+    # Never forward an unsafe method. A name can be encoded, so it must
+    # survive the HTTP mirror check intact and reach the tool lookup.
+    assert %{
+             "error" => %{
+               "code" => -32020,
+               "message" => "Missing or repeated required header: mcp-protocol-version"
+             }
+           } =
+             call.(4, "tools/list\r\nx-injected: yes", %{})
+
+    name = "unknown\r\nx-injected: yes"
+    expected = "Unknown tool: " <> name
+
+    assert %{"error" => %{"code" => -32602, "message" => ^expected}} =
+             call.(5, "tools/call", %{"name" => name})
+
+    Port.close(port)
+  end
+
+  test "the bridge still remembers the version from legacy initialize", %{url: url} do
+    port = bridge(url)
+
+    assert %{"result" => %{"protocolVersion" => "2025-06-18"}} =
+             call_bridge(port, JSON.decode!(@init))
+
+    assert %{"result" => %{"tools" => [_ | _]}} =
+             call_bridge(port, %{
+               "jsonrpc" => "2.0",
+               "id" => 2,
+               "method" => "tools/list",
+               "params" => %{}
+             })
+
+    Port.close(port)
+  end
+
   # A raw request, so Host and Origin can be set freely.
   defp raw(url, host, extra \\ []) do
     %URI{port: port} = URI.parse(url)

@@ -1,0 +1,23 @@
+{
+  "name": "gen-agent-runner",
+  "version": "0.1.0",
+  "description": "Delegate one-off tasks and reviews to Claude Code or Codex, continue work with named agents, and track or cancel jobs through gen_agent_server.",
+  "author": {
+    "name": "Josh Rotenberg"
+  },
+  "repository": "https://github.com/genagent/gen_agent_server",
+  "license": "MIT",
+  "keywords": ["agents", "subagents", "delegation", "gen_agent", "claude", "codex", "mcp"],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "GenAgent Runner",
+    "shortDescription": "Delegate tasks and reviews",
+    "longDescription": "Use Claude Code and Codex through a private or shared MCP server. Choose a persona, run independent tasks in parallel, or send follow-ups to a named agent.",
+    "developerName": "Josh Rotenberg",
+    "category": "Developer Tools",
+    "defaultPrompt": [
+      "Show me which agents and personas are available",
+      "Ask a read-only agent to review my current changes"
+    ]
+  }
+}

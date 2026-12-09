@@ -51,7 +51,8 @@ in one package with an internal boundary:
   `Backends` (registry, schema-driven conversion and validation), `Store`,
   `Usage`.
 - **Adapters** (only call the `GenAgentServer` facade): MCP server, stdio↔HTTP
-  bridge, `mix gen_agent_server.serve`, Claude Code plugin, `bin/gas`.
+  bridge, `mix gen_agent_server.serve`, Claude Code and Codex plugins
+  (`mix gen_agent_server.init`), `bin/gas`.
 
 The multi-agent control this layer should offer, and stop at: named agents,
 a job per invocation with limits and fair ordering, delegation (`run`) with

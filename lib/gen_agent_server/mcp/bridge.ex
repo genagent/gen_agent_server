@@ -5,8 +5,8 @@ defmodule GenAgentServer.MCP.Bridge do
 
   This lets one launcher serve both modes: an MCP client that only speaks
   stdio (or a plugin that wants a fixed command) can attach to a shared,
-  persistent runner. The bridge works at the JSON-RPC message level, so it is
-  independent of the protocol version the client negotiates. Requests are
+  persistent runner. The bridge carries legacy session headers or mirrors
+  stateless request metadata into HTTP headers. Requests are
   forwarded concurrently; responses are written to stdout by a single writer,
   one JSON message per line.
   """
@@ -54,8 +54,7 @@ defmodule GenAgentServer.MCP.Bridge do
   defp forward(ctx, body, msg) do
     headers =
       [{"accept", "application/json, text/event-stream"}] ++
-        header(ctx, :version, "mcp-protocol-version") ++
-        header(ctx, :session, "mcp-session-id") ++
+        protocol_headers(ctx, msg) ++
         if(ctx.token, do: [{"authorization", "Bearer " <> ctx.token}], else: [])
 
     case HTTPPost.post(ctx.url, headers, body, ctx.timeout) do
@@ -70,6 +69,46 @@ defmodule GenAgentServer.MCP.Bridge do
           "gen_agent_server bridge: #{GenAgentServer.PublicError.describe(reason)}"
         )
     end
+  end
+
+  # Stateless clients start with server/discover and never negotiate a
+  # session. The HTTP transport requires mirrors of fields in each request.
+  defp protocol_headers(_ctx, %{
+         "method" => method,
+         "params" =>
+           %{"_meta" => %{"io.modelcontextprotocol/protocolVersion" => "2026-07-28"}} = params
+       })
+       when is_binary(method) do
+    # HTTPPost writes raw headers. Leave invalid methods to the server's
+    # missing-header check instead of copying control characters to the wire.
+    if Regex.match?(~r/\A[!-~]+\z/, method) do
+      [{"mcp-protocol-version", "2026-07-28"}, {"mcp-method", method}] ++
+        name_header(method, params)
+    else
+      []
+    end
+  end
+
+  defp protocol_headers(ctx, _msg) do
+    header(ctx, :version, "mcp-protocol-version") ++ header(ctx, :session, "mcp-session-id")
+  end
+
+  defp name_header(method, params) do
+    name =
+      case method do
+        "resources/read" -> params["uri"]
+        m when m in ["tools/call", "prompts/get"] -> params["name"]
+        _ -> nil
+      end
+
+    if is_binary(name), do: [{"mcp-name", encode_name(name)}], else: []
+  end
+
+  # The bridge can be used without installing the optional server dependency.
+  if Code.ensure_loaded?(Snodo.Client.HTTP) do
+    defp encode_name(name), do: Snodo.Client.HTTP.encode_sentinel(name)
+  else
+    defp encode_name(name), do: "=?base64?" <> Base.encode64(name) <> "?="
   end
 
   # Notifications get 202/204 and no body: nothing to relay.
