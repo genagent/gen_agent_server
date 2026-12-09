@@ -22,9 +22,9 @@ agents for subagent work.
 
 ```elixir
 # mix.exs
-{:gen_agent_server, path: "..."},
-{:gen_agent_claude, "~> 0.9"},   # whichever backends you use
-{:gen_agent_codex, "~> 0.8"}
+{:gen_agent_server, github: "genagent/gen_agent_server"},
+{:gen_agent_claude, "~> 0.6"},   # whichever backends you use
+{:gen_agent_codex, "~> 0.9"}
 
 # supervision tree
 {GenAgentServer,
@@ -180,3 +180,21 @@ claude plugin install gen-agent-runner@gen-agent-server
 ```sh
 mix test      # uses a deterministic fake backend; no CLI or API calls
 ```
+
+Dependencies come from Hex. To work against a local
+[gen_agent](https://github.com/genagent/gen_agent) checkout, set
+`GEN_AGENT_PATH` (for example `GEN_AGENT_PATH=../gen_agent mix test`).
+
+`docs/LAYERING.md` describes what belongs in gen_agent, in this
+application, and in user configuration.
+
+## History
+
+Versions up to 0.6.0 were a different, Ensemble-based server with
+instances, profiles and optional extensions. Starting with 0.7.0 this
+repository holds the runner described above. The earlier code is kept on
+the `archive/ensemble-server` branch and the `ensemble-server-final` tag.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

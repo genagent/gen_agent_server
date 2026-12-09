@@ -1,7 +1,8 @@
 defmodule GenAgentServer.MixProject do
   use Mix.Project
 
-  @version "0.1.0"
+  @version "0.7.0"
+  @source_url "https://github.com/genagent/gen_agent_server"
 
   def project do
     [
@@ -13,7 +14,8 @@ defmodule GenAgentServer.MixProject do
       deps: deps(),
       description:
         "A general agent runner on GenAgent: personas, persistent agents, jobs, and an optional MCP interface.",
-      docs: [main: "readme", extras: ["README.md"]]
+      source_url: @source_url,
+      docs: [main: "readme", extras: ["README.md", "docs/LAYERING.md", "LICENSE"]]
     ]
   end
 
@@ -26,16 +28,26 @@ defmodule GenAgentServer.MixProject do
 
   defp deps do
     [
-      {:gen_agent, path: "../gen_agent"},
+      gen_agent_dep(:gen_agent, "~> 0.13.0", ""),
       {:telemetry, "~> 1.0"},
       # Backends are optional: install the ones you use.
-      {:gen_agent_claude, path: "../gen_agent/integrations/claude", optional: true},
-      {:gen_agent_codex, path: "../gen_agent/integrations/codex", optional: true},
+      gen_agent_dep(:gen_agent_claude, "~> 0.6.0", "integrations/claude", optional: true),
+      gen_agent_dep(:gen_agent_codex, "~> 0.9.0", "integrations/codex", optional: true),
       # MCP interface (stdio + HTTP) is optional.
       {:snodo, "~> 0.5.0", optional: true},
       # Process-group kill for Claude CLI turns (interrupt, watchdog, stop).
       {:forcola, "~> 0.12", optional: true},
       {:ex_doc, "~> 0.35", only: :dev, runtime: false}
     ]
+  end
+
+  # Released packages by default. Set GEN_AGENT_PATH to a gen_agent checkout
+  # (for example GEN_AGENT_PATH=../gen_agent) to develop against its sources.
+  defp gen_agent_dep(app, requirement, subdir, opts \\ []) do
+    case System.get_env("GEN_AGENT_PATH") do
+      nil -> {app, requirement, opts}
+      "" -> {app, requirement, opts}
+      root -> {app, [path: Path.join(root, subdir)] ++ opts}
+    end
   end
 end
