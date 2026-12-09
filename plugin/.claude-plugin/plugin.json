@@ -1,0 +1,7 @@
+{
+  "name": "gen-agent-runner",
+  "version": "0.1.0",
+  "description": "Run and manage other agents (Claude, Codex) from a session: one-off subagents, persistent named agents, personas with any tools/permissions, and jobs you can wait on or cancel. Backed by gen_agent_server.",
+  "author": {"name": "Josh Rotenberg"},
+  "keywords": ["agents", "subagents", "delegation", "gen_agent", "codex", "mcp"]
+}

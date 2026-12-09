@@ -1,0 +1,118 @@
+{
+  "base": {
+    "backend": "claude",
+    "options": {},
+    "backends": {
+      "claude": {
+        "model": "haiku",
+        "tools": [
+          "Read",
+          "Grep",
+          "Glob"
+        ]
+      },
+      "codex": {
+        "skip_git_repo_check": true
+      }
+    }
+  },
+  "personas": {
+    "reader": {
+      "description": "Read-only investigator: reads and searches code, answers precisely. Cheap and fast.",
+      "backend": "claude",
+      "options": {
+        "model": "haiku",
+        "tools": [
+          "Read",
+          "Grep",
+          "Glob"
+        ],
+        "system_prompt": "You investigate code by reading and searching it. Answer precisely and cite file:line. Never guess."
+      }
+    },
+    "researcher": {
+      "description": "Reads code and the web (search + fetch) to answer questions with sources.",
+      "backend": "claude",
+      "options": {
+        "model": "sonnet",
+        "tools": [
+          "Read",
+          "Grep",
+          "Glob",
+          "WebSearch",
+          "WebFetch"
+        ],
+        "allowed_tools": [
+          "Read",
+          "Grep",
+          "Glob",
+          "WebSearch",
+          "WebFetch"
+        ],
+        "system_prompt": "You research questions using the code and the web. Cite sources. Be concise."
+      }
+    },
+    "planner": {
+      "description": "Produces implementation plans in plan mode; never edits.",
+      "backend": "claude",
+      "options": {
+        "model": "sonnet",
+        "permission_mode": "plan",
+        "system_prompt": "You produce concise, concrete implementation plans with file paths and risks."
+      }
+    },
+    "coder": {
+      "description": "Edits files and runs build/test commands in its working directory (accept-edits mode, $2 cap per task).",
+      "backend": "claude",
+      "options": {
+        "model": "sonnet",
+        "tools": [
+          "Read",
+          "Grep",
+          "Glob",
+          "Edit",
+          "Write",
+          "Bash"
+        ],
+        "allowed_tools": [
+          "Read",
+          "Grep",
+          "Glob",
+          "Edit",
+          "Write",
+          "Bash(mix *)",
+          "Bash(npm *)",
+          "Bash(cargo *)",
+          "Bash(go *)",
+          "Bash(make *)",
+          "Bash(git status*)",
+          "Bash(git diff*)",
+          "Bash(git log*)",
+          "Bash(ls *)"
+        ],
+        "permission_mode": "accept_edits",
+        "max_budget_usd": 2.0,
+        "system_prompt": "You are a careful engineer. Make the requested change, verify it with the project's build/tests, and report what changed."
+      }
+    },
+    "codex-reader": {
+      "description": "Codex in a read-only sandbox, for a second opinion from a different model family.",
+      "backend": "codex",
+      "options": {
+        "sandbox": "read-only",
+        "skip_git_repo_check": true,
+        "response_text": "final_message"
+      }
+    },
+    "codex-coder": {
+      "description": "Codex with workspace-write sandbox and no approval prompts.",
+      "backend": "codex",
+      "options": {
+        "sandbox": "workspace-write",
+        "approval_policy": "never",
+        "skip_git_repo_check": true,
+        "response_text": "final_message"
+      }
+    }
+  }
+}

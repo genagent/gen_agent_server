@@ -13,7 +13,10 @@ defmodule GenAgentServerTest do
 
   defp boot(path, extra \\ []) do
     opts =
-      [store: {GenAgentServer.Store.File, path: path}, backends: @backends, base: @base] ++ extra
+      Keyword.merge(
+        [store: {GenAgentServer.Store.File, path: path}, backends: @backends, base: @base],
+        extra
+      )
 
     start_supervised!({GenAgentServer, opts}, restart: :temporary)
   end
@@ -63,6 +66,29 @@ defmodule GenAgentServerTest do
       refute Map.has_key?(eff, "mode")
       assert {:ok, job} = GenAgentServer.ask("a", "hi")
       assert text(job) =~ "[P] hi"
+    end
+
+    test "per-backend base defaults apply only to that backend", %{path: path} do
+      backends =
+        Map.put(@backends, "fake2", %{module: GenAgentServer.FakeBackend, atom_values: ["mode"]})
+
+      boot(path,
+        backends: backends,
+        base: %{
+          "backend" => "fake",
+          "options" => %{"persona_tag" => "common"},
+          "backends" => %{"fake" => %{"mode" => "loud"}}
+        }
+      )
+
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, _} = GenAgentServer.start_agent("b", backend: "fake2")
+
+      assert {:ok, %{"effective_options" => %{"mode" => "loud", "persona_tag" => "common"}}} =
+               GenAgentServer.get_agent("a")
+
+      assert {:ok, %{"effective_options" => eff}} = GenAgentServer.get_agent("b")
+      assert eff == %{"persona_tag" => "common"}
     end
 
     test "in-use personas cannot be deleted", %{path: path} do

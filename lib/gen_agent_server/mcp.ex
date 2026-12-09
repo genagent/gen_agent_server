@@ -1,0 +1,441 @@
+if Code.ensure_loaded?(Snodo.Server) do
+  defmodule GenAgentServer.MCP do
+    @moduledoc """
+    MCP tools over the `GenAgentServer` API (requires the optional `:snodo` dependency).
+
+    Serve it with `serve_stdio/1`, add `http_child_spec/1` to a supervision tree,
+    or run `mix gen_agent_server.serve`. Tools address the instance set with
+    `put_instance/1` (default `GenAgentServer`).
+    """
+    use Snodo.Server,
+      name: "gen-agent-server",
+      version: "0.1.0",
+      protocols: [
+        Snodo.Protocol.V2026_07_28,
+        Snodo.Protocol.V2025_11_25,
+        Snodo.Protocol.V2025_06_18
+      ]
+
+    @max_wait 600
+    @request_timeout (@max_wait + 60) * 1000
+
+    def request_timeout, do: @request_timeout
+    def put_instance(name), do: :persistent_term.put({__MODULE__, :instance}, name)
+    def instance, do: :persistent_term.get({__MODULE__, :instance}, GenAgentServer)
+
+    @doc "Serve over stdin/stdout until EOF. Logs must not go to stdout."
+    def serve_stdio(opts \\ []) do
+      Snodo.Transport.Stdio.serve(
+        runtime(),
+        Keyword.put_new(opts, :request_timeout, @request_timeout)
+      )
+    end
+
+    @doc "Child spec for the Streamable HTTP listener. Loopback by default; pass `token:` to require a bearer token."
+    def http_child_spec(opts) do
+      gate =
+        if t = opts[:token],
+          do: [request_gate: {GenAgentServer.MCP.BearerGate, token: t}],
+          else: []
+
+      {Snodo.Transport.StreamableHTTP.Server,
+       [
+         runtime: runtime(),
+         ip: Keyword.get(opts, :ip, {127, 0, 0, 1}),
+         port: Keyword.get(opts, :port, 4790),
+         request_timeout: @request_timeout
+       ] ++ gate}
+    end
+
+    # ------------------------------------------------------------- discovery
+    tool "backends_list",
+      description:
+        "Available agent backends (e.g. claude, codex) and how persona/agent options layer." do
+      @impl true
+      def call(_args, _ctx) do
+        {:ok,
+         %{
+           "backends" => GenAgentServer.backends(server: GenAgentServer.MCP.instance()),
+           "layering" => GenAgentServer.MCP.References.layering()
+         }}
+      end
+    end
+
+    tool "options_reference",
+      description:
+        "Every option a persona or agent can set for a backend: model, tools, permissions, sandbox, dirs, MCP servers, budget, ..." do
+      argument("backend", :string,
+        required: true,
+        description: "Backend name from backends_list."
+      )
+
+      @impl true
+      def call(%{"backend" => b}, _ctx),
+        do: {:ok, %{"backend" => b, "options" => GenAgentServer.MCP.References.get(b)}}
+    end
+
+    # -------------------------------------------------------------- personas
+    tool "persona_list",
+      description: "Saved personas: reusable agent definitions (backend + options)." do
+      @impl true
+      def call(_args, _ctx) do
+        personas = GenAgentServer.list_personas(server: GenAgentServer.MCP.instance())
+
+        {:ok,
+         %{
+           "personas" =>
+             for(
+               {n, p} <- Enum.sort(personas),
+               do: %{"name" => n, "backend" => p["backend"], "description" => p["description"]}
+             )
+         }}
+      end
+    end
+
+    tool "persona_get", description: "A persona's full definition." do
+      argument("persona", :string, required: true)
+      @impl true
+      def call(%{"persona" => p}, _ctx),
+        do:
+          GenAgentServer.MCP.Helpers.reply(
+            GenAgentServer.get_persona(p, server: GenAgentServer.MCP.instance()),
+            &%{"name" => p, "persona" => &1}
+          )
+    end
+
+    tool "persona_put",
+      description:
+        "Create or replace a persona. Options are validated by the backend before saving; see options_reference. Running agents pick up changes via agent_update." do
+      argument("persona", :string,
+        required: true,
+        description: "Name: lowercase letters, digits, - and _."
+      )
+
+      argument("description", :string,
+        description: "What this persona is for (shown to agents choosing one)."
+      )
+
+      argument("backend", :string, description: "claude, codex, ... (default: the base backend).")
+
+      argument(
+        "options",
+        %{
+          "type" => "object",
+          "additionalProperties" => true,
+          "description" => "Backend options."
+        }, required: true)
+
+      @impl true
+      def call(%{"persona" => p} = a, _ctx),
+        do:
+          GenAgentServer.MCP.Helpers.reply(
+            GenAgentServer.put_persona(p, Map.take(a, ["description", "backend", "options"]),
+              server: GenAgentServer.MCP.instance()
+            )
+          )
+    end
+
+    tool "persona_delete", description: "Delete a persona no agent uses." do
+      argument("persona", :string, required: true)
+      @impl true
+      def call(%{"persona" => p}, _ctx),
+        do:
+          GenAgentServer.MCP.Helpers.reply(
+            GenAgentServer.delete_persona(p, server: GenAgentServer.MCP.instance())
+          )
+    end
+
+    # ---------------------------------------------------------------- agents
+    tool "agent_list",
+      description: "Persistent and ephemeral agents: persona, backend, state, queue, turns." do
+      @impl true
+      def call(_args, _ctx),
+        do:
+          {:ok, %{"agents" => GenAgentServer.list_agents(server: GenAgentServer.MCP.instance())}}
+    end
+
+    tool "agent_get",
+      description: "An agent's persona, overrides, effective options, and session id." do
+      argument("agent", :string, required: true)
+      @impl true
+      def call(%{"agent" => n}, _ctx),
+        do:
+          GenAgentServer.MCP.Helpers.reply(
+            GenAgentServer.get_agent(n, server: GenAgentServer.MCP.instance())
+          )
+    end
+
+    tool "agent_start",
+      description:
+        "Create a persistent, named agent from a persona and/or inline options. It keeps its conversation across calls (and server restarts when the server persists state)." do
+      argument("agent", :string, required: true, description: "New agent name.")
+      argument("persona", :string, description: "Persona to base it on.")
+      argument("backend", :string, description: "Override the persona's backend.")
+
+      argument("options", %{
+        "type" => "object",
+        "additionalProperties" => true,
+        "description" => "Option overrides; null unsets."
+      })
+
+      @impl true
+      def call(%{"agent" => n} = a, _ctx) do
+        GenAgentServer.MCP.Helpers.reply(
+          GenAgentServer.start_agent(n,
+            persona: a["persona"],
+            backend: a["backend"],
+            options: a["options"] || %{},
+            server: GenAgentServer.MCP.instance()
+          ),
+          &%{"agent" => &1}
+        )
+      end
+    end
+
+    tool "agent_update",
+      description:
+        "Change an agent's persona, backend, or options and restart it. Keeps its conversation unless reset_session (or the backend changes)." do
+      argument("agent", :string, required: true)
+      argument("persona", :string)
+      argument("backend", :string)
+
+      argument("options", %{
+        "type" => "object",
+        "additionalProperties" => true,
+        "description" => "Merged into existing overrides; null unsets."
+      })
+
+      argument("replace_options", :boolean,
+        description: "Replace all overrides instead of merging."
+      )
+
+      argument("reset_session", :boolean, description: "Start a fresh conversation.")
+      argument("force", :boolean, description: "Interrupt an in-flight turn if busy.")
+      @impl true
+      def call(%{"agent" => n} = a, _ctx),
+        do:
+          GenAgentServer.MCP.Helpers.reply(
+            GenAgentServer.update_agent(n, Map.delete(a, "agent"),
+              server: GenAgentServer.MCP.instance()
+            )
+          )
+    end
+
+    tool "agent_stop", description: "Stop and delete an agent." do
+      argument("agent", :string, required: true)
+      @impl true
+      def call(%{"agent" => n}, _ctx),
+        do:
+          GenAgentServer.MCP.Helpers.reply(
+            GenAgentServer.stop_agent(n, server: GenAgentServer.MCP.instance())
+          )
+    end
+
+    tool "agent_notify",
+      description: "Push an external event into an agent; it reacts with a turn of its own." do
+      argument("agent", :string, required: true)
+      argument("event", :string, required: true)
+      @impl true
+      def call(%{"agent" => n, "event" => e}, _ctx),
+        do:
+          GenAgentServer.MCP.Helpers.reply(
+            GenAgentServer.notify(n, e, server: GenAgentServer.MCP.instance())
+          )
+    end
+
+    # ------------------------------------------------------------------ jobs
+    tool "run",
+      description:
+        "Run a one-off subagent: start a throwaway agent from a persona and/or options, give it the task, dispose of it when done. Waits up to wait_seconds (default 120); if not finished, returns the job to poll with job_wait. Call several times to run subagents in parallel (wait_seconds 0), then job_wait each." do
+      argument("prompt", :string,
+        required: true,
+        description: "The complete task. The subagent has no other context."
+      )
+
+      argument("persona", :string, description: "Persona to use (see persona_list).")
+      argument("backend", :string)
+
+      argument("options", %{
+        "type" => "object",
+        "additionalProperties" => true,
+        "description" => "Option overrides, e.g. {\"working_dir\": \"/repo\"}."
+      })
+
+      argument("wait_seconds", :integer, minimum: 0, maximum: 600)
+      argument("label", :string, description: "Short label to recognize the job later.")
+      @impl true
+      def call(%{"prompt" => p} = a, _ctx) do
+        inst = GenAgentServer.MCP.instance()
+
+        res =
+          GenAgentServer.run(p,
+            persona: a["persona"],
+            backend: a["backend"],
+            options: a["options"] || %{},
+            label: a["label"],
+            server: inst
+          )
+
+        GenAgentServer.MCP.Helpers.wait_job(res, Map.get(a, "wait_seconds", 120), inst)
+      end
+    end
+
+    tool "submit",
+      description:
+        "Send a prompt to a persistent agent. Waits up to wait_seconds (default 0 = return the job immediately)." do
+      argument("agent", :string, required: true)
+      argument("prompt", :string, required: true)
+      argument("wait_seconds", :integer, minimum: 0, maximum: 600)
+      argument("label", :string)
+      @impl true
+      def call(%{"agent" => n, "prompt" => p} = a, _ctx) do
+        inst = GenAgentServer.MCP.instance()
+
+        GenAgentServer.MCP.Helpers.wait_job(
+          GenAgentServer.submit(n, p, label: a["label"], server: inst),
+          Map.get(a, "wait_seconds", 0),
+          inst
+        )
+      end
+    end
+
+    tool "job_wait",
+      description:
+        "Wait up to wait_seconds (default 60) for a job to finish; returns it either way. Reading never consumes the result." do
+      argument("job_id", :string, required: true)
+      argument("wait_seconds", :integer, minimum: 0, maximum: 600)
+      @impl true
+      def call(%{"job_id" => id} = a, _ctx),
+        do:
+          GenAgentServer.MCP.Helpers.wait_job(
+            {:ok, id},
+            Map.get(a, "wait_seconds", 60),
+            GenAgentServer.MCP.instance()
+          )
+    end
+
+    tool "job_get",
+      description:
+        "Read a job: status, progress (events, tool calls, last activity), result, error." do
+      argument("job_id", :string, required: true)
+      @impl true
+      def call(%{"job_id" => id}, _ctx),
+        do:
+          GenAgentServer.MCP.Helpers.reply(
+            GenAgentServer.get_job(id, server: GenAgentServer.MCP.instance()),
+            &%{"job" => &1}
+          )
+    end
+
+    tool "job_list", description: "Recent jobs, newest first." do
+      argument("agent", :string)
+
+      argument("status", :string,
+        enum: ["queued", "running", "completed", "failed", "cancelled", "interrupted"]
+      )
+
+      argument("limit", :integer, minimum: 1, maximum: 200)
+      @impl true
+      def call(a, _ctx) do
+        jobs =
+          GenAgentServer.list_jobs(
+            agent: a["agent"],
+            status: a["status"],
+            limit: a["limit"] || 20,
+            server: GenAgentServer.MCP.instance()
+          )
+
+        {:ok, %{"jobs" => Enum.map(jobs, &GenAgentServer.MCP.Helpers.brief/1)}}
+      end
+    end
+
+    tool "job_cancel", description: "Cancel a queued job or interrupt a running one." do
+      argument("job_id", :string, required: true)
+      @impl true
+      def call(%{"job_id" => id}, _ctx),
+        do:
+          GenAgentServer.MCP.Helpers.reply(
+            GenAgentServer.cancel(id, server: GenAgentServer.MCP.instance()),
+            &%{"job" => &1}
+          )
+    end
+  end
+
+  defmodule GenAgentServer.MCP.Helpers do
+    @moduledoc false
+    alias Snodo.Result
+
+    def reply(result, shape \\ & &1)
+    def reply(:ok, _shape), do: {:ok, %{"ok" => true}}
+    def reply({:ok, value}, shape), do: {:ok, Map.put(to_map(shape.(value)), "ok", true)}
+    def reply({:error, reason}, _shape), do: {:ok, Result.error(describe(reason))}
+
+    def wait_job({:ok, id}, seconds, inst) do
+      seconds = seconds |> max(0) |> min(600)
+
+      result =
+        if seconds > 0,
+          do: GenAgentServer.await(id, seconds * 1000, server: inst),
+          else: GenAgentServer.get_job(id, server: inst)
+
+      reply(result, &%{"job" => &1})
+    end
+
+    def wait_job(error, _seconds, _inst), do: reply(error)
+
+    def brief(job),
+      do:
+        Map.take(job, [
+          "id",
+          "agent",
+          "status",
+          "label",
+          "prompt",
+          "submitted_at",
+          "finished_at",
+          "progress"
+        ])
+
+    defp to_map(m) when is_map(m), do: m
+    defp to_map(v), do: %{"value" => v}
+
+    defp describe({:unknown_option, k}),
+      do: "unknown option #{inspect(k)} for this backend (see options_reference)"
+
+    defp describe({:invalid_option, k, v}),
+      do: "invalid value #{inspect(v)} for option #{k} (see options_reference)"
+
+    defp describe({:reserved_option, k}),
+      do: "option #{inspect(k)} is managed by the server and cannot be set"
+
+    defp describe({:unknown_backend, b, known}),
+      do: "unknown backend #{inspect(b)}; available: #{Enum.join(known, ", ")}"
+
+    defp describe(reason), do: inspect(reason)
+  end
+
+  defmodule GenAgentServer.MCP.BearerGate do
+    @moduledoc "Snodo request gate requiring `Authorization: Bearer <token>`."
+    @behaviour Snodo.Transport.StreamableHTTP.RequestGate
+    alias Snodo.Transport.StreamableHTTP.Response
+
+    @impl true
+    def init(opts, _ctx), do: Keyword.fetch!(opts, :token)
+
+    @impl true
+    def check(request, token) do
+      presented =
+        Enum.find_value(request.headers, fn {k, v} ->
+          String.downcase(k) == "authorization" && v
+        end)
+
+      with "Bearer " <> given <- presented || "",
+           true <- byte_size(given) == byte_size(token) and :crypto.hash_equals(given, token) do
+        {:ok, %{subject: "gen-agent-server-client"}}
+      else
+        _ ->
+          {:response, %Response{status: 401, headers: [{"www-authenticate", "Bearer"}], body: ""}}
+      end
+    end
+  end
+end

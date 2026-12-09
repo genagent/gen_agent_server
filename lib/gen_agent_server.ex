@@ -19,7 +19,9 @@ defmodule GenAgentServer do
       children = [
         {GenAgentServer,
          store: {GenAgentServer.Store.File, path: "priv/agents.json"},
-         base: %{"backend" => "claude", "options" => %{"model" => "haiku"}},
+         base: %{"backend" => "claude",
+                 "options" => %{"working_dir" => "/srv/repo"},
+                 "backends" => %{"claude" => %{"model" => "haiku"}, "codex" => %{"sandbox" => "read-only"}}},
          personas: %{"reader" => %{"options" => %{"tools" => ["Read", "Grep"]}}}}
       ]
 
@@ -41,7 +43,9 @@ defmodule GenAgentServer do
       `server:` to address a non-default instance.
     * `:store` — `{module, opts}` implementing `GenAgentServer.Store`
       (default `GenAgentServer.Store.Memory`).
-    * `:base` — base layer under every persona: `%{"backend" => ..., "options" => %{...}}`.
+    * `:base` — base layer under every persona: `"backend"` (default backend),
+      `"options"` (backend-neutral, e.g. `working_dir`) and `"backends"`
+      (per-backend defaults, e.g. `%{"claude" => %{"model" => "haiku"}}`).
     * `:personas`, `:agents` — seeds; saved state wins on conflict.
     * `:backends` — extra or replacement backends, see `GenAgentServer.Backends`.
     * `:max_agents` (32), `:job_ttl_ms` (1h), `:max_jobs` (1000).

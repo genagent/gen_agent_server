@@ -1,0 +1,14 @@
+{
+  "name": "gen-agent-server",
+  "owner": {
+    "name": "Josh Rotenberg"
+  },
+  "plugins": [
+    {
+      "name": "gen-agent-runner",
+      "source": "./plugin",
+      "description": "Run and manage other agents (Claude, Codex) from a Claude Code session."
+    }
+  ],
+  "description": "gen_agent_server: an agent runner for Claude Code sessions (subagents, personas, jobs) on GenAgent."
+}

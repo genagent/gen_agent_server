@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "agents": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/gen-agent-server",
+      "args": []
+    }
+  }
+}

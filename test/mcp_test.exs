@@ -1,0 +1,88 @@
+defmodule GenAgentServer.MCPTest do
+  use ExUnit.Case, async: false
+
+  setup do
+    for {n, _} <- GenAgent.list(), do: GenAgent.stop(n)
+
+    start_supervised!(
+      {GenAgentServer,
+       backends: %{"fake" => %{module: GenAgentServer.FakeBackend, atom_values: ["mode"]}},
+       base: %{"backend" => "fake", "options" => %{}},
+       personas: %{"tagger" => %{"description" => "tags", "options" => %{"persona_tag" => "T"}}}}
+    )
+
+    {:ok, client} = Snodo.Client.direct(GenAgentServer.MCP.runtime())
+    {:ok, c: client}
+  end
+
+  defp call(c, tool, args) do
+    {:ok, r} = Snodo.Client.call_tool(c, tool, args, timeout: 30_000)
+    {r["isError"], r["structuredContent"] || hd(r["content"])["text"]}
+  end
+
+  test "tool catalog", %{c: c} do
+    {:ok, tools} = Snodo.Client.list_tools(c)
+    names = Enum.map(tools, & &1["name"]) |> Enum.sort()
+
+    assert names ==
+             ~w(agent_get agent_list agent_notify agent_start agent_stop agent_update backends_list
+                       job_cancel job_get job_list job_wait options_reference persona_delete persona_get
+                       persona_list persona_put run submit)
+  end
+
+  test "run waits for the subagent and returns its result", %{c: c} do
+    assert {false, %{"job" => %{"status" => "completed", "result" => %{"text" => text}}}} =
+             call(c, "run", %{"prompt" => "hello", "persona" => "tagger", "wait_seconds" => 5})
+
+    assert text =~ "[T] hello"
+  end
+
+  test "run without waiting, then job_wait", %{c: c} do
+    {false, %{"job" => %{"id" => id, "status" => st}}} =
+      call(c, "run", %{"prompt" => "slow:200", "wait_seconds" => 0})
+
+    assert st in ["queued", "running"]
+
+    assert {false, %{"job" => %{"status" => "completed"}}} =
+             call(c, "job_wait", %{"job_id" => id, "wait_seconds" => 5})
+
+    assert {false, %{"jobs" => [%{"id" => ^id}]}} = call(c, "job_list", %{})
+  end
+
+  test "persona and agent lifecycle with readable errors", %{c: c} do
+    assert {true, msg} = call(c, "persona_put", %{"persona" => "x", "options" => %{"nope" => 1}})
+    assert msg =~ "unknown option \"nope\""
+
+    assert {true, msg} =
+             call(c, "persona_put", %{"persona" => "x", "backend" => "zzz", "options" => %{}})
+
+    assert msg =~ "unknown backend" and msg =~ "fake"
+
+    assert {false, _} =
+             call(c, "persona_put", %{"persona" => "loud", "options" => %{"mode" => "loud"}})
+
+    assert {false, %{"agent" => "a"}} =
+             call(c, "agent_start", %{"agent" => "a", "persona" => "loud"})
+
+    assert {false, %{"job" => %{"result" => %{"text" => "[NONE] HI" <> _}}}} =
+             call(c, "submit", %{"agent" => "a", "prompt" => "hi", "wait_seconds" => 5})
+
+    assert {false, %{"effective_options" => eff}} =
+             call(c, "agent_update", %{"agent" => "a", "options" => %{"mode" => nil}})
+
+    refute Map.has_key?(eff, "mode")
+
+    assert {false, %{"agents" => [%{"name" => "a", "has_session" => true}]}} =
+             call(c, "agent_list", %{})
+
+    assert {false, _} = call(c, "agent_stop", %{"agent" => "a"})
+    assert {true, msg} = call(c, "submit", %{"agent" => "a", "prompt" => "hi"})
+    assert msg =~ "unknown_agent"
+  end
+
+  # snodo's basic validator does not enforce "maximum"; the server clamps waits to 600s.
+  test "out-of-range waits are clamped, not honoured", %{c: c} do
+    assert {false, %{"job" => %{"status" => "completed"}}} =
+             call(c, "run", %{"prompt" => "slow:100", "wait_seconds" => 999_999})
+  end
+end

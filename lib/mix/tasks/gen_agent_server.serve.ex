@@ -1,0 +1,174 @@
+defmodule Mix.Tasks.GenAgentServer.Serve do
+  @shortdoc "Run the agent runner as an MCP server (stdio or HTTP)"
+  @moduledoc """
+  Runs `GenAgentServer` with its MCP tools.
+
+      mix gen_agent_server.serve                 # stdio, in-memory state (one runner per client)
+      mix gen_agent_server.serve --http          # HTTP on 127.0.0.1:4790, persistent state, bearer token
+      mix gen_agent_server.serve --connect URL   # stdio bridge to a running HTTP server
+
+  ## Options
+
+    * `--stdio` / `--http` — transport (default stdio).
+    * `--port N`, `--host IP` — HTTP listener (default 127.0.0.1:4790). Binding
+      beyond loopback is refused unless `--allow-remote` is given.
+    * `--state PATH` — persist personas/agents to a JSON file. Default for
+      `--http`: `~/.local/share/gen_agent_server/state.json`; stdio is in-memory
+      unless given.
+    * `--config PATH` — JSON with `base`, `personas`, `agents` (defaults to the
+      bundled `priv/default_config.json`).
+    * `--workdir PATH` — base working directory for agents (default
+      `$GEN_AGENT_SERVER_WORKDIR` or the current directory).
+    * `--token-file PATH` — bearer token for HTTP (served and bridged). Default
+      `~/.config/gen_agent_server/token`, created with mode 0600 when serving.
+    * `--no-token` — serve HTTP without authentication (loopback only).
+    * `--connect URL` — bridge stdio to an HTTP server instead of running one.
+
+  Environment fallbacks: `GEN_AGENT_SERVER_URL` (as --connect),
+  `GEN_AGENT_SERVER_STATE`, `GEN_AGENT_SERVER_CONFIG`, `GEN_AGENT_SERVER_TOKEN_FILE`,
+  `GEN_AGENT_SERVER_WORKDIR`.
+  """
+  use Mix.Task
+
+  @switches [
+    stdio: :boolean,
+    http: :boolean,
+    port: :integer,
+    host: :string,
+    state: :string,
+    config: :string,
+    workdir: :string,
+    token_file: :string,
+    no_token: :boolean,
+    connect: :string,
+    allow_remote: :boolean
+  ]
+
+  @impl true
+  def run(argv) do
+    {opts, _rest} = OptionParser.parse!(argv, strict: @switches)
+    connect = opts[:connect] || env("GEN_AGENT_SERVER_URL")
+
+    mode =
+      cond do
+        connect -> :bridge
+        opts[:http] -> :http
+        true -> :stdio
+      end
+
+    # stdout is the MCP wire in stdio modes: keep Mix and Logger off it.
+    if mode in [:stdio, :bridge] do
+      Mix.shell(Mix.Shell.Quiet)
+      :logger.update_handler_config(:default, :config, %{type: :standard_error})
+    end
+
+    Mix.Task.run("app.start")
+
+    if mode in [:stdio, :bridge],
+      do: :logger.update_handler_config(:default, :config, %{type: :standard_error})
+
+    case mode do
+      :bridge ->
+        GenAgentServer.MCP.Bridge.run(connect, read_token(token_file(opts), false))
+
+      :stdio ->
+        start_runner(opts, opts[:state] || env("GEN_AGENT_SERVER_STATE"))
+        GenAgentServer.MCP.serve_stdio()
+
+      :http ->
+        serve_http(opts)
+    end
+  end
+
+  defp serve_http(opts) do
+    state =
+      opts[:state] || env("GEN_AGENT_SERVER_STATE") ||
+        Path.expand("~/.local/share/gen_agent_server/state.json")
+
+    start_runner(opts, state)
+    ip = parse_ip(opts[:host] || "127.0.0.1")
+
+    if not loopback?(ip) and not opts[:allow_remote],
+      do:
+        Mix.raise(
+          "refusing to bind #{opts[:host]}: agents can be granted shell access. Pass --allow-remote behind TLS if you mean it."
+        )
+
+    token = if opts[:no_token], do: nil, else: read_token(token_file(opts), true)
+    port = opts[:port] || 4790
+    {mod, args} = GenAgentServer.MCP.http_child_spec(ip: ip, port: port, token: token)
+    {:ok, _} = Supervisor.start_link([{mod, args}], strategy: :one_for_one)
+
+    Mix.shell().info(
+      "gen_agent_server: MCP on http://#{opts[:host] || "127.0.0.1"}:#{port}/mcp " <>
+        "(state #{state}, auth #{if token, do: "bearer token", else: "none"})"
+    )
+
+    Process.sleep(:infinity)
+  end
+
+  defp start_runner(opts, state_path) do
+    config = load_config(opts[:config] || env("GEN_AGENT_SERVER_CONFIG"))
+    workdir = Path.expand(opts[:workdir] || env("GEN_AGENT_SERVER_WORKDIR") || File.cwd!())
+
+    base =
+      update_in(
+        config["base"] || %{},
+        ["options"],
+        &Map.put_new(&1 || %{}, "working_dir", workdir)
+      )
+
+    store =
+      if state_path,
+        do: {GenAgentServer.Store.File, path: state_path},
+        else: {GenAgentServer.Store.Memory, []}
+
+    {:ok, _} =
+      GenAgentServer.start_link(
+        store: store,
+        base: base,
+        personas: config["personas"] || %{},
+        agents: config["agents"] || %{}
+      )
+  end
+
+  defp load_config(nil),
+    do: load_config(Application.app_dir(:gen_agent_server, "priv/default_config.json"))
+
+  defp load_config(path), do: path |> File.read!() |> JSON.decode!()
+
+  defp token_file(opts),
+    do:
+      Path.expand(
+        opts[:token_file] || env("GEN_AGENT_SERVER_TOKEN_FILE") ||
+          "~/.config/gen_agent_server/token"
+      )
+
+  defp read_token(path, create?) do
+    case File.read(path) do
+      {:ok, t} ->
+        String.trim(t)
+
+      {:error, :enoent} when create? ->
+        t = :crypto.strong_rand_bytes(32) |> Base.url_encode64(padding: false)
+        File.mkdir_p!(Path.dirname(path))
+        File.write!(path, t)
+        File.chmod!(path, 0o600)
+        t
+
+      {:error, _} ->
+        nil
+    end
+  end
+
+  defp parse_ip(host) do
+    {:ok, ip} = :inet.parse_address(String.to_charlist(host))
+    ip
+  end
+
+  defp loopback?({127, _, _, _}), do: true
+  defp loopback?({0, 0, 0, 0, 0, 0, 0, 1}), do: true
+  defp loopback?(_), do: false
+
+  defp env(k), do: System.get_env(k)
+end
