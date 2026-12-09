@@ -31,23 +31,44 @@ if Code.ensure_loaded?(Snodo.Server) do
       )
     end
 
-    @doc "Child spec for the Streamable HTTP listener. Loopback by default; pass `token:` to require a bearer token."
+    @doc """
+    Child spec for the Streamable HTTP listener. Loopback by default.
+
+    Options: `token:` requires a bearer token (the admin token),
+    `runner_token:` adds the restricted runner token, `allowed_origins:` lists
+    the `Origin` values accepted (none by default; requests without an
+    `Origin` header are fine). Requests whose `Host` is not the bound address
+    or `localhost` with the bound port are refused (DNS rebinding). Port 0
+    accepts any port in `Host`.
+    """
     def http_child_spec(opts) do
+      ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
+      port = Keyword.get(opts, :port, 4790)
+
       gate =
-        if t = opts[:token],
-          do: [
-            request_gate:
-              {GenAgentServer.MCP.BearerGate, token: t, runner_token: opts[:runner_token]}
-          ],
-          else: []
+        {GenAgentServer.MCP.RequestGate,
+         token: opts[:token],
+         runner_token: opts[:runner_token],
+         ip: ip,
+         port: port,
+         allowed_origins: Keyword.get(opts, :allowed_origins, [])}
+
+      # Snodo checks Origin again (by default it accepts any local origin);
+      # allow only the hosts of the explicitly allowed origins.
+      origin_hosts =
+        for o <- Keyword.get(opts, :allowed_origins, []),
+            %URI{host: h, port: p} when is_binary(h) <- [URI.parse(o)],
+            do: "#{h}:#{p}"
 
       {Snodo.Transport.StreamableHTTP.Server,
        [
          runtime: runtime(),
-         ip: Keyword.get(opts, :ip, {127, 0, 0, 1}),
-         port: Keyword.get(opts, :port, 4790),
-         request_timeout: @request_timeout
-       ] ++ gate}
+         ip: ip,
+         port: port,
+         request_timeout: @request_timeout,
+         request_gate: gate,
+         allowed_origin_hosts: origin_hosts
+       ]}
     end
 
     # ------------------------------------------------------------- discovery
@@ -561,23 +582,77 @@ if Code.ensure_loaded?(Snodo.Server) do
     defp describe(reason), do: PublicError.describe(reason)
   end
 
-  defmodule GenAgentServer.MCP.BearerGate do
-    @moduledoc "Snodo request gate requiring `Authorization: Bearer <token>`."
+  defmodule GenAgentServer.MCP.RequestGate do
+    @moduledoc """
+    Snodo request gate for the HTTP listener, in this order:
+
+      1. `Host` must be the bound address or `localhost`, with the bound port
+         (DNS rebinding protection). Port 0 accepts any port. Otherwise 403.
+      2. An `Origin` header must be listed in `:allowed_origins`. A request
+         without one (CLI clients) passes. Otherwise 403.
+      3. With a `:token`, `Authorization: Bearer <token>` is required (admin);
+         the optional `:runner_token` grants the restricted `:runner` role.
+         Without a token the request is admin (loopback, `--no-token`).
+    """
     @behaviour Snodo.Transport.StreamableHTTP.RequestGate
     alias Snodo.Transport.StreamableHTTP.Response
 
     @impl true
-    def init(opts, _ctx), do: {Keyword.fetch!(opts, :token), opts[:runner_token]}
+    def init(opts, _ctx) do
+      ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
+      host = ip |> :inet.ntoa() |> to_string()
+      host = if String.contains?(host, ":"), do: "[" <> host <> "]", else: host
+
+      %{
+        token: opts[:token],
+        runner_token: opts[:runner_token],
+        hosts: Enum.uniq([String.downcase(host), "localhost"]),
+        port: Keyword.get(opts, :port, 0),
+        origins: opts |> Keyword.get(:allowed_origins, []) |> Enum.map(&normalize_origin/1)
+      }
+    end
+
+    @impl true
+    def check(request, state) do
+      with :ok <- check_host(header(request, "host"), state),
+           :ok <- check_origin(header(request, "origin"), state) do
+        authenticate(header(request, "authorization"), state)
+      else
+        :forbidden -> {:response, %Response{status: 403, headers: [], body: ""}}
+      end
+    end
+
+    defp header(request, name),
+      do: Enum.find_value(request.headers, fn {k, v} -> String.downcase(k) == name && v end)
+
+    defp check_host(nil, _state), do: :forbidden
+
+    defp check_host(host, %{hosts: hosts, port: port}) do
+      {name, given_port} =
+        case Regex.run(~r/^(\[[^\]]*\]|[^:]*)(?::(\d+))?$/, String.trim(host)) do
+          [_, name] -> {name, nil}
+          [_, name, p] -> {name, String.to_integer(p)}
+          _ -> {nil, nil}
+        end
+
+      if (name && String.downcase(name) in hosts) and (port == 0 or given_port == port),
+        do: :ok,
+        else: :forbidden
+    end
+
+    defp check_origin(nil, _state), do: :ok
+
+    defp check_origin(origin, %{origins: origins}),
+      do: if(normalize_origin(origin) in origins, do: :ok, else: :forbidden)
+
+    defp normalize_origin(origin), do: origin |> String.trim() |> String.downcase()
 
     # The admin token grants everything; the optional runner token grants the
     # restricted `:runner` role (see `GenAgentServer.MCP.Helpers.runner?/1`).
-    @impl true
-    def check(request, {token, runner_token}) do
-      presented =
-        Enum.find_value(request.headers, fn {k, v} ->
-          String.downcase(k) == "authorization" && v
-        end)
+    defp authenticate(_presented, %{token: nil}),
+      do: {:ok, %{subject: "gen-agent-server-client", role: :admin}}
 
+    defp authenticate(presented, %{token: token, runner_token: runner_token}) do
       case presented do
         "Bearer " <> given ->
           cond do

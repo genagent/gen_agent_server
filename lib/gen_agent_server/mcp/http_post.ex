@@ -18,7 +18,7 @@ defmodule GenAgentServer.MCP.HTTPPost do
       path,
       " HTTP/1.1\r\n",
       "host: ",
-      uri.host,
+      if(String.contains?(uri.host, ":"), do: ["[", uri.host, "]"], else: uri.host),
       ":",
       Integer.to_string(port),
       "\r\n",

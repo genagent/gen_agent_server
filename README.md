@@ -201,6 +201,17 @@ token file is `~/.config/gen_agent_server/token`, created with mode 0600.
 Binding to anything else is refused without `--allow-remote`, because
 personas can grant agents shell access. See `mix help gen_agent_server.serve`.
 
+### Host and Origin checks
+
+The HTTP listener refuses (403) a request whose `Host` header is not the
+bound address or `localhost` with the bound port, which stops DNS-rebinding
+pages from reaching a loopback server. It also refuses any request carrying an
+`Origin` header unless that origin was allowed with `--allowed-origin ORIGIN`
+(repeatable, none by default, compared exactly including scheme and port).
+CLI clients and the bridge send no `Origin` and are unaffected. The checks run
+before authentication, also with `--no-token`. A non-loopback bind
+(`--allow-remote`) must therefore be reached through its bound IP.
+
 ### Admin and runner tokens
 
 The bearer token (`--token-file`) is the admin token. Add a second, restricted

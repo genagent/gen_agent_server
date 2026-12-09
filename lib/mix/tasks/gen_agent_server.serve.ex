@@ -31,6 +31,13 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
       `--token-file` (or `GEN_AGENT_SERVER_TOKEN_FILE`) of the bridge at the
       runner token file. Tokens readable by the same OS user are not a hard
       boundary. stdio mode is always admin.
+    * `--allowed-origin ORIGIN` — accept browser requests from ORIGIN (for
+      example `http://localhost:3000`; repeatable, none by default). Requests
+      with any other `Origin` header get 403. Requests without an `Origin`
+      header (CLI clients, the bridge) are unaffected. Independently, HTTP
+      requests whose `Host` is not the bound address or `localhost` with the
+      bound port are refused (DNS rebinding), so reach a non-loopback bind
+      through its bound IP.
     * `--no-token` — serve HTTP without authentication (loopback only).
     * `--scrub-env NAME` — also remove NAME from every agent's CLI environment
       (repeatable; also `GEN_AGENT_SERVER_SCRUB_ENV`, comma separated). The
@@ -56,7 +63,8 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
     no_token: :boolean,
     connect: :string,
     allow_remote: :boolean,
-    scrub_env: :keep
+    scrub_env: :keep,
+    allowed_origin: :keep
   ]
 
   # The default claude_wrapper runner abandons the CLI process when a turn is
@@ -141,7 +149,8 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
         ip: ip,
         port: port,
         token: token,
-        runner_token: runner_token
+        runner_token: runner_token,
+        allowed_origins: Keyword.get_values(opts, :allowed_origin)
       )
 
     {:ok, _} = Supervisor.start_link([{mod, args}], strategy: :one_for_one)

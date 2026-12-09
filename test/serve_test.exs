@@ -89,6 +89,24 @@ defmodule GenAgentServer.ServeTest do
   end
 
   @tag :tmp_dir
+  test "--allowed-origin is repeatable and wired to the listener", %{tmp_dir: dir} do
+    url =
+      serve(dir, dir, [
+        "--no-token",
+        "--allowed-origin",
+        "http://one.example",
+        "--allowed-origin",
+        "http://two.example:8080"
+      ])
+
+    origin = fn o -> initialize(url, [{"origin", o}]) end
+    assert {:ok, 200, _, _} = origin.("http://one.example")
+    assert {:ok, 200, _, _} = origin.("http://two.example:8080")
+    assert {:ok, 403, _, _} = origin.("http://three.example")
+    assert {:ok, 200, _, _} = initialize(url)
+  end
+
+  @tag :tmp_dir
   test "the runner token must differ from the admin token and needs auth", %{tmp_dir: dir} do
     same = Path.join(dir, "same")
     File.write!(same, "one-token")
