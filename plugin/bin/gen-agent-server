@@ -5,10 +5,32 @@
 # Agents work in the directory the client started us in, unless
 # GEN_AGENT_SERVER_WORKDIR says otherwise. stdout is the MCP wire: everything
 # else goes to stderr.
+#
+# The Elixir project is found, in order, from GEN_AGENT_SERVER_HOME, then two
+# directories above this script (a checkout, or --plugin-dir). A plugin
+# installed from a marketplace only gets a copy of plugin/, so there the
+# project must come from GEN_AGENT_SERVER_HOME.
 set -e
 export GEN_AGENT_SERVER_WORKDIR="${GEN_AGENT_SERVER_WORKDIR:-$PWD}"
 here="$(cd "$(dirname "$0")" && pwd)"
-project="${GEN_AGENT_SERVER_HOME:-$(cd "$here/../.." && pwd)}"
+
+is_project() {
+  [ -f "$1/mix.exs" ] && grep -q 'app: :gen_agent_server' "$1/mix.exs" 2>/dev/null
+}
+
+if [ -n "${GEN_AGENT_SERVER_HOME:-}" ]; then
+  project="$GEN_AGENT_SERVER_HOME"
+  if ! is_project "$project"; then
+    echo "gen-agent-server: GEN_AGENT_SERVER_HOME=$project is not a gen_agent_server checkout (no mix.exs for :gen_agent_server)." >&2
+    exit 1
+  fi
+elif is_project "$here/../.."; then
+  project="$(cd "$here/../.." && pwd)"
+else
+  echo "gen-agent-server: cannot find the gen_agent_server project. This plugin was probably installed from a marketplace, which copies only plugin/." >&2
+  echo "Clone https://github.com/genagent/gen_agent_server and set GEN_AGENT_SERVER_HOME to the clone's path." >&2
+  exit 1
+fi
 
 # Make common Elixir and CLI install locations visible to non-login shells.
 for d in /.sprite/languages/elixir/current/bin "$HOME/.local/bin" "$HOME/.mix/escripts" /usr/local/bin /opt/homebrew/bin; do
@@ -17,7 +39,16 @@ done
 export PATH
 [ -d /.sprite/languages/elixir/.mix ] && export MIX_HOME="${MIX_HOME:-/.sprite/languages/elixir/.mix}" HEX_HOME="${HEX_HOME:-/.sprite/languages/elixir/.hex}"
 
+if ! command -v mix >/dev/null 2>&1; then
+  echo "gen-agent-server: mix not found on PATH; install Elixir." >&2
+  exit 1
+fi
+
 cd "$project"
+# Fetch dependencies on first use (or after an update that changed them).
+if [ ! -d deps/gen_agent ]; then
+  mix deps.get >&2
+fi
 # Compile only when sources changed since the last build: saves a full VM boot.
 stamp="_build/${MIX_ENV:-dev}/lib/gen_agent_server/.mix/compile.elixir"
 if [ ! -f "$stamp" ] || [ -n "$(find lib priv mix.exs mix.lock -newer "$stamp" 2>/dev/null | head -1)" ]; then

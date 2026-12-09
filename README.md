@@ -165,9 +165,30 @@ how to delegate.
 
 ```sh
 claude --plugin-dir /path/to/gen_agent_server/plugin              # try it for one session
-claude plugin marketplace add /path/to/gen_agent_server           # or install it
+claude plugin marketplace add /path/to/gen_agent_server           # or install from a checkout
 claude plugin install gen-agent-runner@gen-agent-server
 ```
+
+Install straight from GitHub:
+
+```sh
+claude plugin marketplace add genagent/gen_agent_server
+claude plugin install gen-agent-runner@gen-agent-server
+```
+
+A marketplace install copies only `plugin/`, not the Elixir project the
+launcher runs. Clone the repository and point the launcher at it:
+
+```sh
+git clone https://github.com/genagent/gen_agent_server ~/src/gen_agent_server
+export GEN_AGENT_SERVER_HOME=~/src/gen_agent_server   # before starting Claude Code
+```
+
+The launcher uses `GEN_AGENT_SERVER_HOME` if set, otherwise the checkout it
+sits in (`--plugin-dir` and local marketplace installs), and otherwise stops
+with an error naming `GEN_AGENT_SERVER_HOME`. It runs `mix deps.get` when
+dependencies are missing and recompiles when sources change. Elixir must be
+installed.
 
 - **Default:** each session gets a private runner whose agents work in the
   session's directory.
