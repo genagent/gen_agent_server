@@ -91,6 +91,18 @@ defmodule GenAgentServer.FakeBackend do
                 "struct-error" ->
                   Event.new(:error, %{reason: %RuntimeError{message: "fake struct error"}})
 
+                "provider-error" ->
+                  reason =
+                    GenAgent.Backend.Error.new(
+                      :claude,
+                      :authentication,
+                      %{headers: ["authorization: Bearer sk-TEST-SECRET"]},
+                      status: 401,
+                      message: String.duplicate("x", 400)
+                    )
+
+                  Event.new(:error, %{reason: reason})
+
                 "priced-failure" ->
                   reason = GenAgent.Backend.Error.normalize(:claude, %{cost_usd: 0.125})
                   Event.new(:error, %{reason: reason, data: raw})

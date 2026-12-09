@@ -184,7 +184,7 @@ defmodule GenAgentServer.Jobs do
       [{_, _job, %{ref: nil}}] ->
         # Not dispatched yet: drop it from our queue.
         s =
-          complete(%{s | pending: List.delete(s.pending, id)}, id, "cancelled", nil, "cancelled")
+          complete(%{s | pending: List.delete(s.pending, id)}, id, "cancelled", nil, :cancelled)
 
         {:reply, {:ok, lookup(s, id)}, s}
 
@@ -257,7 +257,7 @@ defmodule GenAgentServer.Jobs do
   # them with the terminal job). An accepted interrupt reports "cancelling";
   # anything else reports the job as it stands, with what the agent said.
   def handle_info({:cancel_result, id, ref, from, result}, s) do
-    s = if result == {:ok, :cancelled}, do: settle(s, ref, "cancelled", nil, "cancelled"), else: s
+    s = if result == {:ok, :cancelled}, do: settle(s, ref, "cancelled", nil, :cancelled), else: s
     # Each worker answers its own caller, if settlement has not already.
     waiting = Map.get(s.cancelling, id, [])
     froms = Enum.filter(waiting, &(&1 == from))
@@ -273,7 +273,7 @@ defmodule GenAgentServer.Jobs do
         {nil, _} -> nil
         {%{"status" => st} = job, _} when st in @terminal -> job
         {job, {:interrupt, {:ok, :accepted}}} -> %{job | "status" => "cancelling"}
-        {job, other} -> Map.put(job, "cancel_result", inspect(other))
+        {job, other} -> Map.put(job, "cancel_result", GenAgentServer.PublicError.serialize(other))
       end
 
     reply = if job, do: {:ok, job}, else: {:error, {:unknown_job, id}}
@@ -627,7 +627,7 @@ defmodule GenAgentServer.Jobs do
         "usage" => usage,
         "cost_usd" => cost,
         "finished_at" => now(),
-        "error" => error && if(is_binary(error), do: error, else: inspect(error))
+        "error" => error && GenAgentServer.PublicError.serialize(error)
     }
 
     measurements =

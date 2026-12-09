@@ -463,6 +463,22 @@ defmodule GenAgentServerTest do
                GenAgentServer.usage(agent: "a", backend: "other")
     end
 
+    test "provider errors expose bounded fields without raw details", %{path: path} do
+      boot(path)
+      assert {:ok, _} = GenAgentServer.start_agent("a")
+
+      assert {:ok, %{"status" => "failed", "error" => error}} =
+               GenAgentServer.ask("a", "provider-error")
+
+      assert error == %{
+               "provider" => "claude",
+               "kind" => "authentication",
+               "retryable?" => false,
+               "status" => 401,
+               "message" => String.duplicate("x", 256)
+             }
+    end
+
     test "a struct error settles without restarting Jobs", %{path: path} do
       boot(path)
       {:ok, _} = GenAgentServer.start_agent("a")
@@ -477,7 +493,7 @@ defmodule GenAgentServerTest do
                 "error" => error
               }} = GenAgentServer.ask("a", "struct-error")
 
-      assert error =~ "fake struct error"
+      assert error =~ "RuntimeError"
       assert Process.whereis(GenAgentServer.Jobs) == jobs
       assert GenAgentServer.usage()["total"]["cost_usd"] == nil
       assert {:ok, %{"status" => "completed"}} = GenAgentServer.ask("a", "hi")

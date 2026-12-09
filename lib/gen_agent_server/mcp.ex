@@ -397,6 +397,7 @@ if Code.ensure_loaded?(Snodo.Server) do
 
   defmodule GenAgentServer.MCP.Helpers do
     @moduledoc false
+    alias GenAgentServer.PublicError
     alias Snodo.Result
 
     def reply(result, shape \\ & &1)
@@ -434,22 +435,23 @@ if Code.ensure_loaded?(Snodo.Server) do
     defp to_map(v), do: %{"value" => v}
 
     defp describe({:unknown_option, k}),
-      do: "unknown option #{inspect(k)} for this backend (see options_reference)"
+      do:
+        "unknown option #{inspect(PublicError.label(k))} for this backend (see options_reference)"
 
-    defp describe({:invalid_option, k, v}),
-      do: "invalid value #{inspect(v)} for option #{k} (see options_reference)"
+    defp describe({:invalid_option, k, _value}),
+      do: "invalid value for option #{PublicError.label(k)} (see options_reference)"
 
     defp describe({:reserved_option, k}),
-      do: "option #{inspect(k)} is managed by the server and cannot be set"
+      do: "option #{inspect(PublicError.label(k))} is managed by the server and cannot be set"
 
     defp describe({:unknown_backend, b, known}),
-      do: "unknown backend #{inspect(b)}; available: #{Enum.join(known, ", ")}"
+      do: "unknown backend #{inspect(PublicError.label(b))}; available: #{Enum.join(known, ", ")}"
 
     defp describe({:invalid_descendant, name, reason}),
       do:
-        "this change would break persona #{inspect(name)}, which extends it: #{describe(reason)}"
+        "this change would break persona #{inspect(PublicError.label(name))}, which extends it: #{describe(reason)}"
 
-    defp describe(reason), do: inspect(reason)
+    defp describe(reason), do: PublicError.describe(reason)
   end
 
   defmodule GenAgentServer.MCP.BearerGate do

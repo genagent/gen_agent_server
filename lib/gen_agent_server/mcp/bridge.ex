@@ -64,7 +64,11 @@ defmodule GenAgentServer.MCP.Bridge do
         emit(ctx, status, resp_headers, resp_body, msg)
 
       {:error, reason} ->
-        error_reply(ctx, msg, "gen_agent_server bridge: #{inspect(reason)} (#{ctx.url})")
+        error_reply(
+          ctx,
+          msg,
+          "gen_agent_server bridge: #{GenAgentServer.PublicError.describe(reason)} (#{ctx.url})"
+        )
     end
   end
 

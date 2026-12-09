@@ -62,7 +62,10 @@ defmodule GenAgentServer.Manager do
             store_spec(acc, name, spec)
 
           {:error, reason} ->
-            Logger.error("gen_agent_server: could not start #{name}: #{inspect(reason)}")
+            Logger.error(
+              "gen_agent_server: could not start #{name}: #{GenAgentServer.PublicError.describe(reason)}"
+            )
+
             acc
         end
       end)
@@ -318,13 +321,13 @@ defmodule GenAgentServer.Manager do
 
     if length(recent) >= @max_restarts do
       Logger.error(
-        "gen_agent_server: #{n} crashed #{@max_restarts} times in #{@restart_window_ms}ms; giving up (#{inspect(reason)})"
+        "gen_agent_server: #{n} crashed #{@max_restarts} times in #{@restart_window_ms}ms; giving up (#{GenAgentServer.PublicError.describe(reason)})"
       )
 
       {:noreply, %{s | crashed: MapSet.put(s.crashed, n)}}
     else
       Logger.warning(
-        "gen_agent_server: #{n} crashed (#{inspect(reason)}); restarting with its session"
+        "gen_agent_server: #{n} crashed (#{GenAgentServer.PublicError.describe(reason)}); restarting with its session"
       )
 
       {:ok, spec} = fetch_spec(s, n)
@@ -638,8 +641,13 @@ defmodule GenAgentServer.Manager do
 
   defp save(%{store: {mod, ref}} = s) do
     case mod.save(ref, %{"personas" => s.personas, "agents" => s.agents}) do
-      :ok -> :ok
-      {:error, reason} -> Logger.error("gen_agent_server: store save failed: #{inspect(reason)}")
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.error(
+          "gen_agent_server: store save failed: #{GenAgentServer.PublicError.describe(reason)}"
+        )
     end
   end
 end
