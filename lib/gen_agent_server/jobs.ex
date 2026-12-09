@@ -11,6 +11,7 @@ defmodule GenAgentServer.Jobs do
   use GenServer
 
   alias GenAgent.Client
+  alias GenAgentServer.Usage
 
   @terminal ~w(completed failed cancelled interrupted)
   @sweep_ms 30_000
@@ -30,6 +31,7 @@ defmodule GenAgentServer.Jobs do
      %{
        table: table,
        manager: Keyword.fetch!(opts, :manager),
+       usage: Keyword.fetch!(opts, :usage),
        ttl: Keyword.get(opts, :job_ttl_ms, 3_600_000),
        max_jobs: Keyword.get(opts, :max_jobs, 1_000),
        refs: %{},
@@ -41,11 +43,12 @@ defmodule GenAgentServer.Jobs do
   # ------------------------------------------------------------------ calls
   @impl true
   def handle_call({:submit, agent, prompt, meta}, _from, s) do
-    case GenServer.call(s.manager, {:whereis, agent}) do
+    case GenServer.call(s.manager, {:job_target, agent}) do
       nil ->
         {:reply, {:error, {:unknown_agent, agent}}, s}
 
-      pid ->
+      {pid, persona, backend, ephemeral} ->
+        submitted = System.monotonic_time()
         mon = Process.monitor(pid)
         {:submitted, ref} = Client.submit_with_completion(pid, prompt, self(), stream_to: self())
         id = "job_" <> (:crypto.strong_rand_bytes(6) |> Base.encode16(case: :lower))
@@ -53,9 +56,11 @@ defmodule GenAgentServer.Jobs do
         job = %{
           "id" => id,
           "agent" => agent,
+          "persona" => persona,
+          "backend" => backend,
           "status" => "queued",
           "prompt" => preview(prompt),
-          "ephemeral" => meta[:ephemeral] == true,
+          "ephemeral" => ephemeral or meta[:ephemeral] == true,
           "label" => meta[:label],
           "submitted_at" => now(),
           "started_at" => nil,
@@ -65,7 +70,9 @@ defmodule GenAgentServer.Jobs do
           "error" => nil
         }
 
-        :ets.insert(s.table, {id, job, %{ref: ref, pid: pid, mon: mon}})
+        priv = %{ref: ref, pid: pid, mon: mon, submitted: submitted, usage: nil, cost_usd: nil}
+        :ets.insert(s.table, {id, job, priv})
+        emit(:submitted, job, %{system_time: System.system_time()})
 
         {:reply, {:ok, id},
          %{s | refs: Map.put(s.refs, ref, id), monitors: Map.put(s.monitors, mon, id)}}
@@ -99,33 +106,40 @@ defmodule GenAgentServer.Jobs do
       [{_, job, %{ref: ref, pid: pid}}] ->
         # A queued tell is removed; the in-flight one is interrupted. The
         # completion message settles the job's final status either way.
-        result =
-          case safe(fn -> Client.cancel_request(pid, ref) end) do
-            {:ok, :cancelled} ->
-              {:ok, finish(s, id, "cancelled", nil, "cancelled")}
+        case safe(fn -> Client.cancel_request(pid, ref) end) do
+          {:ok, :cancelled} ->
+            s = settle(s, ref, "cancelled", nil, "cancelled")
+            {:reply, {:ok, lookup(s, id)}, s}
 
-            {:error, :current} ->
-              safe(fn -> Client.interrupt_request(pid, ref) end)
-              {:ok, Map.put(job, "status", "cancelling")}
+          {:error, :current} ->
+            safe(fn -> Client.interrupt_request(pid, ref) end)
+            {:reply, {:ok, Map.put(job, "status", "cancelling")}, s}
 
-            other ->
-              {:ok, Map.put(job, "cancel_result", inspect(other))}
-          end
-
-        {:reply, result, s}
+          other ->
+            {:reply, {:ok, Map.put(job, "cancel_result", inspect(other))}, s}
+        end
     end
   end
 
   # --------------------------------------------------------------- messages
   @impl true
-  def handle_info({:gen_agent, :admission, _name, ref, :ok}, s),
-    do: {:noreply, s |> touch(ref, & &1)}
+  def handle_info({:gen_agent, :admission, _name, _ref, :ok}, s),
+    do: {:noreply, s}
 
   def handle_info({:gen_agent, :admission, _name, ref, {:error, reason}}, s),
     do: {:noreply, settle(s, ref, "failed", nil, {:rejected, reason})}
 
   def handle_info({:gen_agent, :event, _name, ref, event}, s) do
-    {:noreply, touch(s, ref, fn job -> progress(job, event) end)}
+    with id when is_binary(id) <- s.refs[ref],
+         [{_, job, priv}] <- :ets.lookup(s.table, id) do
+      started? = is_nil(job["started_at"])
+      job = progress(job, event)
+      :ets.insert(s.table, {id, job, capture_usage(priv, event)})
+
+      if started?, do: emit(:started, job, %{duration_ms: elapsed_ms(priv.submitted)})
+    end
+
+    {:noreply, s}
   end
 
   def handle_info({:gen_agent, :completion, _name, ref, {:ok, resp}}, s) do
@@ -210,16 +224,25 @@ defmodule GenAgentServer.Jobs do
     end
   end
 
-  defp touch(s, ref, fun) do
-    with id when is_binary(id) <- s.refs[ref],
-         [{_, job, priv}] <- :ets.lookup(s.table, id),
-         false <- job["status"] in @terminal do
-      job = fun.(job)
-      :ets.insert(s.table, {id, job, priv})
-    end
+  defp capture_usage(priv, %{kind: :usage, data: data}),
+    do: %{priv | usage: jsonable(data), cost_usd: cost_usd(data) || priv.cost_usd}
 
-    s
+  defp capture_usage(priv, %{kind: :result, data: data}),
+    do: %{priv | cost_usd: cost_usd(data) || priv.cost_usd}
+
+  defp capture_usage(priv, %{kind: :error, data: %{reason: reason}}),
+    do: %{priv | cost_usd: cost_usd(reason) || priv.cost_usd}
+
+  defp capture_usage(priv, _event), do: priv
+
+  defp cost_usd(%GenAgent.Backend.Error{raw: raw}), do: cost_usd(raw)
+
+  defp cost_usd(data) when is_map(data) do
+    cost = data[:cost_usd] || data["cost_usd"]
+    if is_number(cost), do: cost
   end
+
+  defp cost_usd(_data), do: nil
 
   defp progress(job, event) do
     job =
@@ -284,6 +307,19 @@ defmodule GenAgentServer.Jobs do
   defp finish(s, id, status, result, error) do
     [{_, job, priv}] = :ets.lookup(s.table, id)
 
+    usage = get_in(result, ["usage"]) || priv.usage
+    cost = priv.cost_usd || cost_usd(usage)
+
+    result =
+      cond do
+        is_map(result) -> Map.put(result, "usage", usage)
+        usage -> %{"usage" => usage}
+        cost -> %{}
+        true -> nil
+      end
+
+    result = if cost, do: Map.put(result, "cost_usd", cost), else: result
+
     job = %{
       job
       | "status" => status,
@@ -292,9 +328,34 @@ defmodule GenAgentServer.Jobs do
         "error" => error && if(is_binary(error), do: error, else: inspect(error))
     }
 
+    measurements =
+      for field <- [:input_tokens, :output_tokens],
+          value = get_in(result, ["usage", Atom.to_string(field)]),
+          is_number(value),
+          into: %{duration_ms: elapsed_ms(priv.submitted)},
+          do: {field, value}
+
+    measurements = if cost, do: Map.put(measurements, :cost_usd, cost), else: measurements
+
+    :ok = Usage.record(s.usage, job)
     :ets.insert(s.table, {id, job, priv})
+    emit(:finished, job, measurements)
     job
   end
+
+  defp emit(event, job, measurements) do
+    :telemetry.execute([:gen_agent_server, :job, event], measurements, %{
+      job_id: job["id"],
+      agent: job["agent"],
+      persona: job["persona"],
+      backend: job["backend"],
+      status: job["status"],
+      ephemeral: job["ephemeral"]
+    })
+  end
+
+  defp elapsed_ms(start),
+    do: System.convert_time_unit(System.monotonic_time() - start, :native, :millisecond)
 
   defp safe(fun) do
     fun.()

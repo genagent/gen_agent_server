@@ -351,6 +351,23 @@ if Code.ensure_loaded?(Snodo.Server) do
       end
     end
 
+    tool "usage", description: "In-memory usage totals by agent, persona, and backend." do
+      argument("agent", :string)
+      argument("persona", :string)
+      argument("backend", :string)
+
+      @impl true
+      def call(args, _ctx) do
+        {:ok,
+         GenAgentServer.usage(
+           agent: args["agent"],
+           persona: args["persona"],
+           backend: args["backend"],
+           server: GenAgentServer.MCP.instance()
+         )}
+      end
+    end
+
     tool "job_cancel", description: "Cancel a queued job or interrupt a running one." do
       argument("job_id", :string, required: true)
       @impl true

@@ -27,6 +27,7 @@ defmodule GenAgentServer.MixProject do
   defp deps do
     [
       {:gen_agent, path: "../gen_agent"},
+      {:telemetry, "~> 1.0"},
       # Backends are optional: install the ones you use.
       {:gen_agent_claude, path: "../gen_agent/integrations/claude", optional: true},
       {:gen_agent_codex, path: "../gen_agent/integrations/codex", optional: true},

@@ -3,7 +3,8 @@ defmodule GenAgentServer.FakeBackend do
   Deterministic test backend. Conversations are kept in a public ETS table
   keyed by session id, so resuming a session id restores its history across
   agent restarts. Prompts: "slow:<ms>" sleeps, "crash" raises in the turn
-  task, "tool" emits a tool_use, "fail" returns an error terminal.
+  task, "tool" emits a tool_use, "fail" returns an error terminal, and "priced"
+  reports cost and cache tokens.
   """
   @behaviour GenAgent.Backend
   alias GenAgent.Event
@@ -70,15 +71,26 @@ defmodule GenAgentServer.FakeBackend do
                 do: [Event.new(:tool_use, %{name: "Read", input: %{}})],
                 else: []
 
+            usage = %{input_tokens: 1, output_tokens: 2}
+            result = %{text: text, session_id: sid}
+
+            {usage, result} =
+              if prompt == "priced" do
+                {Map.merge(usage, %{cache_read_input_tokens: 3, cache_creation_input_tokens: 4}),
+                 Map.put(result, :cost_usd, 0.125)}
+              else
+                {usage, result}
+              end
+
             terminal =
               if prompt == "fail",
                 do: Event.new(:error, %{reason: :fake_failure}),
-                else: Event.new(:result, %{text: text, session_id: sid})
+                else: Event.new(:result, result)
 
             {tools ++
                [
                  Event.new(:text, %{text: text}),
-                 Event.new(:usage, %{input_tokens: 1, output_tokens: 2}),
+                 Event.new(:usage, usage),
                  terminal
                ], :done}
 

@@ -27,7 +27,7 @@ defmodule GenAgentServer.MCPTest do
     assert names ==
              ~w(agent_get agent_list agent_notify agent_start agent_stop agent_update backends_list
                        job_cancel job_get job_list job_wait options_reference persona_delete persona_get
-                       persona_list persona_put run submit)
+                       persona_list persona_put run submit usage)
   end
 
   test "run waits for the subagent and returns its result", %{c: c} do
@@ -35,6 +35,23 @@ defmodule GenAgentServer.MCPTest do
              call(c, "run", %{"prompt" => "hello", "persona" => "tagger", "wait_seconds" => 5})
 
     assert text =~ "[T] hello"
+  end
+
+  test "usage exposes totals and filters", %{c: c} do
+    assert {false, %{"agent" => "a"}} =
+             call(c, "agent_start", %{"agent" => "a", "persona" => "tagger"})
+
+    assert {false, %{"job" => %{"status" => "completed"}}} =
+             call(c, "submit", %{"agent" => "a", "prompt" => "hi", "wait_seconds" => 5})
+
+    assert {false, %{"total" => %{"input_tokens" => 1, "output_tokens" => 2}}} =
+             call(c, "usage", %{})
+
+    assert {false, %{"agents" => %{"a" => totals}, "total" => totals}} =
+             call(c, "usage", %{"agent" => "a", "persona" => "tagger", "backend" => "fake"})
+
+    assert {false, %{"agents" => %{}, "total" => %{"turns" => 0}}} =
+             call(c, "usage", %{"backend" => "other"})
   end
 
   test "run without waiting, then job_wait", %{c: c} do
