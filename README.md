@@ -65,9 +65,12 @@ values come back as precise errors. Keys the runner manages itself (for
 example `resume`) are reserved. Switching an agent's backend starts a new
 session.
 
-Persona and agent reads redact `env` and options marked sensitive by the
-backend schema. They redact every option value for an unknown backend or a
-backend without a schema. Redaction applies to top-level option keys only.
+Persona and agent reads redact the values of `env`, the usual carrier of
+credentials. Other options stay visible, including those gen_agent marks
+`sensitive`: that flag means security-relevant (permissions, sandbox,
+working directory), which an operator needs to see, not secret. Reads
+redact every option value for an unknown backend or a backend without a
+schema. Redaction applies to top-level option keys only.
 Nested values under visible options are returned as stored. Passing
 `"[redacted]"` back to an update keeps that option's stored value.
 

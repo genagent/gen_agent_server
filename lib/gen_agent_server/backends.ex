@@ -93,12 +93,14 @@ defmodule GenAgentServer.Backends do
       nil ->
         Map.new(options, fn {key, _value} -> {key, "[redacted]"} end)
 
-      schema ->
-        sensitive = for {key, %{sensitive: true}} <- schema, do: to_string(key)
-        keys = MapSet.new(["env" | sensitive])
-
+      _schema ->
+        # gen_agent's `sensitive` flag marks security-relevant options
+        # (permissions, sandbox, working_dir, tools), not secrets. The
+        # operator reading these holds the same token that set them and needs
+        # to see the security posture, so only `env`, the usual carrier of
+        # credentials, is redacted for backends that describe their options.
         Map.new(options, fn {key, value} ->
-          {key, if(MapSet.member?(keys, to_string(key)), do: "[redacted]", else: value)}
+          {key, if(to_string(key) == "env", do: "[redacted]", else: value)}
         end)
     end
   end

@@ -74,7 +74,7 @@ defmodule GenAgentServer.MCPTest do
     assert {false, %{"jobs" => [%{"id" => ^id}]}} = call(c, "job_list", %{})
   end
 
-  test "reads redact backend-sensitive options and env while preserving saved values", %{c: c} do
+  test "reads redact env but show security-relevant options, preserving saved values", %{c: c} do
     claude = %{"working_dir" => File.cwd!(), "model" => "haiku"}
 
     assert {false, _} =
@@ -91,7 +91,9 @@ defmodule GenAgentServer.MCPTest do
                "options" => claude
              })
 
-    redacted = %{"working_dir" => "[redacted]", "model" => "haiku"}
+    # working_dir is `sensitive` (security-relevant) in the Claude schema, but
+    # not a secret: operators must be able to see it.
+    redacted = claude
     assert {:ok, %{"options" => ^redacted}} = GenAgentServer.get_persona("child")
     assert %{"child" => %{"options" => ^redacted}} = GenAgentServer.list_personas()
 
