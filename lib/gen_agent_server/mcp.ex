@@ -639,18 +639,12 @@ if Code.ensure_loaded?(Snodo.Server) do
         else: brief(job)
     end
 
-    def brief(job),
-      do:
-        Map.take(job, [
-          "id",
-          "agent",
-          "status",
-          "label",
-          "prompt",
-          "submitted_at",
-          "finished_at",
-          "progress"
-        ])
+    # Keep per-event timestamps on the detail view to avoid growing every poll.
+    def brief(job) do
+      job
+      |> Map.take(~w(id agent status label prompt submitted_at finished_at progress))
+      |> Map.update!("progress", &Map.take(&1, ~w(events tool_calls last_activity)))
+    end
 
     defp to_map(m) when is_map(m), do: m
     defp to_map(v), do: %{"value" => v}
