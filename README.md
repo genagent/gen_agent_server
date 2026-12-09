@@ -23,8 +23,8 @@ agents for subagent work.
 ```elixir
 # mix.exs
 {:gen_agent_server, github: "genagent/gen_agent_server"},
-{:gen_agent_claude, "~> 0.6"},   # whichever backends you use
-{:gen_agent_codex, "~> 0.9"}
+{:gen_agent_claude, "~> 0.7.1"},   # whichever backends you use
+{:gen_agent_codex, "~> 0.10.1"}
 
 # supervision tree
 {GenAgentServer,
