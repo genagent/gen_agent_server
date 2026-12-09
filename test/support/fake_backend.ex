@@ -1,0 +1,105 @@
+defmodule GenAgentServer.FakeBackend do
+  @moduledoc """
+  Deterministic test backend. Conversations are kept in a public ETS table
+  keyed by session id, so resuming a session id restores its history across
+  agent restarts. Prompts: "slow:<ms>" sleeps, "crash" raises in the turn
+  task, "tool" emits a tool_use, "fail" returns an error terminal.
+  """
+  @behaviour GenAgent.Backend
+  alias GenAgent.Event
+
+  @known [:persona_tag, :delay_ms, :mode]
+
+  def table do
+    if :ets.whereis(:fake_conversations) == :undefined,
+      do: :ets.new(:fake_conversations, [:named_table, :public, :set])
+
+    :fake_conversations
+  end
+
+  @impl true
+  def start_session(opts) do
+    case Enum.find(opts, fn {k, _} -> k not in @known end) do
+      {k, _} ->
+        {:error, {:unknown_option, k}}
+
+      nil ->
+        if opts[:mode] not in [nil, :normal, :loud],
+          do: {:error, {:invalid_option, :mode, opts[:mode]}},
+          else: {:ok, %{opts: opts, session_id: nil}}
+    end
+  end
+
+  @impl true
+  def resume_session(sid, opts) do
+    with {:ok, s} <- start_session(opts), do: {:ok, %{s | session_id: sid}}
+  end
+
+  @impl true
+  def prompt(session, prompt) do
+    sid = session.session_id || "sess-" <> Integer.to_string(System.unique_integer([:positive]))
+
+    history =
+      case :ets.lookup(table(), sid) do
+        [{_, h}] -> h
+        [] -> []
+      end
+
+    :ets.insert(table(), {sid, history ++ [prompt]})
+
+    stream =
+      Stream.resource(
+        fn -> :start end,
+        fn
+          :start ->
+            case prompt do
+              "slow:" <> ms -> Process.sleep(String.to_integer(ms))
+              "crash" -> raise "boom"
+              _ -> :ok
+            end
+
+            tag = session.opts[:persona_tag] || "none"
+
+            text =
+              "[#{tag}] #{prompt} | history=#{length(history)} | first=#{List.first(history) || "-"}"
+
+            text = if session.opts[:mode] == :loud, do: String.upcase(text), else: text
+
+            tools =
+              if prompt == "tool",
+                do: [Event.new(:tool_use, %{name: "Read", input: %{}})],
+                else: []
+
+            terminal =
+              if prompt == "fail",
+                do: Event.new(:error, %{reason: :fake_failure}),
+                else: Event.new(:result, %{text: text, session_id: sid})
+
+            {tools ++
+               [
+                 Event.new(:text, %{text: text}),
+                 Event.new(:usage, %{input_tokens: 1, output_tokens: 2}),
+                 terminal
+               ], :done}
+
+          :done ->
+            {:halt, :done}
+        end,
+        fn _ -> :ok end
+      )
+
+    {:ok, stream, session}
+  end
+
+  @impl true
+  def update_session(session, %{session_id: sid}) when is_binary(sid),
+    do: %{session | session_id: sid}
+
+  def update_session(session, _), do: session
+
+  @impl true
+  def reset_session(session), do: {:ok, %{session | session_id: nil}}
+
+  @impl true
+  def terminate_session(_), do: :ok
+end

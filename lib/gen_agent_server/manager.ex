@@ -1,0 +1,431 @@
+defmodule GenAgentServer.Manager do
+  @moduledoc false
+  # Owns personas and agents. Persists both through the configured store,
+  # starts agents with their backend session resumed, monitors them, and
+  # restarts crashed agents (GenAgent's own children are :temporary).
+  use GenServer
+  require Logger
+
+  alias GenAgentServer.{Backends, Persona, Resumable}
+
+  @name_re ~r/^[a-z][a-z0-9_-]{0,47}$/
+  @restart_window_ms 60_000
+  @max_restarts 3
+
+  def start_link(opts),
+    do: GenServer.start_link(__MODULE__, opts, name: Keyword.fetch!(opts, :name))
+
+  @impl true
+  def init(opts) do
+    {store_mod, store_opts} = Keyword.get(opts, :store, {GenAgentServer.Store.Memory, []})
+    {:ok, store} = store_mod.init(store_opts)
+    {:ok, saved} = store_mod.load(store)
+
+    state = %{
+      store: {store_mod, store},
+      backends: Backends.registry(Keyword.get(opts, :backends, %{})),
+      base: Keyword.get(opts, :base, %{}),
+      max_agents: Keyword.get(opts, :max_agents, 32),
+      personas: Map.merge(Keyword.get(opts, :personas, %{}), saved["personas"] || %{}),
+      agents: Map.merge(Keyword.get(opts, :agents, %{}), saved["agents"] || %{}),
+      ephemeral: %{},
+      pids: %{},
+      monitors: %{},
+      restarts: %{},
+      crashed: MapSet.new()
+    }
+
+    {:ok, state, {:continue, :boot}}
+  end
+
+  @impl true
+  def handle_continue(:boot, s) do
+    s =
+      Enum.reduce(s.agents, s, fn {name, spec}, acc ->
+        case launch(name, spec, acc) do
+          {:ok, acc} ->
+            Logger.info(
+              "gen_agent_server: started #{name} (session #{spec["session_id"] || "new"})"
+            )
+
+            acc
+
+          {:error, reason} ->
+            Logger.error("gen_agent_server: could not start #{name}: #{inspect(reason)}")
+            acc
+        end
+      end)
+
+    save(s)
+    {:noreply, s}
+  end
+
+  # ---------------------------------------------------------------- personas
+  @impl true
+  def handle_call(:backends, _f, s), do: {:reply, Map.keys(s.backends), s}
+
+  def handle_call({:backend_spec, name}, _f, s), do: {:reply, Map.fetch(s.backends, name), s}
+
+  def handle_call(:persona_list, _f, s), do: {:reply, s.personas, s}
+
+  def handle_call({:persona_get, n}, _f, s),
+    do: {:reply, Map.fetch(s.personas, n) |> or_error({:unknown_persona, n}), s}
+
+  def handle_call({:persona_put, n, attrs}, _f, s) do
+    persona =
+      Map.take(attrs, ["description", "backend", "options"]) |> Map.put_new("options", %{})
+
+    with :ok <- valid_name(n),
+         :ok <- object(persona["options"]),
+         {:ok, _} <- resolve_opts(s, persona, %{}) do
+      s = put_in(s.personas[n], persona)
+      save(s)
+      {:reply, {:ok, %{"persona" => n, "agents_using" => agents_using(s, n)}}, s}
+    else
+      e -> {:reply, e, s}
+    end
+  end
+
+  def handle_call({:persona_delete, n}, _f, s) do
+    cond do
+      not Map.has_key?(s.personas, n) ->
+        {:reply, {:error, {:unknown_persona, n}}, s}
+
+      (users = agents_using(s, n)) != [] ->
+        {:reply, {:error, {:persona_in_use, users}}, s}
+
+      true ->
+        s = %{s | personas: Map.delete(s.personas, n)}
+        save(s)
+        {:reply, :ok, s}
+    end
+  end
+
+  # ------------------------------------------------------------------ agents
+  def handle_call({:agent_start, n, attrs}, _f, s) do
+    ephemeral? = attrs["ephemeral"] == true
+    n = if ephemeral? and is_nil(n), do: "run-" <> random_id(4), else: n
+
+    spec = %{
+      "persona" => attrs["persona"],
+      "backend" => attrs["backend"],
+      "options" => attrs["options"] || %{},
+      "session_id" => nil
+    }
+
+    with :ok <- valid_name(n),
+         :ok <- object(spec["options"]),
+         :ok <- if(known?(s, n), do: {:error, {:already_exists, n}}, else: :ok),
+         :ok <-
+           if(map_size(s.pids) >= s.max_agents,
+             do: {:error, {:max_agents, s.max_agents}},
+             else: :ok
+           ),
+         {:ok, s} <- launch(n, spec, s) do
+      s = if ephemeral?, do: put_in(s.ephemeral[n], spec), else: put_in(s.agents[n], spec)
+      save(s)
+      {:reply, {:ok, n}, s}
+    else
+      e -> {:reply, e, s}
+    end
+  end
+
+  def handle_call({:agent_update, n, changes}, _f, s) do
+    with {:ok, spec} <- fetch_spec(s, n),
+         :ok <- object(changes["options"] || %{}),
+         :ok <- idle_or_forced(s, n, changes["force"]) do
+      opts =
+        if changes["replace_options"],
+          do: changes["options"] || %{},
+          else: Map.merge(spec["options"], changes["options"] || %{})
+
+      new = %{
+        spec
+        | "persona" => Map.get(changes, "persona", spec["persona"]),
+          "backend" => Map.get(changes, "backend", spec["backend"]),
+          "options" => opts
+      }
+
+      {old_backend, _} = resolve(s, spec)
+      {new_backend, _} = resolve(s, new)
+      # A session id belongs to one backend; switching backends starts fresh.
+      reset? = changes["reset_session"] == true or old_backend != new_backend
+      new = %{new | "session_id" => if(reset?, do: nil, else: spec["session_id"])}
+
+      with {:ok, _} <- resolve_opts(s, new),
+           s <- halt(n, s),
+           {:ok, s} <- launch(n, new, s) do
+        s = store_spec(s, n, new)
+        save(s)
+        {:reply, {:ok, describe(s, n, new)}, s}
+      else
+        {:error, _} = e ->
+          # Keep the agent running on its old definition if the new one failed.
+          s = if Map.has_key?(s.pids, n), do: s, else: elem(launch(n, spec, s), 1)
+          {:reply, e, s}
+      end
+    else
+      e -> {:reply, e, s}
+    end
+  end
+
+  def handle_call({:agent_stop, n}, _f, s) do
+    if known?(s, n) do
+      s = halt(n, s)
+
+      s = %{
+        s
+        | agents: Map.delete(s.agents, n),
+          ephemeral: Map.delete(s.ephemeral, n),
+          crashed: MapSet.delete(s.crashed, n),
+          restarts: Map.delete(s.restarts, n)
+      }
+
+      save(s)
+      {:reply, :ok, s}
+    else
+      {:reply, {:error, {:unknown_agent, n}}, s}
+    end
+  end
+
+  def handle_call({:agent_get, n}, _f, s) do
+    case fetch_spec(s, n) do
+      {:ok, spec} -> {:reply, {:ok, describe(s, n, spec)}, s}
+      e -> {:reply, e, s}
+    end
+  end
+
+  def handle_call(:agent_list, _f, s) do
+    all = Map.merge(s.agents, s.ephemeral)
+    {:reply, Enum.map(Enum.sort(all), fn {n, spec} -> summary(s, n, spec) end), s}
+  end
+
+  def handle_call({:whereis, n}, _f, s), do: {:reply, Map.get(s.pids, n), s}
+
+  def handle_call({:ephemeral?, n}, _f, s), do: {:reply, Map.has_key?(s.ephemeral, n), s}
+
+  # --------------------------------------------------------------- messages
+  @impl true
+  def handle_info({:session, n, sid}, s) do
+    cond do
+      get_in(s.agents, [n, "session_id"]) == sid ->
+        {:noreply, s}
+
+      Map.has_key?(s.agents, n) ->
+        s = put_in(s.agents[n]["session_id"], sid)
+        save(s)
+        {:noreply, s}
+
+      Map.has_key?(s.ephemeral, n) ->
+        {:noreply, put_in(s.ephemeral[n]["session_id"], sid)}
+
+      true ->
+        {:noreply, s}
+    end
+  end
+
+  def handle_info({:DOWN, mon, :process, _pid, reason}, s) do
+    {n, monitors} = Map.pop(s.monitors, mon)
+    s = %{s | monitors: monitors, pids: Map.delete(s.pids, n)}
+
+    if n && known?(s, n) && abnormal?(reason) do
+      restart_crashed(n, reason, s)
+    else
+      {:noreply, s}
+    end
+  end
+
+  def handle_info(_msg, s), do: {:noreply, s}
+
+  # ----------------------------------------------------------------- helpers
+  defp restart_crashed(n, reason, s) do
+    now = System.monotonic_time(:millisecond)
+    recent = Enum.filter(Map.get(s.restarts, n, []), &(now - &1 < @restart_window_ms))
+
+    if length(recent) >= @max_restarts do
+      Logger.error(
+        "gen_agent_server: #{n} crashed #{@max_restarts} times in #{@restart_window_ms}ms; giving up (#{inspect(reason)})"
+      )
+
+      {:noreply, %{s | crashed: MapSet.put(s.crashed, n)}}
+    else
+      Logger.warning(
+        "gen_agent_server: #{n} crashed (#{inspect(reason)}); restarting with its session"
+      )
+
+      {:ok, spec} = fetch_spec(s, n)
+      s = %{s | restarts: Map.put(s.restarts, n, [now | recent])}
+
+      case launch(n, spec, s) do
+        {:ok, s} -> {:noreply, s}
+        {:error, _} -> {:noreply, %{s | crashed: MapSet.put(s.crashed, n)}}
+      end
+    end
+  end
+
+  defp abnormal?(reason),
+    do: reason not in [:normal, :shutdown] and not match?({:shutdown, _}, reason)
+
+  defp resolve(s, spec), do: Persona.resolve(s.base, s.personas[spec["persona"]], spec)
+
+  defp resolve_opts(s, persona_or_spec, agent \\ nil) do
+    {persona, agent} =
+      if agent,
+        do: {persona_or_spec, agent},
+        else: {s.personas[persona_or_spec["persona"]], persona_or_spec}
+
+    cond do
+      agent["persona"] && is_nil(persona) ->
+        {:error, {:unknown_persona, agent["persona"]}}
+
+      true ->
+        {backend, options} = Persona.resolve(s.base, persona, agent)
+
+        case Map.fetch(s.backends, backend) do
+          {:ok, spec} ->
+            with {:ok, opts} <- Backends.validate(spec, options), do: {:ok, {spec.module, opts}}
+
+          :error ->
+            {:error, {:unknown_backend, backend, Map.keys(s.backends)}}
+        end
+    end
+  end
+
+  defp launch(n, spec, s) do
+    with {:ok, {mod, opts}} <- resolve_opts(s, spec) do
+      opts = if sid = spec["session_id"], do: Keyword.put(opts, :__resume__, sid), else: opts
+
+      case GenAgent.start_agent(GenAgentServer.Agent,
+             name: n,
+             backend: Resumable.wrap(mod),
+             backend_opts: opts,
+             agent_name: n,
+             manager: self()
+           ) do
+        {:ok, pid} ->
+          mon = Process.monitor(pid)
+
+          {:ok,
+           %{
+             s
+             | pids: Map.put(s.pids, n, pid),
+               monitors: Map.put(s.monitors, mon, n),
+               crashed: MapSet.delete(s.crashed, n)
+           }}
+
+        {:error, {:backend_start_failed, r}} ->
+          {:error, r}
+
+        {:error, r} ->
+          {:error, r}
+      end
+    end
+  end
+
+  defp halt(n, s) do
+    case Map.pop(s.pids, n) do
+      {nil, _} ->
+        s
+
+      {pid, pids} ->
+        {mon, _} = Enum.find(s.monitors, {nil, nil}, fn {_m, name} -> name == n end)
+        if mon, do: Process.demonitor(mon, [:flush])
+        GenAgent.stop(n)
+        wait_unregistered(n, pid)
+        %{s | pids: pids, monitors: Map.delete(s.monitors, mon)}
+    end
+  end
+
+  # Registry entries are removed asynchronously after the process exits.
+  defp wait_unregistered(n, pid, tries \\ 100) do
+    if tries > 0 and (Process.alive?(pid) or GenAgent.whereis(n)),
+      do:
+        (
+          Process.sleep(10)
+          wait_unregistered(n, pid, tries - 1)
+        ),
+      else: :ok
+  end
+
+  defp idle_or_forced(s, n, force) do
+    with pid when is_pid(pid) <- s.pids[n],
+         %{state: :processing} when force != true <- :gen_statem.call(pid, :status) do
+      {:error, :busy}
+    else
+      _ -> :ok
+    end
+  end
+
+  defp describe(s, n, spec) do
+    {backend, options} = resolve(s, spec)
+
+    Map.merge(summary(s, n, spec), %{
+      "options" => spec["options"],
+      "backend" => backend,
+      "effective_options" => options,
+      "session_id" => spec["session_id"]
+    })
+  end
+
+  defp summary(s, n, spec) do
+    {backend, _} = resolve(s, spec)
+    status = (pid = s.pids[n]) && safe_status(pid)
+
+    %{
+      "name" => n,
+      "persona" => spec["persona"],
+      "backend" => backend,
+      "ephemeral" => Map.has_key?(s.ephemeral, n),
+      "state" =>
+        cond do
+          is_map(status) -> to_string(status.state)
+          MapSet.member?(s.crashed, n) -> "crashed"
+          true -> "stopped"
+        end,
+      "queued" => (is_map(status) && status.queued) || 0,
+      "turns" => (is_map(status) && status.agent_state[:turns]) || 0,
+      "has_session" => is_binary(spec["session_id"])
+    }
+  end
+
+  defp safe_status(pid) do
+    :gen_statem.call(pid, :status, 2_000)
+  catch
+    :exit, _ -> nil
+  end
+
+  defp store_spec(s, n, spec) do
+    if Map.has_key?(s.ephemeral, n),
+      do: put_in(s.ephemeral[n], spec),
+      else: put_in(s.agents[n], spec)
+  end
+
+  defp fetch_spec(s, n) do
+    case s.agents[n] || s.ephemeral[n] do
+      nil -> {:error, {:unknown_agent, n}}
+      spec -> {:ok, spec}
+    end
+  end
+
+  defp known?(s, n), do: Map.has_key?(s.agents, n) or Map.has_key?(s.ephemeral, n)
+
+  defp agents_using(s, p),
+    do: for({a, spec} <- Map.merge(s.agents, s.ephemeral), spec["persona"] == p, do: a)
+
+  defp valid_name(n),
+    do:
+      if(is_binary(n) and Regex.match?(@name_re, n), do: :ok, else: {:error, {:invalid_name, n}})
+
+  defp object(m) when is_map(m), do: :ok
+  defp object(_), do: {:error, :options_must_be_an_object}
+  defp or_error({:ok, v}, _), do: {:ok, v}
+  defp or_error(:error, e), do: {:error, e}
+  defp random_id(bytes), do: :crypto.strong_rand_bytes(bytes) |> Base.encode16(case: :lower)
+
+  defp save(%{store: {mod, ref}} = s) do
+    case mod.save(ref, %{"personas" => s.personas, "agents" => s.agents}) do
+      :ok -> :ok
+      {:error, reason} -> Logger.error("gen_agent_server: store save failed: #{inspect(reason)}")
+    end
+  end
+end

@@ -1,0 +1,224 @@
+defmodule GenAgentServer do
+  @moduledoc """
+  A general agent runner on top of `GenAgent`.
+
+    * **Personas** — named agent definitions: a backend (`"claude"`, `"codex"`,
+      or one you register) plus that backend's options (model, tools,
+      permissions, working directory, MCP servers, budget, ...).
+    * **Agents** — long-lived, named, built from a persona plus overrides.
+      Persisted with their backend session id; resumed after a crash or restart.
+    * **Jobs** — every prompt is a job with a string id and an explicit
+      lifecycle (`queued → running → completed | failed | cancelled | interrupted`).
+      Reads never consume results; jobs expire after a TTL; jobs can be awaited
+      with a timeout or cancelled.
+    * **`run/2`** — the subagent primitive: start a throwaway agent from a
+      persona, give it one task, dispose of it when the job finishes.
+
+  ## As a dependency
+
+      children = [
+        {GenAgentServer,
+         store: {GenAgentServer.Store.File, path: "priv/agents.json"},
+         base: %{"backend" => "claude", "options" => %{"model" => "haiku"}},
+         personas: %{"reader" => %{"options" => %{"tools" => ["Read", "Grep"]}}}}
+      ]
+
+      {:ok, "reviewer"} = GenAgentServer.start_agent("reviewer", persona: "reader")
+      {:ok, job} = GenAgentServer.ask("reviewer", "Summarize lib/foo.ex")
+      job["result"]["text"]
+
+      {:ok, job_id} = GenAgentServer.run("Find dead code in lib/", persona: "reader")
+      {:ok, job} = GenAgentServer.await(job_id, 120_000)
+
+  ## Standalone
+
+  `mix gen_agent_server.serve --http` or `--stdio` exposes everything as MCP
+  tools (requires the optional `:snodo` dependency). See `GenAgentServer.MCP`.
+
+  ## Options
+
+    * `:name` — instance name (default `GenAgentServer`). Every function takes
+      `server:` to address a non-default instance.
+    * `:store` — `{module, opts}` implementing `GenAgentServer.Store`
+      (default `GenAgentServer.Store.Memory`).
+    * `:base` — base layer under every persona: `%{"backend" => ..., "options" => %{...}}`.
+    * `:personas`, `:agents` — seeds; saved state wins on conflict.
+    * `:backends` — extra or replacement backends, see `GenAgentServer.Backends`.
+    * `:max_agents` (32), `:job_ttl_ms` (1h), `:max_jobs` (1000).
+  """
+
+  use Supervisor
+
+  @default __MODULE__
+  @call 15_000
+
+  def child_spec(opts) do
+    %{
+      id: Keyword.get(opts, :name, @default),
+      start: {__MODULE__, :start_link, [opts]},
+      type: :supervisor
+    }
+  end
+
+  def start_link(opts \\ []) do
+    name = Keyword.get(opts, :name, @default)
+    Supervisor.start_link(__MODULE__, Keyword.put(opts, :name, name), name: name)
+  end
+
+  @impl true
+  def init(opts) do
+    name = Keyword.fetch!(opts, :name)
+    manager = manager(name)
+
+    children = [
+      {GenAgentServer.Manager, Keyword.put(opts, :name, manager)},
+      {GenAgentServer.Jobs,
+       Keyword.merge(Keyword.take(opts, [:job_ttl_ms, :max_jobs]),
+         name: jobs(name),
+         manager: manager
+       )}
+    ]
+
+    Supervisor.init(children, strategy: :rest_for_one)
+  end
+
+  # ------------------------------------------------------------- personas
+
+  @doc "Names of available backends."
+  def backends(opts \\ []), do: GenServer.call(manager(opts), :backends)
+
+  @doc "All personas as `%{name => persona}`."
+  def list_personas(opts \\ []), do: GenServer.call(manager(opts), :persona_list)
+
+  def get_persona(name, opts \\ []), do: GenServer.call(manager(opts), {:persona_get, name})
+
+  @doc """
+  Create or replace a persona. `attrs` is `%{"description", "backend", "options"}`.
+  The resolved options are validated by the backend before anything is saved.
+  Running agents pick up changes on `update_agent/3`.
+  """
+  def put_persona(name, attrs, opts \\ []),
+    do: GenServer.call(manager(opts), {:persona_put, name, stringify(attrs)})
+
+  def delete_persona(name, opts \\ []), do: GenServer.call(manager(opts), {:persona_delete, name})
+
+  # --------------------------------------------------------------- agents
+
+  @doc """
+  Start a persistent agent. Options: `:persona`, `:backend`, `:options`
+  (string-keyed overrides on top of the persona).
+  """
+  def start_agent(name, opts \\ []) do
+    attrs = %{
+      "persona" => opts[:persona],
+      "backend" => opts[:backend],
+      "options" => stringify(opts[:options] || %{})
+    }
+
+    GenServer.call(manager(opts), {:agent_start, name, attrs}, @call)
+  end
+
+  @doc """
+  Change an agent's definition and restart it, keeping its conversation.
+  `changes`: `"persona"`, `"backend"`, `"options"` (merged; null unsets),
+  `"replace_options"`, `"reset_session"`, `"force"` (interrupt if busy).
+  Switching backend always starts a new session.
+  """
+  def update_agent(name, changes, opts \\ []),
+    do: GenServer.call(manager(opts), {:agent_update, name, stringify(changes)}, @call)
+
+  @doc "Stop and forget an agent."
+  def stop_agent(name, opts \\ []), do: GenServer.call(manager(opts), {:agent_stop, name}, @call)
+
+  def get_agent(name, opts \\ []), do: GenServer.call(manager(opts), {:agent_get, name})
+  def list_agents(opts \\ []), do: GenServer.call(manager(opts), :agent_list)
+
+  @doc "Push an external event into an agent (`handle_event/2` turns it into a turn)."
+  def notify(name, event, opts \\ []) do
+    case GenServer.call(manager(opts), {:whereis, name}) do
+      nil -> {:error, {:unknown_agent, name}}
+      pid -> GenAgent.Client.notify(pid, event)
+    end
+  end
+
+  # ----------------------------------------------------------------- jobs
+
+  @doc "Queue a prompt on an agent. Returns a job id immediately."
+  def submit(agent, prompt, opts \\ []) when is_binary(prompt),
+    do:
+      GenServer.call(
+        jobs(opts),
+        {:submit, agent, prompt, Map.new(Keyword.take(opts, [:label, :ephemeral]))},
+        @call
+      )
+
+  @doc "Submit and wait. Returns the job (possibly still running if `timeout` passed)."
+  def ask(agent, prompt, opts \\ []) do
+    with {:ok, id} <- submit(agent, prompt, opts),
+         do: await(id, Keyword.get(opts, :timeout, 300_000), opts)
+  end
+
+  @doc """
+  The subagent primitive: start a throwaway agent (from `:persona`,
+  `:backend`, `:options`), submit `prompt`, and dispose of the agent when the
+  job finishes. Returns `{:ok, job_id}`.
+  """
+  def run(prompt, opts \\ []) do
+    attrs = %{
+      "persona" => opts[:persona],
+      "backend" => opts[:backend],
+      "options" => stringify(opts[:options] || %{}),
+      "ephemeral" => true
+    }
+
+    with {:ok, agent} <- GenServer.call(manager(opts), {:agent_start, nil, attrs}, @call) do
+      case submit(agent, prompt, Keyword.put(opts, :ephemeral, true)) do
+        {:ok, id} ->
+          {:ok, id}
+
+        error ->
+          stop_agent(agent, opts)
+          error
+      end
+    end
+  end
+
+  @doc "Wait up to `timeout` ms for a job to finish; returns the job either way."
+  def await(job_id, timeout \\ 300_000, opts \\ []),
+    do: GenServer.call(jobs(opts), {:await, job_id, timeout}, timeout + 5_000)
+
+  @doc "Read a job without consuming it."
+  def get_job(job_id, opts \\ []) do
+    case :ets.lookup(GenAgentServer.Jobs.table(jobs(opts)), job_id) do
+      [{_, job, _}] -> {:ok, job}
+      [] -> {:error, {:unknown_job, job_id}}
+    end
+  end
+
+  @doc "List jobs, newest first. Filters: `:agent`, `:status`, `:limit` (50)."
+  def list_jobs(opts \\ []) do
+    GenAgentServer.Jobs.table(jobs(opts))
+    |> :ets.tab2list()
+    |> Enum.map(&elem(&1, 1))
+    |> Enum.filter(&(is_nil(opts[:agent]) or &1["agent"] == opts[:agent]))
+    |> Enum.filter(&(is_nil(opts[:status]) or &1["status"] == opts[:status]))
+    |> Enum.sort_by(& &1["submitted_at"], :desc)
+    |> Enum.take(Keyword.get(opts, :limit, 50))
+  end
+
+  @doc "Cancel a queued job or interrupt a running one."
+  def cancel(job_id, opts \\ []), do: GenServer.call(jobs(opts), {:cancel, job_id}, @call)
+
+  # -------------------------------------------------------------- helpers
+
+  defp instance(opts) when is_list(opts), do: Keyword.get(opts, :server, @default)
+  defp instance(name) when is_atom(name), do: name
+  defp manager(opts), do: Module.concat(instance(opts), Manager)
+  defp jobs(opts), do: Module.concat(instance(opts), Jobs)
+
+  defp stringify(%{} = map) when not is_struct(map),
+    do: Map.new(map, fn {k, v} -> {to_string(k), stringify(v)} end)
+
+  defp stringify(list) when is_list(list), do: Enum.map(list, &stringify/1)
+  defp stringify(v), do: v
+end
