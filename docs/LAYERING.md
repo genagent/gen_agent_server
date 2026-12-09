@@ -18,13 +18,20 @@ gen_agent_claude 0.6 and gen_agent_codex 0.9):
 
 | Former gap | Former workaround in gen_agent_server | What replaced it |
 | --- | --- | --- |
-| `resume_session/2` was a callback nothing called | `Resumable` built wrapper backend modules at runtime | `GenAgent.start_agent(..., resume: session_id)`. The server only adds policy: a stored session that cannot be resumed (`{:backend_start_failed, reason}`, including `{:resume_unsupported, backend}`) logs a warning and starts fresh instead of failing the agent |
-| Backends didn't describe their options | `Backends.@builtin` hard-coded enum/reserved keys; `MCP.References` hand-wrote option docs; validation ran through `start_session/1` | `GenAgent.Backend.options_schema/1` drives enum conversion, reserved (`internal: true`) keys and the `options_reference` tool; `GenAgent.Backend.validate_options/2` validates. `atom_values`/`reserved` and the `start_session/1` probe remain only for custom backends without a schema |
+| `resume_session/2` was a callback nothing called | `Resumable` built wrapper backend modules at runtime | `GenAgent.start_agent(..., resume: session_id)`. The server adds policy: `{:resume_unsupported, _}` logs a warning, starts fresh and saves the cleared id; invalid stored ids are cleared; other startup failures are surfaced. The bundled adapters defer the real resume to the first prompt, so a missing conversation is a job error (recover with `reset_session: true`) until gen_agent classifies it (open gap, see below) |
+| Backends didn't describe their options | `Backends.@builtin` hard-coded enum/reserved keys; `MCP.References` hand-wrote option docs; validation ran through `start_session/1` | `GenAgent.Backend.options_schema/1` drives enum conversion, reserved (`internal: true`) keys and the `options_reference` tool; `GenAgent.Backend.validate_options/2` validates. The `start_session/1` probe remains for backends without a schema or `check_options/1` (a schema alone cannot express every rule), and `atom_values`/`reserved` for custom backends without a schema |
 | Usage shape differed by backend; Claude's translator dropped cache counters | `Jobs` read Claude cache tokens from the raw terminal event; `Usage` accepted legacy key aliases | Normalized usage keys (`input_tokens` inclusive of cache, `cached_input_tokens`, `cache_write_input_tokens`, ...) from every adapter; the server reads only those |
 | Session id only known on a completed result | the manager persisted it from `handle_response/3` | The `:session` event delivers it mid-turn; `GenAgentServer.Agent.handle_stream_event/2` hands it to the manager at once, so a watchdog kill, interrupt or restart resumes the same conversation |
 
-Everything the server needed from gen_agent is now upstream. What stays in
-this layer is policy: when to resume, falling back to a fresh session, and
+Still open upstream: a normalized "resume target not found" error. Claude
+reports a missing session as an `error_during_execution` result and Codex as
+an exit with a stderr message, both on the first prompt, and recognising them
+is the adapters' job. Until then the server does not match CLI messages;
+`Backends.resume_target_missing?/1` is the single hook to fill in.
+
+What stays in this layer is policy: when to resume, the fresh-start fallback,
+launch tokens that keep a late session report from undoing a reset, migrating
+stored options a schema now marks internal, repairing invalid definitions, and
 which options a host exposes.
 
 Not proposed for gen_agent: cross-agent admission limits, job records,
