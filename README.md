@@ -92,7 +92,9 @@ in a module that does.
 
 `GenAgentServer.Store.File` (JSON file, atomic writes, mode 0600) and
 `GenAgentServer.Store.Memory`. Implement `GenAgentServer.Store` to use
-anything else. Jobs are not persisted.
+anything else. Jobs are not persisted. If a mutation succeeds in memory but
+the save fails, the Elixir API returns `{:ok, result, [persisted: false, warning: message]}`.
+MCP returns the successful result with a `"warning"` field.
 
 ### Usage and telemetry
 

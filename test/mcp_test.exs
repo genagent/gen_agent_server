@@ -178,7 +178,10 @@ defmodule GenAgentServer.MCPTest do
   end
 
   @tag :tmp_dir
-  test "store write failures reach MCP and leave Manager and Jobs running", %{c: c, path: path} do
+  test "failed persistence gives a success warning and leaves the runner alive", %{
+    c: c,
+    path: path
+  } do
     assert {false, _} = call(c, "agent_start", %{"agent" => "a"})
     manager = Process.whereis(GenAgentServer.Manager)
     jobs = Process.whereis(GenAgentServer.Jobs)
@@ -186,8 +189,18 @@ defmodule GenAgentServer.MCPTest do
     File.rm!(path)
     File.mkdir!(path)
 
-    assert {true, message} = call(c, "persona_put", %{"persona" => "added", "options" => %{}})
-    assert message =~ "change applied in memory, but store save failed"
+    assert {false, %{"ok" => true, "warning" => "change applied but not persisted: " <> _}} =
+             call(c, "persona_put", %{"persona" => "added", "options" => %{}})
+
+    assert {:ok, "b", [persisted: false, warning: "change applied but not persisted: " <> _]} =
+             GenAgentServer.start_agent("b")
+
+    assert is_pid(GenAgent.whereis("b"))
+
+    assert {false, %{"ok" => true, "warning" => "change applied but not persisted: " <> _}} =
+             call(c, "agent_stop", %{"agent" => "b"})
+
+    assert {:error, {:unknown_agent, "b"}} = GenAgentServer.get_agent("b")
     assert {false, _} = call(c, "persona_get", %{"persona" => "added"})
 
     assert {false, %{"job" => %{"status" => "completed"}}} =

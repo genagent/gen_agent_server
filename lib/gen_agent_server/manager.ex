@@ -140,7 +140,7 @@ defmodule GenAgentServer.Manager do
 
       true ->
         s = %{s | personas: Map.delete(s.personas, n)}
-        {:reply, save(s), s}
+        {:reply, save(s, :ok), s}
     end
   end
 
@@ -209,7 +209,7 @@ defmodule GenAgentServer.Manager do
         else: s.deleted_seeds
 
     s = %{s | quarantined: Map.delete(s.quarantined, n), deleted_seeds: deleted_seeds}
-    {:reply, save(s), s}
+    {:reply, save(s, :ok), s}
   end
 
   def handle_call({:agent_stop, n}, _f, s) do
@@ -226,7 +226,7 @@ defmodule GenAgentServer.Manager do
           incarnations: Map.delete(s.incarnations, n)
       }
 
-      reply = if persistent?, do: save(s), else: :ok
+      reply = if persistent?, do: save(s, :ok), else: :ok
       {:reply, reply, notify(s, n)}
     else
       {:reply, {:error, {:unknown_agent, n}}, s}
@@ -708,7 +708,26 @@ defmodule GenAgentServer.Manager do
   defp object(_), do: {:error, :options_must_be_an_object}
   defp random_id(bytes), do: :crypto.strong_rand_bytes(bytes) |> Base.encode16(case: :lower)
 
-  defp save(%{store: {mod, ref}} = s, reply \\ :ok) do
+  defp save(s, reply) do
+    case save(s) do
+      :ok ->
+        reply
+
+      {:error, reason} ->
+        result =
+          case reply do
+            :ok -> :ok
+            {:ok, value} -> value
+          end
+
+        warning =
+          "change applied but not persisted: #{GenAgentServer.PublicError.describe(reason)}"
+
+        {:ok, result, [persisted: false, warning: warning]}
+    end
+  end
+
+  defp save(%{store: {mod, ref}} = s) do
     agents =
       Enum.reduce(s.quarantined, s.agents, fn {name, entry}, acc ->
         Map.put(acc, name, entry.definition)
@@ -723,14 +742,14 @@ defmodule GenAgentServer.Manager do
 
     case mod.save(ref, state) do
       :ok ->
-        reply
+        :ok
 
       {:error, reason} ->
         Logger.error(
           "gen_agent_server: store save failed: #{GenAgentServer.PublicError.describe(reason)}"
         )
 
-        {:error, {:store_save_failed, reason}}
+        {:error, reason}
     end
   end
 end

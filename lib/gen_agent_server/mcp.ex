@@ -414,6 +414,12 @@ if Code.ensure_loaded?(Snodo.Server) do
     def reply(:ok, _shape), do: {:ok, %{"ok" => true}}
     def reply({:ok, value}, shape), do: {:ok, Map.put(to_map(shape.(value)), "ok", true)}
 
+    def reply({:ok, value, [persisted: false, warning: warning]}, shape) do
+      result = if value == :ok, do: :ok, else: {:ok, value}
+      {:ok, response} = reply(result, shape)
+      {:ok, Map.put(response, "warning", warning)}
+    end
+
     def reply({:error, %GenAgent.Backend.Error{} = reason}, _shape),
       do:
         {:ok,
@@ -471,9 +477,6 @@ if Code.ensure_loaded?(Snodo.Server) do
     defp describe({:invalid_descendant, name, reason}),
       do:
         "this change would break persona #{inspect(PublicError.label(name))}, which extends it: #{describe(reason)}"
-
-    defp describe({:store_save_failed, reason}),
-      do: "change applied in memory, but store save failed: #{PublicError.describe(reason)}"
 
     defp describe(reason), do: PublicError.describe(reason)
   end
