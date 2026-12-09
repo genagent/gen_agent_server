@@ -171,9 +171,12 @@ defmodule GenAgentServer do
     # look it up and resubmit with what we found.
     case GenServer.call(jobs(opts), {:submit, agent, prompt, meta}, @call) do
       {:error, :lookup_needed} ->
-        case GenServer.call(manager(opts), {:job_target, agent}, @call) do
+        case lookup_target(agent, opts) do
           nil ->
             {:error, {:unknown_agent, agent}}
+
+          {:error, _} = e ->
+            e
 
           t ->
             GenServer.call(jobs(opts), {:submit, agent, prompt, Map.put(meta, :target, t)}, @call)
@@ -182,6 +185,12 @@ defmodule GenAgentServer do
       other ->
         other
     end
+  end
+
+  defp lookup_target(agent, opts) do
+    GenServer.call(manager(opts), {:job_target, agent}, 5_000)
+  catch
+    :exit, _ -> {:error, :manager_unavailable}
   end
 
   @doc "Submit and wait. Returns the job (possibly still running if `timeout` passed)."
@@ -203,13 +212,13 @@ defmodule GenAgentServer do
       "ephemeral" => true
     }
 
-    with {:ok, agent} <- GenServer.call(manager(opts), {:agent_start, nil, attrs}, @call) do
+    with {:ok, agent, inc} <- GenServer.call(manager(opts), {:agent_start_run, attrs}, @call) do
       case submit(agent, prompt, Keyword.put(opts, :ephemeral, true)) do
         {:ok, id} ->
           {:ok, id}
 
         error ->
-          stop_agent(agent, opts)
+          GenServer.call(manager(opts), {:agent_dispose, agent, inc}, @call)
           error
       end
     end

@@ -223,11 +223,12 @@ defmodule GenAgentServer.Manager do
 
   # Jobs subscribes once and gets every known agent's target; after that the
   # manager pushes changes, so Jobs never blocks on the manager to dispatch.
-  def handle_call({:subscribe, pid}, _f, s) do
-    targets =
-      for {n, spec} <- Map.merge(s.agents, s.ephemeral), into: %{}, do: {n, target(s, n, spec)}
-
-    {:reply, targets, %{s | listener: pid}}
+  # A run agent, with the incarnation its creator must dispose of on failure.
+  def handle_call({:agent_start_run, attrs}, f, s) do
+    case handle_call({:agent_start, nil, Map.put(attrs, "ephemeral", true)}, f, s) do
+      {:reply, {:ok, n}, s} -> {:reply, {:ok, n, s.incarnations[n]}, s}
+      other -> other
+    end
   end
 
   def handle_call({:job_target, n}, _f, s) do
@@ -258,6 +259,16 @@ defmodule GenAgentServer.Manager do
   end
 
   def handle_call({:ephemeral?, n}, _f, s), do: {:reply, Map.has_key?(s.ephemeral, n), s}
+
+  # Jobs subscribes asynchronously, so it never blocks on us to start.
+  @impl true
+  def handle_cast({:subscribe, pid}, s) do
+    targets =
+      for {n, spec} <- Map.merge(s.agents, s.ephemeral), into: %{}, do: {n, target(s, n, spec)}
+
+    send(pid, {:agent_snapshot, targets})
+    {:noreply, %{s | listener: pid}}
+  end
 
   # --------------------------------------------------------------- messages
   @impl true

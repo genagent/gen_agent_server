@@ -35,6 +35,7 @@ defmodule GenAgentServer.Jobs do
 
   @terminal ~w(completed failed cancelled interrupted)
   @sweep_ms 30_000
+  @orphan_grace_ms 2_000
 
   def start_link(opts),
     do: GenServer.start_link(__MODULE__, opts, name: Keyword.fetch!(opts, :name))
@@ -73,16 +74,11 @@ defmodule GenAgentServer.Jobs do
      }, {:continue, :subscribe}}
   end
 
-  # Runs before any call is handled. After a Jobs restart the snapshot can hold
-  # run agents whose jobs died with the old table: dispose of them.
+  # Asynchronous: until the snapshot arrives, submits fall back to the caller's
+  # lookup like any unknown agent.
   @impl true
   def handle_continue(:subscribe, s) do
-    targets = GenServer.call(s.manager, {:subscribe, self()}, :infinity)
-    s = Enum.reduce(targets, s, fn {n, t}, s -> put_target(s, n, t) end)
-
-    for {n, %{ephemeral: true, incarnation: inc}} <- targets,
-        do: spawn(fn -> GenServer.call(s.manager, {:agent_dispose, n, inc}) end)
-
+    GenServer.cast(s.manager, {:subscribe, self()})
     {:noreply, s}
   end
 
@@ -92,14 +88,16 @@ defmodule GenAgentServer.Jobs do
   # and resubmits with it (meta.target); it is applied only if newer than
   # what we know.
   def handle_call({:submit, agent, prompt, meta}, _from, s) do
-    s = if t = meta[:target], do: apply_target(s, agent, t), else: s
+    looked_up = meta[:target]
+    s = if looked_up, do: apply_target(s, agent, looked_up), else: s
     target = s.targets[agent]
 
     cond do
-      is_nil(target) and is_nil(meta[:target]) ->
+      is_nil(target) and is_nil(looked_up) ->
         {:reply, {:error, :lookup_needed}, s}
 
-      is_nil(target) ->
+      # Gone, or replaced by another agent of the same name since the lookup.
+      is_nil(target) or (looked_up && looked_up.incarnation != target.incarnation) ->
         {:reply, {:error, {:unknown_agent, agent}}, s}
 
       length(s.pending) >= s.max_pending ->
@@ -207,7 +205,7 @@ defmodule GenAgentServer.Jobs do
                 other
             end
 
-          send(me, {:cancel_result, id, ref, result})
+          send(me, {:cancel_result, id, ref, from, result})
         end)
 
         {:noreply, %{s | cancelling: Map.update(s.cancelling, id, [from], &[from | &1])}}
@@ -258,9 +256,17 @@ defmodule GenAgentServer.Jobs do
   # Callers still waiting were not answered by settlement (complete/5 answers
   # them with the terminal job). An accepted interrupt reports "cancelling";
   # anything else reports the job as it stands, with what the agent said.
-  def handle_info({:cancel_result, id, ref, result}, s) do
+  def handle_info({:cancel_result, id, ref, from, result}, s) do
     s = if result == {:ok, :cancelled}, do: settle(s, ref, "cancelled", nil, "cancelled"), else: s
-    {froms, cancelling} = Map.pop(s.cancelling, id, [])
+    # Each worker answers its own caller, if settlement has not already.
+    waiting = Map.get(s.cancelling, id, [])
+    froms = Enum.filter(waiting, &(&1 == from))
+
+    cancelling =
+      case List.delete(waiting, from) do
+        [] -> Map.delete(s.cancelling, id)
+        rest -> Map.put(s.cancelling, id, rest)
+      end
 
     job =
       case {lookup(s, id), result} do
@@ -273,6 +279,29 @@ defmodule GenAgentServer.Jobs do
     reply = if job, do: {:ok, job}, else: {:error, {:unknown_job, id}}
     Enum.each(froms, &GenServer.reply(&1, reply))
     {:noreply, %{s | cancelling: cancelling}}
+  end
+
+  # After a Jobs restart the snapshot can hold run agents whose jobs died with
+  # the old table. A run being set up right now has no job yet either, so
+  # wait a moment and dispose only of those that still have none.
+  def handle_info({:agent_snapshot, targets}, s) do
+    s = Enum.reduce(targets, s, fn {n, t}, s -> apply_target(s, n, t) end)
+    runs = for {n, %{ephemeral: true, incarnation: inc}} <- targets, do: {n, inc}
+    if runs != [], do: Process.send_after(self(), {:dispose_orphans, runs}, @orphan_grace_ms)
+    {:noreply, dispatch_pending(s)}
+  end
+
+  def handle_info({:dispose_orphans, runs}, s) do
+    claimed =
+      for {_, %{"agent" => n}, %{incarnation: inc}} <- :ets.tab2list(s.table),
+          into: MapSet.new(),
+          do: {n, inc}
+
+    for {n, inc} = run <- runs,
+        not MapSet.member?(claimed, run),
+        do: spawn(fn -> GenServer.call(s.manager, {:agent_dispose, n, inc}) end)
+
+    {:noreply, s}
   end
 
   def handle_info({:agent_target, n, target}, s),
@@ -514,7 +543,11 @@ defmodule GenAgentServer.Jobs do
   # Pushes and caller lookups can arrive out of order; the manager's sequence
   # number decides which is newer.
   defp apply_target(s, n, t) do
-    if newer?(s, n, t.seq),
+    # A dead pid in a lookup means the manager's own news is on its way or
+    # already applied; installing it could strand jobs as :restarting.
+    dead? = is_pid(t.pid) and not Process.alive?(t.pid)
+
+    if newer?(s, n, t.seq) and not dead?,
       do: put_target(%{s | tombstones: Map.delete(s.tombstones, n)}, n, t),
       else: s
   end

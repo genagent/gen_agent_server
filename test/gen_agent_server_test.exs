@@ -840,10 +840,48 @@ defmodule GenAgentServerTest do
       {:ok, _orphaned} = GenAgentServer.run("hi")
       jobs = Process.whereis(GenAgentServer.Jobs)
       Process.exit(jobs, :kill)
-      Process.sleep(100)
+      # orphans are disposed of after a grace period
+      Process.sleep(2_300)
       assert Process.whereis(GenAgentServer.Jobs) not in [nil, jobs]
       assert {:ok, id} = GenAgentServer.run("again")
       assert {:ok, %{"status" => "completed"}} = GenAgentServer.await(id, 2_000)
+    end
+
+    test "a lookup made before the name was recreated is refused", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      manager = Process.whereis(GenAgentServer.Manager)
+      jobs = Process.whereis(GenAgentServer.Jobs)
+      old = GenServer.call(manager, {:job_target, "a"})
+      :ok = GenAgentServer.stop_agent("a")
+
+      # Stale lookup with a dead pid, after the removal record has expired.
+      :sys.replace_state(jobs, &%{&1 | tombstones: %{}})
+
+      assert {:error, {:unknown_agent, "a"}} =
+               GenServer.call(jobs, {:submit, "a", "p", %{target: old}})
+
+      # Stale lookup while a new agent holds the name.
+      {:ok, _} = GenAgentServer.start_agent("a")
+
+      assert {:error, {:unknown_agent, "a"}} =
+               GenServer.call(jobs, {:submit, "a", "p", %{target: old}})
+
+      assert {:ok, %{"status" => "completed"}} = GenAgentServer.ask("a", "fresh", timeout: 2_000)
+    end
+
+    test "submitting to an unknown agent while the manager is stuck returns an error",
+         %{path: path} do
+      boot(path)
+      manager = Process.whereis(GenAgentServer.Manager)
+      :sys.suspend(manager)
+
+      try do
+        assert {:error, :manager_unavailable} = GenAgentServer.submit("ghost", "hi")
+        assert %{"running" => 0} = GenAgentServer.capacity()
+      after
+        :sys.resume(manager)
+      end
     end
 
     test "fan-out beyond max_agents works for ephemeral runs", %{path: path} do
