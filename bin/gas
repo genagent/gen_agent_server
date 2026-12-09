@@ -1,24 +1,114 @@
 #!/usr/bin/env python3
 """gas: call a gen_agent_server MCP tool over HTTP from the shell.
 
-  gas <tool> ['{"json": "args"}']      e.g. gas run '{"prompt": "hi", "persona": "reader"}'
+  gas <tool> [ARGS] [--file KEY=PATH]...
   gas tools                             list tools
+
+ARGS (optional JSON object), one of:
+  '{"json": "args"}'   inline JSON, e.g. gas run '{"prompt": "hi", "persona": "reader"}'
+  @path                read the JSON object from a UTF-8 file
+  - (or @-)            read the JSON object from stdin
+All forms must be a JSON object.
+
+--file KEY=PATH        set string argument KEY to the UTF-8 contents of PATH
+                       (PATH "-" reads stdin), e.g. gas run '{"persona": "reader"}' --file prompt=-
+                       Repeatable; combines with ARGS. A KEY already in ARGS, a
+                       repeated KEY, or more than one use of stdin is an error.
+                       File contents are used verbatim; a literal "@..." string
+                       inside inline JSON is never treated as a filename.
 
 Env: GEN_AGENT_SERVER_URL (default http://127.0.0.1:4790/mcp),
      GEN_AGENT_SERVER_TOKEN_FILE (default ~/.config/gen_agent_server/token).
 Prints the tool's structured result as JSON; exits 1 on a tool error.
 """
-import json, os, sys, urllib.request
+import argparse, json, os, sys, urllib.request
 
 url = os.environ.get("GEN_AGENT_SERVER_URL", "http://127.0.0.1:4790/mcp")
 token_file = os.path.expanduser(os.environ.get("GEN_AGENT_SERVER_TOKEN_FILE", "~/.config/gen_agent_server/token"))
 headers = {"content-type": "application/json", "accept": "application/json, text/event-stream",
            "mcp-protocol-version": "2025-06-18"}
 if os.path.exists(token_file):
-    headers["authorization"] = "Bearer " + open(token_file).read().strip()
+    with open(token_file) as f:
+        headers["authorization"] = "Bearer " + f.read().strip()
+
+def die(msg):
+    print("gas: " + msg, file=sys.stderr)
+    sys.exit(2)
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse may quote whole unrecognized arguments, including prompts.
+        die("expected one optional JSON object and repeatable --file KEY=PATH")
+
+def file_spec(spec):
+    key, sep, path = spec.partition("=")
+    if not (sep and key and path):
+        raise argparse.ArgumentTypeError("expected KEY=PATH")
+    return key, path
+
+def read_text(path):
+    """Read a UTF-8 file (or stdin for "-"); errors name the path, never contents."""
+    label = "stdin" if path == "-" else path
+    try:
+        if path == "-":
+            data = sys.stdin.buffer.read()
+        else:
+            with open(path, "rb") as f:
+                data = f.read()
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        die("not valid UTF-8: " + label)
+    except OSError as e:
+        die("cannot read %s: %s" % (label, e.strerror or "error"))
+
+def parse_args(argv):
+    p = Parser(prog="gas", add_help=False, allow_abbrev=False)
+    p.add_argument("args", nargs="?")
+    p.add_argument("--file", action="append", default=[], type=file_spec)
+    ns = p.parse_args(argv)
+
+    # ARGS source: inline JSON, "@path", or "-" / "@-" (stdin).
+    inline, args_path = ns.args, None
+    if ns.args == "-":
+        inline, args_path = None, "-"
+    elif ns.args is not None and ns.args.startswith("@"):
+        inline, args_path = None, ns.args[1:]
+        if not args_path:
+            die("@ requires a path")
+
+    # Reject duplicate inputs before reading from stdin.
+    keys = [k for k, _ in ns.file]
+    if len(set(keys)) != len(keys):
+        die("duplicate --file key")
+    paths = ([args_path] if args_path is not None else []) + [pa for _, pa in ns.file]
+    if paths.count("-") > 1:
+        die("stdin can only be used once")
+
+    text = read_text(args_path) if args_path is not None else inline
+    if text is None:
+        args = {}
+    else:
+        source = "stdin" if args_path == "-" else args_path or "inline arguments"
+        try:
+            args = json.loads(text)
+        except (ValueError, RecursionError):
+            die("invalid JSON in " + source)
+        if not isinstance(args, dict):
+            die("expected a JSON object in " + source)
+    for key in keys:
+        if key in args:
+            die("--file key already in ARGS: " + key)
+    for key, path in ns.file:
+        args[key] = read_text(path)
+    return args
 
 def rpc(method, params, id=1):
-    body = json.dumps({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).encode()
+    payload = {"jsonrpc": "2.0", "id": id, "method": method, "params": params}
+    try:
+        # Python's decoder accepts NaN, Infinity and overflowing exponents.
+        body = json.dumps(payload, allow_nan=False).encode()
+    except (ValueError, RecursionError):
+        die("cannot encode arguments as JSON: check number range and nesting")
     req = urllib.request.Request(url, body, headers)
     with urllib.request.urlopen(req, timeout=700) as r:
         raw = r.read().decode()
@@ -29,11 +119,13 @@ def rpc(method, params, id=1):
 if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
     print(__doc__); sys.exit(0)
 if sys.argv[1] == "tools":
+    if len(sys.argv) != 2:
+        die("tools takes no arguments")
     for t in rpc("tools/list", {})["result"]["tools"]:
         print(f'{t["name"]:20} {t.get("description", "")[:100]}')
     sys.exit(0)
 
-args = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
+args = parse_args(sys.argv[2:])
 resp = rpc("tools/call", {"name": sys.argv[1], "arguments": args})
 if "error" in resp:
     print(json.dumps(resp["error"], indent=2)); sys.exit(1)

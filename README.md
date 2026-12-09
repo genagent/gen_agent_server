@@ -353,6 +353,24 @@ Tools: `backends_list`, `options_reference`, `persona_list/get/put/delete`,
 `agent_list/get/start/update/stop/delete/notify`, `run`, `submit`, `job_wait`,
 `job_get`, `job_list`, `job_cancel`, `usage`.
 
+### Sending prompts from the shell
+
+`bin/gas` calls the HTTP server with the admin token by default. To use the
+runner role, set `GEN_AGENT_SERVER_TOKEN_FILE` to your runner token file.
+
+```sh
+bin/gas run '{"persona":"reader","wait_seconds":0}' --file prompt=task.txt
+bin/gas submit '{"agent":"reviewer"}' --file prompt=- < review.txt
+bin/gas job_get @job.json
+bin/gas job_get - < job.json
+```
+
+Use `@path` or `-` for a whole JSON object, such as `{"job_id":"job_…"}`.
+Use `--file KEY=PATH` for individual strings. The client reads UTF-8 locally
+and preserves line endings and shell characters. You can repeat `--file`
+with different keys and use stdin once. A JSON string like `"@notes"`
+stays literal. A key supplied both in JSON and with `--file` is an error.
+
 ## Claude Code and Codex plugins
 
 Install `gen-agent-runner` from a trusted checkout with Elixir and Mix on
