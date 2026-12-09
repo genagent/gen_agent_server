@@ -14,7 +14,13 @@ defmodule GenAgentServer.MCPTest do
     start_supervised!(
       {GenAgentServer,
        store: store,
-       backends: %{"fake" => %{module: GenAgentServer.FakeBackend, atom_values: ["mode"]}},
+       backends: %{
+         "fake" => %{
+           module: GenAgentServer.FakeBackend,
+           atom_values: ["mode"],
+           reserved: ["delay_ms"]
+         }
+       },
        base: %{"backend" => "fake", "options" => %{}},
        personas: %{"tagger" => %{"description" => "tags", "options" => %{"persona_tag" => "T"}}}}
     )
@@ -44,12 +50,19 @@ defmodule GenAgentServer.MCPTest do
     assert opts["mode"] =~ "text casing"
     assert opts["env"] =~ "sensitive"
     assert opts["watchdog_ms"]
+    # A registration's explicit reserved keys are rejected, so they are not offered.
+    refute Map.has_key?(opts, "delay_ms")
+    refute Map.has_key?(opts, "legacy_flag")
 
     assert {false, %{"options" => claude}} =
              call(c, "options_reference", %{"backend" => "claude"})
 
     assert claude["permission_mode"] =~ "accept_edits"
     assert claude["effort"] =~ "xhigh"
+    # Unions keep every member, with enum values in place of the atom.
+    assert claude["binary"] =~ "string | bundled"
+    assert claude["hermetic"] =~ "boolean"
+    assert claude["hermetic"] =~ "project"
     # internal options are not offered
     for key <- ~w(resume session_id stream_fn continue_session), do: refute(claude[key])
 

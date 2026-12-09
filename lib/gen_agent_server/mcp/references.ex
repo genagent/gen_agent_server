@@ -2,8 +2,9 @@ defmodule GenAgentServer.MCP.References do
   @moduledoc """
   Human/agent-readable option references, served by the options_reference
   tool. Built from the backend's own `GenAgent.Backend.options_schema/1`, so
-  the reference cannot drift from what the backend accepts. Options marked
-  `internal: true` are managed by the runner or the backend and are not listed.
+  the reference cannot drift from what the backend accepts. Options the runner
+  rejects (`GenAgentServer.Backends.reserved/1`: internal options and a
+  registration's explicit `reserved` keys) are not listed.
   """
 
   alias GenAgentServer.Backends
@@ -17,8 +18,12 @@ defmodule GenAgentServer.MCP.References do
         no_reference()
 
       schema ->
+        reserved = Backends.reserved(spec)
+
         schema
-        |> Enum.reject(fn {_key, option} -> option[:internal] end)
+        |> Enum.reject(fn {key, option} ->
+          option[:internal] == true or Atom.to_string(key) in reserved
+        end)
         |> Map.new(fn {key, option} -> {Atom.to_string(key), describe(option)} end)
         |> Map.put(
           "watchdog_ms",
@@ -43,11 +48,19 @@ defmodule GenAgentServer.MCP.References do
     |> Enum.join(" ")
   end
 
-  defp type(%{values: [_ | _] = values}),
-    do: "(" <> Enum.map_join(values, " | ", &Atom.to_string/1) <> ")"
+  # Every member of a union is shown; `:atom` is replaced by its enum values.
+  defp type(%{type: types} = option) do
+    values = option[:values]
 
-  defp type(%{type: types}) do
-    "(" <> (types |> List.wrap() |> Enum.map_join(" | ", &type_name/1)) <> ")"
+    names =
+      types
+      |> List.wrap()
+      |> Enum.flat_map(fn
+        :atom when is_list(values) and values != [] -> Enum.map(values, &Atom.to_string/1)
+        other -> [type_name(other)]
+      end)
+
+    "(" <> Enum.join(names, " | ") <> ")"
   end
 
   defp type_name(:string_pairs), do: "[[name, value]]"
