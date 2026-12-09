@@ -181,6 +181,91 @@ defmodule GenAgentServerTest do
     end
   end
 
+  describe "concurrency" do
+    defp running_count, do: GenAgentServer.capacity()["running"]
+
+    test "global limit queues excess runs and drains them", %{path: path} do
+      boot(path, max_concurrent: 2)
+      ids = for _ <- 1..5, do: elem(GenAgentServer.run("slow:200"), 1)
+      Process.sleep(50)
+      assert %{"running" => 2, "queued" => 3} = GenAgentServer.capacity()
+      statuses = Enum.map(ids, &elem(GenAgentServer.get_job(&1), 1)["status"])
+      assert Enum.count(statuses, &(&1 == "running")) == 2
+      assert Enum.count(statuses, &(&1 == "queued")) == 3
+      jobs = Enum.map(ids, &elem(GenAgentServer.await(&1, 5_000), 1))
+      assert Enum.all?(jobs, &(&1["status"] == "completed"))
+      assert running_count() == 0
+    end
+
+    test "per-backend limit leaves other backends unaffected", %{path: path} do
+      backends =
+        Map.put(@backends, "fake2", %{module: GenAgentServer.FakeBackend, atom_values: ["mode"]})
+
+      boot(path,
+        backends: backends,
+        max_concurrent: 10,
+        max_concurrent_per_backend: %{"fake" => 1}
+      )
+
+      a = for _ <- 1..3, do: elem(GenAgentServer.run("slow:200"), 1)
+      b = for _ <- 1..3, do: elem(GenAgentServer.run("slow:200", backend: "fake2"), 1)
+      Process.sleep(50)
+      assert %{"running_by_backend" => %{"fake" => 1, "fake2" => 3}} = GenAgentServer.capacity()
+      Enum.each(a ++ b, &({:ok, %{"status" => "completed"}} = GenAgentServer.await(&1, 5_000)))
+    end
+
+    test "one job per agent at a time, in submission order", %{path: path} do
+      boot(path, max_concurrent: 10)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      ids = for i <- 1..3, do: elem(GenAgentServer.submit("a", "slow:5#{i}"), 1)
+      Process.sleep(20)
+
+      assert [%{"status" => "running"}, %{"status" => "queued"}, %{"status" => "queued"}] =
+               Enum.map(ids, &elem(GenAgentServer.get_job(&1), 1))
+
+      jobs = Enum.map(ids, &elem(GenAgentServer.await(&1, 5_000), 1))
+      starts = Enum.map(jobs, & &1["started_at"])
+      assert starts == Enum.sort(starts)
+    end
+
+    test "cancelling a job that is waiting for capacity", %{path: path} do
+      boot(path, max_concurrent: 1)
+      {:ok, first} = GenAgentServer.run("slow:300")
+      {:ok, waiting} = GenAgentServer.run("hi")
+      assert {:ok, %{"status" => "cancelled"}} = GenAgentServer.cancel(waiting)
+      assert {:ok, %{"status" => "completed"}} = GenAgentServer.await(first, 5_000)
+      assert GenAgentServer.capacity()["queued"] == 0
+      Process.sleep(100)
+      # the cancelled run's ephemeral agent is disposed too
+      assert Enum.all?(GenAgentServer.list_agents(), &(not &1["ephemeral"]))
+    end
+
+    test "a queued job reaches the agent after it crashes and restarts", %{path: path} do
+      boot(path, max_concurrent: 1)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, _} = GenAgentServer.start_agent("b")
+      {:ok, blocker} = GenAgentServer.submit("b", "slow:300")
+      {:ok, queued} = GenAgentServer.submit("a", "after-restart")
+      Process.exit(GenAgent.whereis("a"), :kill)
+      assert {:ok, %{"status" => "completed"}} = GenAgentServer.await(blocker, 5_000)
+
+      assert {:ok, %{"status" => "completed", "result" => %{"text" => t}}} =
+               GenAgentServer.await(queued, 5_000)
+
+      assert t =~ "after-restart"
+    end
+
+    test "fan-out beyond max_agents works for ephemeral runs", %{path: path} do
+      boot(path, max_agents: 2, max_concurrent: 4)
+      ids = for _ <- 1..10, do: elem(GenAgentServer.run("hi"), 1)
+
+      assert Enum.all?(
+               ids,
+               &match?({:ok, %{"status" => "completed"}}, GenAgentServer.await(&1, 5_000))
+             )
+    end
+  end
+
   describe "persistence and recovery" do
     test "agents and sessions survive a restart", %{path: path} do
       boot(path)

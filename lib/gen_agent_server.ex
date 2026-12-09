@@ -48,7 +48,11 @@ defmodule GenAgentServer do
       (per-backend defaults, e.g. `%{"claude" => %{"model" => "haiku"}}`).
     * `:personas`, `:agents` — seeds; saved state wins on conflict.
     * `:backends` — extra or replacement backends, see `GenAgentServer.Backends`.
-    * `:max_agents` (32), `:job_ttl_ms` (1h), `:max_jobs` (1000).
+    * `:max_concurrent` (8) — turns in flight across all agents; further jobs
+      wait as `"queued"`. `:infinity` disables the limit.
+    * `:max_concurrent_per_backend` — e.g. `%{"codex" => 2}`.
+    * `:max_agents` (32 persistent), `:max_ephemeral` (256 `run` agents),
+      `:job_ttl_ms` (1h), `:max_jobs` (1000 retained).
   """
 
   use Supervisor
@@ -77,7 +81,8 @@ defmodule GenAgentServer do
     children = [
       {GenAgentServer.Manager, Keyword.put(opts, :name, manager)},
       {GenAgentServer.Jobs,
-       Keyword.merge(Keyword.take(opts, [:job_ttl_ms, :max_jobs]),
+       Keyword.merge(
+         Keyword.take(opts, [:job_ttl_ms, :max_jobs, :max_concurrent, :max_concurrent_per_backend]),
          name: jobs(name),
          manager: manager
        )}
@@ -209,6 +214,9 @@ defmodule GenAgentServer do
     |> Enum.sort_by(& &1["submitted_at"], :desc)
     |> Enum.take(Keyword.get(opts, :limit, 50))
   end
+
+  @doc "Concurrency limits and current load: running, running_by_backend, queued."
+  def capacity(opts \\ []), do: GenServer.call(jobs(opts), :capacity)
 
   @doc "Cancel a queued job or interrupt a running one."
   def cancel(job_id, opts \\ []), do: GenServer.call(jobs(opts), {:cancel, job_id}, @call)

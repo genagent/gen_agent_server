@@ -26,6 +26,7 @@ defmodule GenAgentServer.Manager do
       backends: Backends.registry(Keyword.get(opts, :backends, %{})),
       base: Keyword.get(opts, :base, %{}),
       max_agents: Keyword.get(opts, :max_agents, 32),
+      max_ephemeral: Keyword.get(opts, :max_ephemeral, 256),
       personas: Map.merge(Keyword.get(opts, :personas, %{}), saved["personas"] || %{}),
       agents: Map.merge(Keyword.get(opts, :agents, %{}), saved["agents"] || %{}),
       ephemeral: %{},
@@ -116,11 +117,7 @@ defmodule GenAgentServer.Manager do
     with :ok <- valid_name(n),
          :ok <- object(spec["options"]),
          :ok <- if(known?(s, n), do: {:error, {:already_exists, n}}, else: :ok),
-         :ok <-
-           if(map_size(s.pids) >= s.max_agents,
-             do: {:error, {:max_agents, s.max_agents}},
-             else: :ok
-           ),
+         :ok <- capacity(s, ephemeral?),
          {:ok, s} <- launch(n, spec, s) do
       s = if ephemeral?, do: put_in(s.ephemeral[n], spec), else: put_in(s.agents[n], spec)
       save(s)
@@ -202,6 +199,17 @@ defmodule GenAgentServer.Manager do
 
   def handle_call({:whereis, n}, _f, s), do: {:reply, Map.get(s.pids, n), s}
 
+  def handle_call({:agent_meta, n}, _f, s) do
+    case fetch_spec(s, n) do
+      {:ok, spec} ->
+        {backend, _} = resolve(s, spec)
+        {:reply, %{"backend" => backend, "persona" => spec["persona"]}, s}
+
+      _ ->
+        {:reply, nil, s}
+    end
+  end
+
   def handle_call({:ephemeral?, n}, _f, s), do: {:reply, Map.has_key?(s.ephemeral, n), s}
 
   # --------------------------------------------------------------- messages
@@ -261,6 +269,18 @@ defmodule GenAgentServer.Manager do
         {:error, _} -> {:noreply, %{s | crashed: MapSet.put(s.crashed, n)}}
       end
     end
+  end
+
+  # Ephemeral (run) agents have their own, larger limit: they are cheap
+  # processes, and turn concurrency is bounded by the jobs queue instead.
+  defp capacity(s, true = _ephemeral?) do
+    if map_size(s.ephemeral) >= s.max_ephemeral,
+      do: {:error, {:max_ephemeral, s.max_ephemeral}},
+      else: :ok
+  end
+
+  defp capacity(s, false) do
+    if map_size(s.agents) >= s.max_agents, do: {:error, {:max_agents, s.max_agents}}, else: :ok
   end
 
   defp abnormal?(reason),

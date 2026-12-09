@@ -4,6 +4,14 @@ defmodule GenAgentServer.Jobs do
   #
   #   queued -> running -> completed | failed | cancelled | interrupted
   #
+  # Admission: a job stays "queued" here until it can be dispatched, then goes
+  # "running". Dispatch requires (1) a free global slot (:max_concurrent turns
+  # in flight), (2) a free slot for the agent's backend
+  # (:max_concurrent_per_backend), and (3) no other job of ours in flight on
+  # the same agent, so each agent runs our jobs one at a time in FIFO order.
+  # The agent pid is resolved at dispatch, so a job queued behind an agent
+  # crash reaches the restarted agent.
+  #
   # Jobs live in a protected ETS table: reads never consume results. Terminal
   # jobs expire after :job_ttl_ms. Waiters block until a job finishes or their
   # timeout passes, then get the job as it stands. Stream events update
@@ -32,6 +40,11 @@ defmodule GenAgentServer.Jobs do
        manager: Keyword.fetch!(opts, :manager),
        ttl: Keyword.get(opts, :job_ttl_ms, 3_600_000),
        max_jobs: Keyword.get(opts, :max_jobs, 1_000),
+       limit: Keyword.get(opts, :max_concurrent, 8),
+       backend_limits: Keyword.get(opts, :max_concurrent_per_backend, %{}),
+       pending: [],
+       inflight: %{},
+       busy: MapSet.new(),
        refs: %{},
        monitors: %{},
        waiters: %{}
@@ -41,18 +54,18 @@ defmodule GenAgentServer.Jobs do
   # ------------------------------------------------------------------ calls
   @impl true
   def handle_call({:submit, agent, prompt, meta}, _from, s) do
-    case GenServer.call(s.manager, {:whereis, agent}) do
+    case GenServer.call(s.manager, {:agent_meta, agent}) do
       nil ->
         {:reply, {:error, {:unknown_agent, agent}}, s}
 
-      pid ->
-        mon = Process.monitor(pid)
-        {:submitted, ref} = Client.submit_with_completion(pid, prompt, self(), stream_to: self())
+      agent_meta ->
         id = "job_" <> (:crypto.strong_rand_bytes(6) |> Base.encode16(case: :lower))
 
         job = %{
           "id" => id,
           "agent" => agent,
+          "persona" => agent_meta["persona"],
+          "backend" => agent_meta["backend"],
           "status" => "queued",
           "prompt" => preview(prompt),
           "ephemeral" => meta[:ephemeral] == true,
@@ -65,11 +78,23 @@ defmodule GenAgentServer.Jobs do
           "error" => nil
         }
 
-        :ets.insert(s.table, {id, job, %{ref: ref, pid: pid, mon: mon}})
-
-        {:reply, {:ok, id},
-         %{s | refs: Map.put(s.refs, ref, id), monitors: Map.put(s.monitors, mon, id)}}
+        :ets.insert(s.table, {id, job, %{prompt: prompt, ref: nil, pid: nil, mon: nil}})
+        s = dispatch_pending(%{s | pending: s.pending ++ [id]})
+        {:reply, {:ok, id}, s}
     end
+  end
+
+  def handle_call(:capacity, _from, s) do
+    by_backend = Enum.frequencies(Map.values(s.inflight))
+
+    {:reply,
+     %{
+       "max_concurrent" => s.limit,
+       "max_concurrent_per_backend" => s.backend_limits,
+       "running" => map_size(s.inflight),
+       "running_by_backend" => by_backend,
+       "queued" => length(s.pending)
+     }, s}
   end
 
   def handle_call({:await, id, timeout}, from, s) do
@@ -95,6 +120,13 @@ defmodule GenAgentServer.Jobs do
 
       [{_, %{"status" => st} = job, _}] when st in @terminal ->
         {:reply, {:ok, job}, s}
+
+      [{_, _job, %{ref: nil}}] ->
+        # Not dispatched yet: drop it from our queue.
+        s =
+          complete(%{s | pending: List.delete(s.pending, id)}, id, "cancelled", nil, "cancelled")
+
+        {:reply, {:ok, lookup(s, id)}, s}
 
       [{_, job, %{ref: ref, pid: pid}}] ->
         # A queued tell is removed; the in-flight one is interrupted. The
@@ -254,30 +286,96 @@ defmodule GenAgentServer.Jobs do
   end
 
   defp tool_name(%{data: data}) when is_map(data),
-    do: to_string(data[:name] || data["name"] || data[:tool] || data["tool"] || "?")
+    do:
+      to_string(data[:name] || data["name"] || data[:tool] || data["tool"] || data["type"] || "?")
 
   defp tool_name(_), do: "?"
 
   defp settle(s, ref, status, result, error) do
     case Map.pop(s.refs, ref) do
-      {nil, _} ->
-        s
+      {nil, _} -> s
+      {id, refs} -> %{s | refs: refs} |> complete(id, status, result, error) |> dispatch_pending()
+    end
+  end
 
-      {id, refs} ->
-        job = finish(s, id, status, result, error)
-        [{_, _, %{mon: mon}}] = :ets.lookup(s.table, id)
-        Process.demonitor(mon, [:flush])
-        {waiters, rest} = Map.pop(s.waiters, id, [])
+  # Terminal bookkeeping shared by dispatched and never-dispatched jobs.
+  # Callers run dispatch_pending/1 afterwards when a slot may have freed.
+  defp complete(s, id, status, result, error) do
+    job = finish(s, id, status, result, error)
+    [{_, _, priv}] = :ets.lookup(s.table, id)
+    if priv.mon, do: Process.demonitor(priv.mon, [:flush])
+    {waiters, rest} = Map.pop(s.waiters, id, [])
 
-        Enum.each(waiters, fn {from, timer} ->
-          Process.cancel_timer(timer)
-          GenServer.reply(from, {:ok, job})
-        end)
+    Enum.each(waiters, fn {from, timer} ->
+      Process.cancel_timer(timer)
+      GenServer.reply(from, {:ok, job})
+    end)
 
-        if job["ephemeral"],
-          do: spawn(fn -> GenServer.call(s.manager, {:agent_stop, job["agent"]}) end)
+    if job["ephemeral"],
+      do: spawn(fn -> GenServer.call(s.manager, {:agent_stop, job["agent"]}) end)
 
-        %{s | refs: refs, waiters: rest, monitors: Map.delete(s.monitors, mon)}
+    busy = if Map.has_key?(s.inflight, id), do: MapSet.delete(s.busy, job["agent"]), else: s.busy
+
+    %{
+      s
+      | waiters: rest,
+        monitors: Map.delete(s.monitors, priv.mon),
+        inflight: Map.delete(s.inflight, id),
+        busy: busy
+    }
+  end
+
+  # Walk the queue in FIFO order, dispatching every job whose agent is free
+  # and whose backend and the global limit have room. Jobs that cannot go yet
+  # keep their place.
+  defp dispatch_pending(s) do
+    {s, keep} =
+      Enum.reduce(s.pending, {s, []}, fn id, {s, keep} ->
+        case lookup(s, id) do
+          %{"status" => "queued", "agent" => agent, "backend" => backend} ->
+            cond do
+              not room?(s.limit, map_size(s.inflight)) -> {s, [id | keep]}
+              MapSet.member?(s.busy, agent) -> {s, [id | keep]}
+              not room?(s.backend_limits[backend], backend_load(s, backend)) -> {s, [id | keep]}
+              true -> {dispatch(s, id, agent, backend), keep}
+            end
+
+          _gone_or_terminal ->
+            {s, keep}
+        end
+      end)
+
+    %{s | pending: Enum.reverse(keep)}
+  end
+
+  defp room?(nil, _load), do: true
+  defp room?(:infinity, _load), do: true
+  defp room?(limit, load), do: load < limit
+
+  defp backend_load(s, backend), do: Enum.count(s.inflight, fn {_, b} -> b == backend end)
+
+  defp dispatch(s, id, agent, backend) do
+    case GenServer.call(s.manager, {:whereis, agent}) do
+      nil ->
+        complete(s, id, "failed", nil, {:agent_gone, agent})
+
+      pid ->
+        [{_, job, priv}] = :ets.lookup(s.table, id)
+        mon = Process.monitor(pid)
+
+        {:submitted, ref} =
+          Client.submit_with_completion(pid, priv.prompt, self(), stream_to: self())
+
+        job = %{job | "status" => "running", "started_at" => now()}
+        :ets.insert(s.table, {id, job, %{priv | ref: ref, pid: pid, mon: mon}})
+
+        %{
+          s
+          | refs: Map.put(s.refs, ref, id),
+            monitors: Map.put(s.monitors, mon, id),
+            inflight: Map.put(s.inflight, id, backend),
+            busy: MapSet.put(s.busy, agent)
+        }
     end
   end
 
