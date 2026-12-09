@@ -24,7 +24,12 @@ defmodule GenAgentServer.TwoClientTest do
 
     admin_token = token()
     runner_token = token()
-    listener_opts = [port: loopback_port(), token: admin_token, runner_token: runner_token]
+
+    listener_opts = [
+      port: GenAgentServer.TestLoopback.port(),
+      token: admin_token,
+      runner_token: runner_token
+    ]
 
     start_instance(server_opts, listener_opts)
     url = "http://127.0.0.1:#{listener_opts[:port]}/mcp"
@@ -118,13 +123,6 @@ defmodule GenAgentServer.TwoClientTest do
   defp start_instance(server_opts, listener_opts) do
     start_supervised!({GenAgentServer, server_opts})
     start_supervised!(MCP.http_child_spec(listener_opts))
-  end
-
-  defp loopback_port do
-    assert {:ok, socket} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})
-    {:ok, port} = :inet.port(socket)
-    :ok = :gen_tcp.close(socket)
-    port
   end
 
   defp token, do: Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)

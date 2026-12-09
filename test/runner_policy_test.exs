@@ -277,7 +277,7 @@ defmodule GenAgentServer.RunnerPolicyTest do
 
   describe "HTTP tokens" do
     setup do
-      port = 40_000 + :rand.uniform(9_000)
+      port = GenAgentServer.TestLoopback.port()
 
       {mod, args} =
         GenAgentServer.MCP.http_child_spec(
