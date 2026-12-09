@@ -201,6 +201,16 @@ token file is `~/.config/gen_agent_server/token`, created with mode 0600.
 Binding to anything else is refused without `--allow-remote`, because
 personas can grant agents shell access. See `mix help gen_agent_server.serve`.
 
+Agents do not inherit the server's own credentials. Every agent launch (CLI
+backends with an `env` option) unsets `GEN_AGENT_SERVER_TOKEN`,
+`GEN_AGENT_SERVER_TOKEN_FILE`, `GEN_AGENT_SERVER_RUNNER_TOKEN` and
+`GEN_AGENT_SERVER_RUNNER_TOKEN_FILE` in the CLI's environment, plus any names
+given with `--scrub-env NAME` (repeatable, or `GEN_AGENT_SERVER_SCRUB_ENV`,
+comma separated; library option `scrub_env: [...]`). The adapters do this by
+passing `false` for the variable in `env`. Explicit persona or agent `env`
+still wins, so an operator can deliberately pass one through. The scrub is
+applied at launch and is not stored or shown in reads.
+
 Tools: `backends_list`, `options_reference`, `persona_list/get/put/delete`,
 `agent_list/get/start/update/stop/delete/notify`, `run`, `submit`, `job_wait`,
 `job_get`, `job_list`, `job_cancel`, `usage`.

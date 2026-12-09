@@ -29,6 +29,7 @@ defmodule GenAgentServer.Manager do
       store: {store_mod, store},
       backends: Backends.registry(Keyword.get(opts, :backends, %{})),
       base: Keyword.get(opts, :base, %{}),
+      scrub_env: Keyword.get(opts, :scrub_env, []),
       max_agents: Keyword.get(opts, :max_agents, 32),
       max_ephemeral: Keyword.get(opts, :max_ephemeral, 256),
       personas: Map.merge(Keyword.get(opts, :personas, %{}), saved["personas"] || %{}),
@@ -710,6 +711,7 @@ defmodule GenAgentServer.Manager do
   # session id is cleared when the stored one was invalid or unusable.
   defp launch(n, spec, s) do
     with {:ok, {backend, mod, opts, runner}} <- resolve_opts(s, spec) do
+      opts = Backends.scrub_env(Map.fetch!(s.backends, backend), opts, s.scrub_env)
       spec = spec |> bind_session(backend) |> clean_session(n)
       # Unique per launch: session reports from a superseded launch are ignored.
       launch_ref = random_id(8)

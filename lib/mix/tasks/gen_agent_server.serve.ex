@@ -22,6 +22,9 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
     * `--token-file PATH` — bearer token for HTTP (served and bridged). Default
       `~/.config/gen_agent_server/token`, created with mode 0600 when serving.
     * `--no-token` — serve HTTP without authentication (loopback only).
+    * `--scrub-env NAME` — also remove NAME from every agent's CLI environment
+      (repeatable; also `GEN_AGENT_SERVER_SCRUB_ENV`, comma separated). The
+      server's own token variables are always removed.
     * `--connect URL` — bridge stdio to an HTTP server instead of running one.
 
   Environment fallbacks: `GEN_AGENT_SERVER_URL` (as --connect),
@@ -41,7 +44,8 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
     token_file: :string,
     no_token: :boolean,
     connect: :string,
-    allow_remote: :boolean
+    allow_remote: :boolean,
+    scrub_env: :keep
   ]
 
   # The default claude_wrapper runner abandons the CLI process when a turn is
@@ -141,8 +145,14 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
         store: store,
         base: base,
         personas: config["personas"] || %{},
-        agents: config["agents"] || %{}
+        agents: config["agents"] || %{},
+        scrub_env: scrub_env(opts)
       )
+  end
+
+  defp scrub_env(opts) do
+    from_env = String.split(env("GEN_AGENT_SERVER_SCRUB_ENV") || "", ",", trim: true)
+    Enum.uniq(from_env ++ Keyword.get_values(opts, :scrub_env))
   end
 
   defp load_config(nil),

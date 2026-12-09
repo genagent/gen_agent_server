@@ -39,6 +39,35 @@ defmodule GenAgentServer.Backends do
   defp normalize(mod) when is_atom(mod), do: %{module: mod, atom_values: [], reserved: []}
   defp normalize(%{module: _} = spec), do: Map.merge(%{atom_values: [], reserved: []}, spec)
 
+  # The server's own credentials: agents must not inherit them.
+  @scrubbed_env [
+    "GEN_AGENT_SERVER_TOKEN",
+    "GEN_AGENT_SERVER_TOKEN_FILE",
+    "GEN_AGENT_SERVER_RUNNER_TOKEN",
+    "GEN_AGENT_SERVER_RUNNER_TOKEN_FILE"
+  ]
+
+  @doc "Variables always removed from agent CLI environments."
+  def scrubbed_env, do: @scrubbed_env
+
+  @doc """
+  Unsets the server's credential variables (plus `extra` names) in the `:env`
+  of backend options, for backends whose schema has an `:env` option. The
+  adapters unset an inherited variable whose value is `false`. Explicit `:env`
+  entries (a map or `{name, value}` list) win. The server's own environment is
+  not changed.
+  """
+  @spec scrub_env(spec(), keyword(), [String.t()]) :: keyword()
+  def scrub_env(spec, opts, extra \\ []) do
+    if Keyword.has_key?(schema(spec) || [], :env) do
+      scrub = Map.new(@scrubbed_env ++ extra, &{&1, false})
+      explicit = Map.new(opts[:env] || [], fn {k, v} -> {to_string(k), v} end)
+      Keyword.put(opts, :env, Map.merge(scrub, explicit))
+    else
+      opts
+    end
+  end
+
   @doc "The backend's option schema (`GenAgent.Backend.options_schema/1`), or nil."
   @spec schema(spec()) :: GenAgent.Backend.options_schema() | nil
   def schema(spec), do: GenAgent.Backend.options_schema(spec.module)

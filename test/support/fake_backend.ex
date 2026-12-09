@@ -93,6 +93,9 @@ defmodule GenAgentServer.FakeBackend do
             text =
               "[#{tag}] #{prompt} | history=#{length(history)} | first=#{List.first(history) || "-"}"
 
+            text =
+              if prompt == "env", do: text <> " | env=#{inspect(session.opts[:env])}", else: text
+
             text = if session.opts[:mode] == :loud, do: String.upcase(text), else: text
 
             tools =
