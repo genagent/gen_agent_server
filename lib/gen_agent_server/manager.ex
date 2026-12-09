@@ -961,7 +961,7 @@ defmodule GenAgentServer.Manager do
 
   # A runner run must name an existing persona, may not override the backend,
   # and may set only options the persona's backend describes and does not
-  # mark sensitive or internal.
+  # mark sensitive, internal or secret (and never env).
   defp runner_policy(s, attrs) do
     persona = attrs["persona"]
     overrides = attrs["options"] || %{}

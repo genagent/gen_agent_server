@@ -49,7 +49,9 @@ defmodule GenAgentServer.MCPTest do
     assert opts["mode"] =~ "normal | loud"
     assert opts["mode"] =~ "text casing"
     assert opts["env"] =~ "sensitive"
-    assert opts["watchdog_ms"]
+    # secret options are marked, so runners can see why an override is refused
+    assert opts["token_note"] =~ "[secret"
+    assert opts["watchdog_ms"] =~ "admin only"
     # A registration's explicit reserved keys are rejected, so they are not offered.
     refute Map.has_key?(opts, "delay_ms")
     refute Map.has_key?(opts, "legacy_flag")

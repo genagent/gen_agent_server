@@ -661,7 +661,7 @@ if Code.ensure_loaded?(Snodo.Server) do
     defp describe({:runner_forbidden_options, keys}),
       do:
         "option(s) #{labels(keys)} cannot be set with runner access: only options the backend " <>
-          "describes and does not mark sensitive or internal are allowed (see options_reference)"
+          "describes and does not mark sensitive, internal or secret are allowed, never env (see options_reference)"
 
     defp describe({:runner_options_without_schema, keys}),
       do:

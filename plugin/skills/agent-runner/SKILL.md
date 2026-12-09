@@ -25,7 +25,8 @@ Claude Code or Codex process with its own context, tools and permissions.
 powerful persona that can do the task: read-only work → `reader`; edits →
 `coder`; a second opinion from another model family → `codex-reader`.
 
-When none fits, make one with `persona_put`. Call `options_reference` with the
+When none fits, make one with `persona_put` (admin access only; see below).
+Call `options_reference` with the
 backend first: options are the backend's own (Claude: `model`, `tools`,
 `allowed_tools`, `permission_mode`, `max_budget_usd`, `working_dir`,
 `mcp_config`, ...; Codex: `sandbox`, `approval_policy`, `model`, ...). The
@@ -36,9 +37,10 @@ server validates options before saving and returns precise errors. Inline
 
 A subagent has **no** access to this conversation. Its prompt must contain
 everything: the goal, relevant paths, constraints, and the exact shape of the
-answer you want back (e.g. "reply with a list of file:line findings"). Agents
-start in the session's working directory unless `options.working_dir` says
-otherwise.
+answer you want back (e.g. "reply with a list of file:line findings"). With
+the default private runner, agents start in the session's working directory
+unless `options.working_dir` says otherwise. On a shared server they start in
+the server's working directory, so name absolute paths in the prompt.
 
 ## Results
 
@@ -48,10 +50,34 @@ Every call returns a job: `status` is `queued`, `running`, `completed`,
 subagent's claims like any other unverified input: check what matters before
 relying on it.
 
+## Runner access
+
+A shared server can give sessions a restricted runner token instead of the
+admin token. Any admin-only call then fails with "requires the admin token;
+this client has runner access". Don't retry it: work within these limits, or
+ask the user.
+
+- `run` must name an existing persona. Overrides are limited to options that
+  `options_reference` doesn't flag `sensitive` or `secret`, other than
+  `watchdog_ms`, such as
+  `model`, `effort`, `max_turns` or `max_budget_usd`. Tools, permissions,
+  sandbox, working directory and `env` come from the persona or the server,
+  so put absolute paths in the prompt.
+- `submit`, `agent_notify` and `job_cancel` work only on agents the operator
+  opened to runners, plus the session's own `run` agents. `agent_list` shows
+  only those agents.
+- `persona_put`, `persona_delete`, `agent_start`, `agent_update`,
+  `agent_stop` and `agent_delete` are admin only. For a new persona or a
+  long-lived agent, ask the user.
+- Reads show `"[redacted]"` for security-relevant and secret option values.
+  Job errors are short codes (`backend_error`, `timeout`, `not_permitted`,
+  ...), not backend messages.
+
 ## Persistence
 
 By default this session gets a private runner: agents and jobs end with the
 session. To share persistent agents across sessions, run
 `mix gen_agent_server.serve --http` somewhere and set `GEN_AGENT_SERVER_URL`
 (and `GEN_AGENT_SERVER_TOKEN_FILE` if not the default) before starting
-Claude Code; the plugin then bridges to it.
+Claude Code; the plugin then bridges to it. Point `GEN_AGENT_SERVER_TOKEN_FILE`
+at the server's runner token file to give sessions runner access.
