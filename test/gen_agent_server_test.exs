@@ -289,6 +289,29 @@ defmodule GenAgentServerTest do
     end
   end
 
+  test "minimal seeded agents can be updated and malformed seeds are reported", %{path: path} do
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        boot(path,
+          agents: %{
+            "seed" => %{"persona" => nil},
+            "bad-options" => %{"options" => []},
+            "bad-spec" => false,
+            "Bad-name" => %{}
+          }
+        )
+
+        assert [%{"name" => "seed"}] = GenAgentServer.list_agents()
+
+        assert {:ok, %{"options" => %{"mode" => "loud"}}} =
+                 GenAgentServer.update_agent("seed", %{"options" => %{"mode" => "loud"}})
+      end)
+
+    assert log =~ "invalid agent seed bad-options: options_must_be_an_object"
+    assert log =~ "invalid agent seed bad-spec: agent_spec_must_be_an_object"
+    assert log =~ "invalid agent seed Bad-name: invalid_name"
+  end
+
   describe "sessions stay with the backend that issued them" do
     @two_backends Map.put(@backends, "fake2", %{
                     module: GenAgentServer.FakeBackend,

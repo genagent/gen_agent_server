@@ -28,7 +28,7 @@ defmodule GenAgentServer.Manager do
       max_agents: Keyword.get(opts, :max_agents, 32),
       max_ephemeral: Keyword.get(opts, :max_ephemeral, 256),
       personas: Map.merge(Keyword.get(opts, :personas, %{}), saved["personas"] || %{}),
-      agents: Map.merge(Keyword.get(opts, :agents, %{}), saved["agents"] || %{}),
+      agents: normalize_seeds(Map.merge(Keyword.get(opts, :agents, %{}), saved["agents"] || %{})),
       ephemeral: %{},
       pids: %{},
       active_backends: %{},
@@ -131,15 +131,7 @@ defmodule GenAgentServer.Manager do
     ephemeral? = attrs["ephemeral"] == true
     n = if ephemeral? and is_nil(n), do: "run-" <> random_id(4), else: n
 
-    spec = %{
-      "persona" => attrs["persona"],
-      "backend" => attrs["backend"],
-      "options" => attrs["options"] || %{},
-      "session_id" => nil
-    }
-
-    with :ok <- valid_name(n),
-         :ok <- object(spec["options"]),
+    with {:ok, spec} <- normalize_spec(n, Map.take(attrs, ["persona", "backend", "options"])),
          :ok <- if(known?(s, n), do: {:error, {:already_exists, n}}, else: :ok),
          :ok <- capacity(s, ephemeral?),
          {:ok, s, spec} <- launch(n, spec, put_in(s.incarnations[n], random_id(6))) do
@@ -628,6 +620,34 @@ defmodule GenAgentServer.Manager do
 
   defp personas_extending(s, p),
     do: Enum.sort(for({n, persona} <- s.personas, persona["extends"] == p, do: n))
+
+  defp normalize_seeds(seeds) do
+    Enum.reduce(seeds, %{}, fn {name, attrs}, agents ->
+      case normalize_spec(name, attrs) do
+        {:ok, spec} ->
+          Map.put(agents, name, spec)
+
+        {:error, reason} ->
+          Logger.error(
+            "gen_agent_server: invalid agent seed #{GenAgentServer.PublicError.label(name)}: #{GenAgentServer.PublicError.describe(reason)}"
+          )
+
+          agents
+      end
+    end)
+  end
+
+  defp normalize_spec(name, attrs) when is_map(attrs) do
+    defaults = %{"persona" => nil, "backend" => nil, "options" => %{}, "session_id" => nil}
+    spec = Map.merge(defaults, attrs)
+    spec = if is_nil(spec["options"]), do: %{spec | "options" => %{}}, else: spec
+
+    with :ok <- valid_name(name),
+         :ok <- object(spec["options"]),
+         do: {:ok, spec}
+  end
+
+  defp normalize_spec(_name, _attrs), do: {:error, :agent_spec_must_be_an_object}
 
   defp valid_name(n),
     do:
