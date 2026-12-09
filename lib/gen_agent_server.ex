@@ -164,13 +164,25 @@ defmodule GenAgentServer do
   # ----------------------------------------------------------------- jobs
 
   @doc "Queue a prompt on an agent. Returns a job id immediately."
-  def submit(agent, prompt, opts \\ []) when is_binary(prompt),
-    do:
-      GenServer.call(
-        jobs(opts),
-        {:submit, agent, prompt, Map.new(Keyword.take(opts, [:label, :ephemeral]))},
-        @call
-      )
+  def submit(agent, prompt, opts \\ []) when is_binary(prompt) do
+    meta = Map.new(Keyword.take(opts, [:label, :ephemeral]))
+
+    # Jobs never waits on the manager: for an agent it has not heard of yet, we
+    # look it up and resubmit with what we found.
+    case GenServer.call(jobs(opts), {:submit, agent, prompt, meta}, @call) do
+      {:error, :lookup_needed} ->
+        case GenServer.call(manager(opts), {:job_target, agent}, @call) do
+          nil ->
+            {:error, {:unknown_agent, agent}}
+
+          t ->
+            GenServer.call(jobs(opts), {:submit, agent, prompt, Map.put(meta, :target, t)}, @call)
+        end
+
+      other ->
+        other
+    end
+  end
 
   @doc "Submit and wait. Returns the job (possibly still running if `timeout` passed)."
   def ask(agent, prompt, opts \\ []) do

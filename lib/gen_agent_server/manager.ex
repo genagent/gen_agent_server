@@ -38,8 +38,10 @@ defmodule GenAgentServer.Manager do
       # A fresh id per agent definition: kept across crash restarts and
       # updates, new when a name is stopped and created again.
       incarnations: %{},
-      # The Jobs process, which gets {:agent_target, ...} pushes.
-      listener: nil
+      # The Jobs process, which gets {:agent_target, ...} pushes, and a counter
+      # that orders them against lookups.
+      listener: nil,
+      seq: 0
     }
 
     {:ok, state, {:continue, :boot}}
@@ -235,6 +237,26 @@ defmodule GenAgentServer.Manager do
     end
   end
 
+  # Disposal of a run agent once its job ends: only the incarnation the job
+  # ran on, never a later agent that reused the name.
+  def handle_call({:agent_dispose, n, inc}, _f, s) do
+    if Map.has_key?(s.ephemeral, n) and s.incarnations[n] == inc do
+      s = halt(n, s)
+
+      s = %{
+        s
+        | ephemeral: Map.delete(s.ephemeral, n),
+          crashed: MapSet.delete(s.crashed, n),
+          restarts: Map.delete(s.restarts, n),
+          incarnations: Map.delete(s.incarnations, n)
+      }
+
+      {:reply, :ok, notify(s, n)}
+    else
+      {:reply, {:error, :not_this_incarnation}, s}
+    end
+  end
+
   def handle_call({:ephemeral?, n}, _f, s), do: {:reply, Map.has_key?(s.ephemeral, n), s}
 
   # --------------------------------------------------------------- messages
@@ -264,8 +286,8 @@ defmodule GenAgentServer.Manager do
 
     cond do
       n && known?(s, n) && abnormal?(reason) ->
-        # Tell Jobs the agent is down before trying to bring it back.
-        {:noreply, s} = restart_crashed(n, reason, notify(s, n))
+        # Jobs hears only the outcome: the new pid, or pid nil if given up.
+        {:noreply, s} = restart_crashed(n, reason, s)
         {:noreply, notify(s, n)}
 
       n ->
@@ -403,17 +425,21 @@ defmodule GenAgentServer.Manager do
       persona: spec["persona"],
       ephemeral: Map.has_key?(s.ephemeral, n),
       incarnation: s.incarnations[n],
-      crashed: MapSet.member?(s.crashed, n)
+      seq: s.seq
     }
   end
 
   defp notify(%{listener: nil} = s, _n), do: s
 
+  # A pushed target with pid nil means the agent is not running and no
+  # restart is under way (stopped, crashed past its limit, failed to launch).
   defp notify(s, n) do
+    s = %{s | seq: s.seq + 1}
+
     msg =
       case fetch_spec(s, n) do
         {:ok, spec} -> {:agent_target, n, target(s, n, spec)}
-        _ -> {:agent_removed, n}
+        _ -> {:agent_removed, n, s.seq}
       end
 
     send(s.listener, msg)

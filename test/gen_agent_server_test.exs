@@ -790,6 +790,62 @@ defmodule GenAgentServerTest do
       assert [{_, _, %{prompt: nil}}] = :ets.lookup(table, running)
     end
 
+    test "settling an old run never stops a new agent that reused its name", %{path: path} do
+      boot(path, max_concurrent: 1)
+      {:ok, _} = GenAgentServer.start_agent("b")
+      {:ok, _blocker} = GenAgentServer.submit("b", "slow:200")
+      {:ok, run} = GenAgentServer.run("hi")
+      {:ok, %{"agent" => name}} = GenAgentServer.get_job(run)
+      :ok = GenAgentServer.stop_agent(name)
+      {:ok, _} = GenAgentServer.start_agent(name)
+
+      assert {:ok, %{"status" => "failed"}} = GenAgentServer.await(run, 1_000)
+      Process.sleep(100)
+      assert {:ok, %{"ephemeral" => false}} = GenAgentServer.get_agent(name)
+      assert {:ok, %{"status" => "completed"}} = GenAgentServer.ask(name, "still here")
+    end
+
+    test "a stale manager push does not override a newer target", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, _} = GenAgentServer.ask("a", "warm")
+      jobs = Process.whereis(GenAgentServer.Jobs)
+      send(jobs, {:agent_removed, "a", 0})
+
+      send(
+        jobs,
+        {:agent_target, "a",
+         %{pid: nil, backend: "fake", persona: nil, ephemeral: false, incarnation: "old", seq: 0}}
+      )
+
+      assert {:ok, %{"status" => "completed"}} = GenAgentServer.ask("a", "after", timeout: 2_000)
+    end
+
+    test "queued jobs fail when their agent exits normally", %{path: path} do
+      boot(path, max_concurrent: 1)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, _} = GenAgentServer.start_agent("b")
+      {:ok, _blocker} = GenAgentServer.submit("b", "slow:200")
+      {:ok, queued} = GenAgentServer.submit("a", "never")
+      GenAgent.stop("a")
+
+      assert {:ok, %{"status" => "failed", "error" => e}} = GenAgentServer.await(queued, 1_000)
+      assert e =~ "agent_not_running"
+    end
+
+    test "a restarted Jobs disposes of orphaned run agents", %{path: path} do
+      boot(path, max_ephemeral: 1, max_concurrent: 1)
+      {:ok, _} = GenAgentServer.start_agent("b")
+      {:ok, _} = GenAgentServer.submit("b", "slow:300")
+      {:ok, _orphaned} = GenAgentServer.run("hi")
+      jobs = Process.whereis(GenAgentServer.Jobs)
+      Process.exit(jobs, :kill)
+      Process.sleep(100)
+      assert Process.whereis(GenAgentServer.Jobs) not in [nil, jobs]
+      assert {:ok, id} = GenAgentServer.run("again")
+      assert {:ok, %{"status" => "completed"}} = GenAgentServer.await(id, 2_000)
+    end
+
     test "fan-out beyond max_agents works for ephemeral runs", %{path: path} do
       boot(path, max_agents: 2, max_concurrent: 4)
       ids = for _ <- 1..10, do: elem(GenAgentServer.run("hi"), 1)

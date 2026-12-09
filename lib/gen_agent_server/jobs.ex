@@ -18,6 +18,12 @@ defmodule GenAgentServer.Jobs do
   # agent. A job queued behind a crash waits for the restarted agent, and fails
   # if the manager gives up on it. The pending queue is bounded (:max_pending).
   #
+  # Known limits: an agent that dies between the liveness check and the
+  # submission fails that job as {:agent_down, _} rather than requeueing it.
+  # If Jobs itself crashes, its table and permits are gone; orphaned run
+  # agents are disposed of on restart, but turns already running on
+  # persistent agents finish unaccounted and briefly exceed the limits.
+  #
   # Jobs live in a protected ETS table: reads never consume results. Terminal
   # jobs expire after :job_ttl_ms. Waiters block until a job finishes or their
   # timeout passes, then get the job as it stands. Stream events update
@@ -41,7 +47,6 @@ defmodule GenAgentServer.Jobs do
     table = :ets.new(table(name), [:named_table, :set, :protected, read_concurrency: true])
     Process.send_after(self(), :sweep, @sweep_ms)
     manager = Keyword.fetch!(opts, :manager)
-    targets = GenServer.call(manager, {:subscribe, self()})
 
     {:ok,
      %{
@@ -55,24 +60,44 @@ defmodule GenAgentServer.Jobs do
        max_pending: Keyword.get(opts, :max_pending, 1_000),
        targets: %{},
        target_mons: %{},
+       # name => {seq, removed_at_ms} for removed agents, so a late push for a
+       # removed name is not mistaken for news. Pruned by the sweep.
+       tombstones: %{},
+       cancelling: %{},
        pending: [],
        inflight: %{},
        busy: MapSet.new(),
        refs: %{},
        monitors: %{},
        waiters: %{}
-     }
-     |> then(fn s -> Enum.reduce(targets, s, fn {n, t}, s -> put_target(s, n, t) end) end)}
+     }, {:continue, :subscribe}}
+  end
+
+  # Runs before any call is handled. After a Jobs restart the snapshot can hold
+  # run agents whose jobs died with the old table: dispose of them.
+  @impl true
+  def handle_continue(:subscribe, s) do
+    targets = GenServer.call(s.manager, {:subscribe, self()}, :infinity)
+    s = Enum.reduce(targets, s, fn {n, t}, s -> put_target(s, n, t) end)
+
+    for {n, %{ephemeral: true, incarnation: inc}} <- targets,
+        do: spawn(fn -> GenServer.call(s.manager, {:agent_dispose, n, inc}) end)
+
+    {:noreply, s}
   end
 
   # ------------------------------------------------------------------ calls
   @impl true
+  # For an agent we have no target for, the caller looks it up in the manager
+  # and resubmits with it (meta.target); it is applied only if newer than
+  # what we know.
   def handle_call({:submit, agent, prompt, meta}, _from, s) do
-    {target, s} = fetch_target(s, agent)
+    s = if t = meta[:target], do: apply_target(s, agent, t), else: s
+    target = s.targets[agent]
 
     cond do
-      target == :unavailable ->
-        {:reply, {:error, :manager_unavailable}, s}
+      is_nil(target) and is_nil(meta[:target]) ->
+        {:reply, {:error, :lookup_needed}, s}
 
       is_nil(target) ->
         {:reply, {:error, {:unknown_agent, agent}}, s}
@@ -182,10 +207,10 @@ defmodule GenAgentServer.Jobs do
                 other
             end
 
-          send(me, {:cancel_result, id, ref, from, result})
+          send(me, {:cancel_result, id, ref, result})
         end)
 
-        {:noreply, s}
+        {:noreply, %{s | cancelling: Map.update(s.cancelling, id, [from], &[from | &1])}}
     end
   end
 
@@ -230,42 +255,46 @@ defmodule GenAgentServer.Jobs do
     {:noreply, settle(s, ref, status, nil, reason)}
   end
 
-  def handle_info({:cancel_result, id, ref, from, result}, s) do
+  # Callers still waiting were not answered by settlement (complete/5 answers
+  # them with the terminal job). An accepted interrupt reports "cancelling";
+  # anything else reports the job as it stands, with what the agent said.
+  def handle_info({:cancel_result, id, ref, result}, s) do
     s = if result == {:ok, :cancelled}, do: settle(s, ref, "cancelled", nil, "cancelled"), else: s
+    {froms, cancelling} = Map.pop(s.cancelling, id, [])
 
-    reply =
-      case lookup(s, id) do
-        %{"status" => st} = job when st in @terminal ->
-          job
-
-        job when result == {:ok, :cancelled} ->
-          job
-
-        %{} = job ->
-          Map.merge(job, %{"status" => "cancelling", "cancel_result" => inspect(result)})
-
-        nil ->
-          nil
+    job =
+      case {lookup(s, id), result} do
+        {nil, _} -> nil
+        {%{"status" => st} = job, _} when st in @terminal -> job
+        {job, {:interrupt, {:ok, :accepted}}} -> %{job | "status" => "cancelling"}
+        {job, other} -> Map.put(job, "cancel_result", inspect(other))
       end
 
-    GenServer.reply(from, if(reply, do: {:ok, reply}, else: {:error, {:unknown_job, id}}))
-    {:noreply, s}
+    reply = if job, do: {:ok, job}, else: {:error, {:unknown_job, id}}
+    Enum.each(froms, &GenServer.reply(&1, reply))
+    {:noreply, %{s | cancelling: cancelling}}
   end
 
   def handle_info({:agent_target, n, target}, s),
-    do: {:noreply, s |> put_target(n, target) |> dispatch_pending()}
+    do: {:noreply, s |> apply_target(n, target) |> dispatch_pending()}
 
-  def handle_info({:agent_removed, n}, s),
-    do: {:noreply, s |> put_target(n, nil) |> dispatch_pending()}
+  def handle_info({:agent_removed, n, seq}, s) do
+    if newer?(s, n, seq) do
+      s = %{s | tombstones: Map.put(s.tombstones, n, {seq, now_ms()})}
+      {:noreply, s |> put_target(n, nil) |> dispatch_pending()}
+    else
+      {:noreply, s}
+    end
+  end
 
   def handle_info({:DOWN, mon, :process, pid, _reason}, s) when is_map_key(s.target_mons, mon) do
     {n, mons} = Map.pop(s.target_mons, mon)
     s = %{s | target_mons: mons}
 
-    # Until the manager reports a replacement, the agent cannot take jobs.
+    # Hold the agent's jobs until the manager reports the outcome.
     s =
       case s.targets[n] do
-        %{pid: ^pid} = t -> %{s | targets: Map.put(s.targets, n, %{t | pid: nil})}
+        %{pid: ^pid} = t -> %{s | targets: Map.put(s.targets, n, %{t | pid: :restarting})}
         _ -> s
       end
 
@@ -316,9 +345,11 @@ defmodule GenAgentServer.Jobs do
       |> Enum.map(&elem(&1, 0))
 
     Enum.each(expired ++ oldest, &:ets.delete(s.table, &1))
+    stale = now_ms() - 60_000
+    tombstones = Map.reject(s.tombstones, fn {_, {_, at}} -> at < stale end)
 
     Process.send_after(self(), :sweep, @sweep_ms)
-    {:noreply, s}
+    {:noreply, %{s | tombstones: tombstones}}
   end
 
   def handle_info(_msg, s), do: {:noreply, s}
@@ -423,14 +454,20 @@ defmodule GenAgentServer.Jobs do
       GenServer.reply(from, {:ok, job})
     end)
 
-    if job["ephemeral"],
-      do: spawn(fn -> GenServer.call(s.manager, {:agent_stop, job["agent"]}) end)
+    {cancellers, cancelling} = Map.pop(s.cancelling, id, [])
+    Enum.each(cancellers, &GenServer.reply(&1, {:ok, job}))
+
+    if job["ephemeral"] do
+      inc = priv.incarnation
+      spawn(fn -> GenServer.call(s.manager, {:agent_dispose, job["agent"], inc}) end)
+    end
 
     busy = if Map.has_key?(s.inflight, id), do: MapSet.delete(s.busy, job["agent"]), else: s.busy
 
     %{
       s
       | waiters: rest,
+        cancelling: cancelling,
         monitors: Map.delete(s.monitors, priv.mon),
         inflight: Map.delete(s.inflight, id),
         busy: busy
@@ -453,8 +490,8 @@ defmodule GenAgentServer.Jobs do
               is_nil(t) or t.incarnation != priv.incarnation ->
                 {complete(s, id, "failed", nil, {:agent_gone, agent}), keep, held}
 
-              t.crashed ->
-                {complete(s, id, "failed", nil, {:agent_crashed, agent}), keep, held}
+              is_nil(t.pid) ->
+                {complete(s, id, "failed", nil, {:agent_not_running, agent}), keep, held}
 
               MapSet.member?(held, agent) or MapSet.member?(s.busy, agent) or
                 not is_pid(t.pid) or not Process.alive?(t.pid) or
@@ -474,23 +511,23 @@ defmodule GenAgentServer.Jobs do
     %{s | pending: Enum.reverse(keep)}
   end
 
-  # Local view of an agent; asks the manager only for agents not seen yet
-  # (one just created may beat the manager's push here).
-  defp fetch_target(s, n) do
-    case Map.fetch(s.targets, n) do
-      {:ok, t} ->
-        {t, s}
+  # Pushes and caller lookups can arrive out of order; the manager's sequence
+  # number decides which is newer.
+  defp apply_target(s, n, t) do
+    if newer?(s, n, t.seq),
+      do: put_target(%{s | tombstones: Map.delete(s.tombstones, n)}, n, t),
+      else: s
+  end
 
-      :error ->
-        try do
-          case GenServer.call(s.manager, {:job_target, n}, 2_000) do
-            nil -> {nil, s}
-            t -> {t, put_target(s, n, t)}
-          end
-        catch
-          :exit, _ -> {:unavailable, s}
-        end
-    end
+  defp newer?(s, n, seq) do
+    known =
+      case {s.targets[n], s.tombstones[n]} do
+        {%{seq: k}, _} -> k
+        {nil, {k, _}} -> k
+        _ -> -1
+      end
+
+    seq >= known
   end
 
   defp put_target(s, n, nil), do: %{s | targets: Map.delete(s.targets, n)}
