@@ -38,6 +38,28 @@ defmodule GenAgentServer.MCPTest do
                        persona_list persona_put run submit usage)
   end
 
+  test "options_reference is built from the backend schema", %{c: c} do
+    assert {false, %{"options" => opts}} = call(c, "options_reference", %{"backend" => "fake"})
+    assert opts["mode"] =~ "normal | loud"
+    assert opts["mode"] =~ "text casing"
+    assert opts["env"] =~ "sensitive"
+    assert opts["watchdog_ms"]
+
+    assert {false, %{"options" => claude}} =
+             call(c, "options_reference", %{"backend" => "claude"})
+
+    assert claude["permission_mode"] =~ "accept_edits"
+    assert claude["effort"] =~ "xhigh"
+    # internal options are not offered
+    for key <- ~w(resume session_id stream_fn continue_session), do: refute(claude[key])
+
+    assert {false, %{"options" => %{"_note" => note} = none}} =
+             call(c, "options_reference", %{"backend" => "unknown"})
+
+    assert note =~ "No reference"
+    assert map_size(none) == 1
+  end
+
   test "run waits for the subagent and returns its result", %{c: c} do
     assert {false, %{"job" => %{"status" => "completed", "result" => %{"text" => text}}}} =
              call(c, "run", %{"prompt" => "hello", "persona" => "tagger", "wait_seconds" => 5})

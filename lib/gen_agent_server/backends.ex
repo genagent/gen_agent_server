@@ -1,30 +1,28 @@
 defmodule GenAgentServer.Backends do
   @moduledoc """
   Maps backend names used in personas (`"claude"`, `"codex"`, ...) to
-  `GenAgent.Backend` modules, and describes how JSON option values convert to
-  the terms each backend expects.
+  `GenAgent.Backend` modules, and converts JSON option values to the terms
+  each backend expects.
 
   Built-ins are registered only when their package is installed. Add or
   replace backends with the `:backends` option:
 
-      backends: %{"fake" => %{module: MyFakeBackend, atom_values: ["mode"]}}
+      backends: %{"fake" => %{module: MyFakeBackend}}
 
-  Validation is delegated to the backend's own `start_session/1`, which for
-  the CLI backends checks options without spawning anything.
+  A backend that implements `GenAgent.Backend.options_schema/0` describes its
+  own options: enum and atom values come from the schema, options marked
+  `internal: true` are reserved (the runner and the backend manage them), and
+  validation runs through `GenAgent.Backend.validate_options/2`.
+
+  A backend without a schema can still be described by hand with
+  `atom_values: [...]` (option names whose string values become atoms) and
+  `reserved: [...]`. Its options are then validated by its `start_session/1`,
+  which for the CLI backends checks options without spawning anything.
   """
 
   @builtin %{
-    "claude" => %{
-      module: GenAgent.Backends.Claude,
-      atom_values: ~w(permission_mode effort hermetic binary input_format output_format),
-      reserved: ~w(resume session_id continue_session no_session_persistence fork_session
-                   output_format input_format include_partial_messages stream_fn)
-    },
-    "codex" => %{
-      module: GenAgent.Backends.Codex,
-      atom_values: ~w(sandbox approval_policy response_text),
-      reserved: ~w(exec_fn session_id resume thread_id ephemeral)
-    }
+    "claude" => %{module: GenAgent.Backends.Claude},
+    "codex" => %{module: GenAgent.Backends.Codex}
   }
 
   @type spec :: %{module: module(), atom_values: [String.t()], reserved: [String.t()]}
@@ -34,14 +32,27 @@ defmodule GenAgentServer.Backends do
   def registry(extra \\ %{}) do
     @builtin
     |> Map.filter(fn {_name, %{module: mod}} -> Code.ensure_loaded?(mod) end)
+    |> Map.new(fn {name, spec} -> {name, normalize(spec)} end)
     |> Map.merge(Map.new(extra, fn {name, spec} -> {name, normalize(spec)} end))
   end
 
   defp normalize(mod) when is_atom(mod), do: %{module: mod, atom_values: [], reserved: []}
   defp normalize(%{module: _} = spec), do: Map.merge(%{atom_values: [], reserved: []}, spec)
 
-  @doc "Router-managed keys plus backend-specific reserved keys."
-  def reserved(spec), do: ["backend" | spec.reserved]
+  @doc "The backend's option schema (`GenAgent.Backend.options_schema/1`), or nil."
+  @spec schema(spec()) :: GenAgent.Backend.options_schema() | nil
+  def schema(spec), do: GenAgent.Backend.options_schema(spec.module)
+
+  @doc """
+  Router-managed keys, the schema's `internal: true` options, and any
+  hand-listed reserved keys.
+  """
+  def reserved(spec) do
+    internal =
+      for {key, %{internal: true}} <- schema(spec) || [], do: Atom.to_string(key)
+
+    Enum.uniq(["backend" | spec.reserved ++ internal])
+  end
 
   @doc """
   Convert string-keyed JSON options into a backend keyword list. Keys must be
@@ -52,6 +63,7 @@ defmodule GenAgentServer.Backends do
     # Option atoms exist only once the backend (and what it references) is loaded.
     Code.ensure_loaded(spec.module)
     reserved = reserved(spec)
+    schema = schema(spec) || []
 
     Enum.reduce_while(map, {:ok, []}, fn {k, v}, {:ok, acc} ->
       cond do
@@ -60,28 +72,50 @@ defmodule GenAgentServer.Backends do
 
         true ->
           case existing_atom(k) do
-            {:ok, key} -> {:cont, {:ok, [{key, value(spec, k, v)} | acc]}}
+            {:ok, key} -> {:cont, {:ok, [{key, value(spec, schema[key], k, v)} | acc]}}
             :error -> {:halt, {:error, {:unknown_option, k}}}
           end
       end
     end)
   end
 
-  @doc "Convert and validate with the backend's own option checks."
+  @doc """
+  Convert and validate options. Uses `GenAgent.Backend.validate_options/2`
+  (the backend's `check_options/1`, else its schema). A backend with neither
+  is checked by opening and closing a session with `start_session/1`, and so
+  is one that has only a schema, since a schema cannot express every rule.
+  """
   @spec validate(spec(), map()) :: {:ok, keyword()} | {:error, term()}
   def validate(spec, map) do
-    with {:ok, opts} <- to_opts(spec, map) do
-      case spec.module.start_session(opts) do
-        {:ok, session} ->
-          _ = maybe_terminate(spec.module, session)
-          {:ok, opts}
+    with {:ok, opts} <- to_opts(spec, map),
+         :ok <- check(spec.module, opts),
+         do: {:ok, opts}
+  end
 
-        {:error, reason} ->
-          {:error, reason}
+  defp check(mod, opts) do
+    case GenAgent.Backend.validate_options(mod, opts) do
+      :ok ->
+        if function_exported?(mod, :check_options, 1), do: :ok, else: probe(mod, opts)
 
-        other ->
-          {:error, {:invalid_options, other}}
-      end
+      :unknown ->
+        probe(mod, opts)
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp probe(mod, opts) do
+    case mod.start_session(opts) do
+      {:ok, session} ->
+        _ = maybe_terminate(mod, session)
+        :ok
+
+      {:error, reason} ->
+        {:error, reason}
+
+      other ->
+        {:error, {:invalid_options, other}}
     end
   end
 
@@ -121,16 +155,32 @@ defmodule GenAgentServer.Backends do
 
   defp existing_atom(_), do: :error
 
-  defp value(spec, k, v) when is_binary(v) do
-    if k in spec.atom_values do
-      case existing_atom(String.replace(v, "-", "_")) do
-        {:ok, atom} -> atom
-        :error -> v
-      end
-    else
-      v
+  # Strings become atoms where the schema says the option takes an atom, or
+  # where a hand-written spec lists the option in `atom_values`.
+  defp value(spec, option, k, v) when is_binary(v) do
+    cond do
+      atom_option?(option) and is_list(option[:values]) -> to_atom(option.values, v)
+      option && option.type == :atom -> to_atom(nil, v)
+      k in spec.atom_values -> to_atom(nil, v)
+      true -> v
     end
   end
 
-  defp value(_spec, _k, v), do: v
+  defp value(_spec, _option, _k, v), do: v
+
+  defp atom_option?(%{type: type}), do: type == :atom or (is_list(type) and :atom in type)
+  defp atom_option?(_), do: false
+
+  # With a value list, match by name (dashes allowed); no atoms are created.
+  defp to_atom(values, v) when is_list(values) do
+    wanted = String.replace(v, "-", "_")
+    Enum.find(values, v, &(Atom.to_string(&1) == wanted))
+  end
+
+  defp to_atom(nil, v) do
+    case existing_atom(String.replace(v, "-", "_")) do
+      {:ok, atom} -> atom
+      :error -> v
+    end
+  end
 end

@@ -47,6 +47,40 @@ defmodule GenAgentServerTest do
       assert effective == Map.put(masked, "persona_tag", "[redacted]")
     end
 
+    test "enum values and internal options come from the backend schema", %{path: path} do
+      # No hand-written atom_values or reserved keys.
+      boot(path, backends: %{"fake" => %{module: GenAgentServer.FakeBackend}})
+      assert {:ok, _} = GenAgentServer.put_persona("p", %{"options" => %{"mode" => "loud"}})
+
+      claude = GenAgentServer.Backends.registry()["claude"]
+
+      assert {:ok, opts} =
+               GenAgentServer.Backends.validate(claude, %{
+                 "permission_mode" => "accept-edits",
+                 "effort" => "high",
+                 "model" => "haiku"
+               })
+
+      assert opts[:permission_mode] == :accept_edits
+      assert opts[:effort] == :high
+
+      for key <- ~w(resume session_id stream_fn continue_session) do
+        assert {:error, {:reserved_option, ^key}} =
+                 GenAgentServer.Backends.validate(claude, %{key => "x"})
+      end
+
+      assert {:error, {:invalid_option, :effort, "extreme"}} =
+               GenAgentServer.Backends.validate(claude, %{"effort" => "extreme"})
+    end
+
+    test "a custom backend without a schema keeps hand-written atom_values", %{path: path} do
+      plain = %{module: GenAgentServer.FakeSchemalessBackend, atom_values: ["mode"]}
+      boot(path, backends: %{"plain" => plain})
+      spec = GenAgentServer.Backends.registry(%{"plain" => plain})["plain"]
+      assert {:ok, [mode: :loud]} = GenAgentServer.Backends.validate(spec, %{"mode" => "loud"})
+      assert {:error, :bad_opts} = GenAgentServer.Backends.validate(spec, %{"delay_ms" => 1})
+    end
+
     test "validated by the backend before saving", %{path: path} do
       boot(path)
 
@@ -180,12 +214,13 @@ defmodule GenAgentServerTest do
     end
 
     test "the merged options are validated before saving", %{path: path} do
-      boot(path, backends: Map.put(@backends, "strict", %{module: GenAgentServer.FakeBackend}))
-      put!("root", %{"options" => %{"mode" => "loud"}})
+      plain = %{module: GenAgentServer.FakeSchemalessBackend}
+      boot(path, backends: Map.put(@backends, "plain", plain))
+      put!("root", %{"options" => %{"delay_ms" => 1}})
 
-      # "strict" has no atom_values, so the inherited string mode is invalid there.
-      assert {:error, {:invalid_option, :mode, "loud"}} =
-               GenAgentServer.put_persona("child", %{"extends" => "root", "backend" => "strict"})
+      # "plain" has no schema, so its start_session/1 rejects the inherited option.
+      assert {:error, :bad_opts} =
+               GenAgentServer.put_persona("child", %{"extends" => "root", "backend" => "plain"})
 
       assert {:error, {:unknown_persona, "child"}} = GenAgentServer.get_persona("child")
     end
@@ -246,20 +281,26 @@ defmodule GenAgentServerTest do
     end
 
     test "a parent change that breaks a descendant is rejected", %{path: path} do
-      boot(path, backends: Map.put(@backends, "strict", %{module: GenAgentServer.FakeBackend}))
+      plain = %{module: GenAgentServer.FakeSchemalessBackend}
+      boot(path, backends: Map.put(@backends, "strict", plain))
       put!("root", %{})
       put!("mid", %{"extends" => "root"})
       put!("leaf", %{"extends" => "mid", "backend" => "strict"})
 
-      assert {:error, {:invalid_descendant, "leaf", {:invalid_option, :mode, "loud"}}} =
-               GenAgentServer.put_persona("root", %{"options" => %{"mode" => "loud"}})
+      assert {:error, {:invalid_descendant, "leaf", :bad_opts}} =
+               GenAgentServer.put_persona("root", %{"options" => %{"delay_ms" => 1}})
 
       assert {:ok, %{"options" => options}} = GenAgentServer.get_persona("root")
       assert options == %{}
 
       # A descendant that unsets the key is unaffected by it.
-      put!("leaf", %{"extends" => "mid", "backend" => "strict", "options" => %{"mode" => nil}})
-      put!("root", %{"options" => %{"mode" => "loud"}})
+      put!("leaf", %{
+        "extends" => "mid",
+        "backend" => "strict",
+        "options" => %{"delay_ms" => nil}
+      })
+
+      put!("root", %{"options" => %{"delay_ms" => 1}})
     end
 
     test "extends must be a string; nil means no parent", %{path: path} do

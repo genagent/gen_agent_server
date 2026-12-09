@@ -16,7 +16,7 @@ defmodule GenAgentServer.FakeBackend do
     [
       persona_tag: %{type: :string},
       delay_ms: %{type: :integer},
-      mode: %{type: :atom},
+      mode: %{type: :atom, values: [:normal, :loud], doc: "text casing"},
       env: %{type: :map, sensitive: true}
     ]
   end
