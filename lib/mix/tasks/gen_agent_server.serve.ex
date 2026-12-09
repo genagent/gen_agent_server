@@ -94,7 +94,6 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
       opts[:state] || env("GEN_AGENT_SERVER_STATE") ||
         Path.expand("~/.local/share/gen_agent_server/state.json")
 
-    start_runner(opts, state)
     ip = parse_ip(opts[:host] || "127.0.0.1")
 
     if not loopback?(ip) and not opts[:allow_remote],
@@ -104,6 +103,7 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
         )
 
     token = if opts[:no_token], do: nil, else: read_token(token_file(opts), true)
+    start_runner(opts, state)
     port = opts[:port] || 4790
     {mod, args} = GenAgentServer.MCP.http_child_spec(ip: ip, port: port, token: token)
     {:ok, _} = Supervisor.start_link([{mod, args}], strategy: :one_for_one)
@@ -153,20 +153,42 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
           "~/.config/gen_agent_server/token"
       )
 
-  defp read_token(path, create?) do
-    case File.read(path) do
-      {:ok, t} ->
-        String.trim(t)
+  defp read_token(path, required?) do
+    result =
+      case File.read(path) do
+        {:ok, contents} ->
+          case String.trim(contents) do
+            "" -> {:error, :empty_token}
+            token -> {:ok, token}
+          end
 
-      {:error, :enoent} when create? ->
-        t = :crypto.strong_rand_bytes(32) |> Base.url_encode64(padding: false)
-        File.mkdir_p!(Path.dirname(path))
-        File.write!(path, t)
-        File.chmod!(path, 0o600)
-        t
+        {:error, :enoent} when required? ->
+          create_token(path)
+
+        error ->
+          error
+      end
+
+    case result do
+      {:ok, token} ->
+        token
+
+      {:error, reason} when required? ->
+        Mix.raise("could not obtain HTTP bearer token from #{path}: #{reason}")
 
       {:error, _} ->
         nil
+    end
+  end
+
+  defp create_token(path) do
+    token = :crypto.strong_rand_bytes(32) |> Base.url_encode64(padding: false)
+
+    with :ok <- File.mkdir_p(Path.dirname(path)),
+         :ok <- File.write(path, "", [:exclusive]),
+         :ok <- File.chmod(path, 0o600),
+         :ok <- File.write(path, token) do
+      {:ok, token}
     end
   end
 
