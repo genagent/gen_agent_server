@@ -21,4 +21,23 @@ defmodule GenAgentServer.ServeTest do
       end
     end
   end
+
+  @tag :tmp_dir
+  test "allow-remote cannot waive authentication", %{tmp_dir: dir} do
+    assert_raise Mix.Error, ~r/--no-token is only allowed on loopback/, fn ->
+      Serve.run([
+        "--http",
+        "--host",
+        "0.0.0.0",
+        "--allow-remote",
+        "--no-token",
+        "--port",
+        "65536",
+        "--token-file",
+        Path.join(dir, "unused-token"),
+        "--state",
+        Path.join(dir, "state")
+      ])
+    end
+  end
 end

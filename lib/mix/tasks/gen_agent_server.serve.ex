@@ -96,11 +96,14 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
 
     ip = parse_ip(opts[:host] || "127.0.0.1")
 
-    if not loopback?(ip) and not opts[:allow_remote],
+    if not loopback?(ip) and opts[:allow_remote] != true,
       do:
         Mix.raise(
           "refusing to bind #{opts[:host]}: agents can be granted shell access. Pass --allow-remote behind TLS if you mean it."
         )
+
+    if opts[:no_token] && not loopback?(ip),
+      do: Mix.raise("--no-token is only allowed on loopback")
 
     token = if opts[:no_token], do: nil, else: read_token(token_file(opts), true)
     start_runner(opts, state)
