@@ -172,6 +172,9 @@ defmodule GenAgentServer.Backends do
     end
   end
 
+  @doc false
+  def tagging?, do: Process.get(@tag_key) == true
+
   defp tagged({:error, reason}, true, label), do: {:error, {label, reason}}
   defp tagged(result, _tag?, _label), do: result
 

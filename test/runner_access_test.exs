@@ -136,6 +136,47 @@ defmodule GenAgentServer.RunnerAccessTest do
     refute msg =~ @leak
   end
 
+  test "a backend that fails in start_session after validation does not leak to runners", ctx do
+    secret = "PRIVATE-START-VALUE"
+    :persistent_term.erase({GenAgentServer.FakeProbeBackend, :calls, secret})
+
+    assert {:ok, _} =
+             GenAgentServer.put_persona("late", %{
+               "backend" => "probe",
+               "options" => %{"env" => %{"FAIL_AT_START" => secret}}
+             })
+
+    assert {true, msg} = call(ctx.runner, "run", %{"prompt" => "hi", "persona" => "late"})
+    refute msg =~ secret
+    assert msg =~ "request_failed" or msg =~ "backend_start_failed" or msg =~ "invalid_options"
+
+    # Admins keep the diagnostics.
+    :persistent_term.erase({GenAgentServer.FakeProbeBackend, :calls, secret})
+    assert {true, admin_msg} = call(ctx.admin, "run", %{"prompt" => "hi", "persona" => "late"})
+    assert admin_msg =~ secret
+  end
+
+  test "a queued runner job is invalidated by an update that keeps access enabled", ctx do
+    {:ok, _} = GenAgentServer.start_agent("keep", persona: "tagger", runner_access: true)
+    {:ok, _} = GenAgentServer.start_agent("hog2", persona: "tagger")
+    {:ok, _} = GenAgentServer.submit("hog2", "slow:600")
+
+    assert {false, %{"job" => %{"id" => id}}} =
+             call(ctx.runner, "submit", %{"agent" => "keep", "prompt" => "hi"})
+
+    assert {:ok, _} =
+             GenAgentServer.update_agent("keep", %{"options" => %{"persona_tag" => "CHANGED"}})
+
+    job =
+      Enum.find_value(1..50, fn _ ->
+        {:ok, job} = GenAgentServer.get_job(id)
+        if job["status"] == "queued", do: Process.sleep(20) && nil, else: job
+      end)
+
+    assert job["status"] == "failed"
+    assert inspect(job["error"]) =~ "not_permitted"
+  end
+
   test "runner_access must be a boolean on every path" do
     {:ok, _} = GenAgentServer.start_agent("b1", persona: "tagger")
 

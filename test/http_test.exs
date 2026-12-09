@@ -90,10 +90,17 @@ defmodule GenAgentServer.HTTPTest do
           "127.0.0.1:",
           "127.0.0.1:#{port}x",
           "127.0.0.1:99999999999999999999",
-          "a b:#{port}"
+          "a b:#{port}",
+          <<0xFF>> <> "127.0.0.1:#{port}",
+          "127.0.0.1" <> <<0xFF>> <> ":#{port}",
+          "[" <> <<0xFF>> <> "::1]:#{port}",
+          "localhost" <> <<0xC3>> <> ":#{port}"
         ] do
       assert raw(url, host) == 403, "Host #{inspect(host)} should be refused"
     end
+
+    # Hostile bytes in Origin are refused too.
+    assert raw(url, "127.0.0.1:#{port}", [{"origin", "http://" <> <<0xFF>>}]) == 403
 
     # The listener is still healthy afterwards.
     assert raw(url, "127.0.0.1:#{port}") == 200

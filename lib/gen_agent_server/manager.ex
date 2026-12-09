@@ -57,6 +57,10 @@ defmodule GenAgentServer.Manager do
       # A fresh id per agent definition: kept across crash restarts and
       # updates, new when a name is stopped and created again.
       incarnations: %{},
+      # Bumped by every successful agent_update, which replaces the running
+      # agent. Queued runner jobs are bound to the revision they were admitted
+      # under.
+      revisions: %{},
       # The Jobs process, which gets {:agent_target, ...} pushes, and a counter
       # that orders them against lookups.
       listener: nil,
@@ -251,6 +255,7 @@ defmodule GenAgentServer.Manager do
       with {:ok, _} <- resolve_opts(s, new),
            s <- halt(n, s),
            {:ok, s, new} <- launch(n, new, s) do
+        s = %{s | revisions: Map.update(s.revisions, n, 1, &(&1 + 1))}
         s = store_spec(s, n, new)
         reply = {:ok, describe(s, n, new)}
         reply = if Map.has_key?(s.agents, n), do: save(s, reply), else: reply
@@ -701,6 +706,7 @@ defmodule GenAgentServer.Manager do
       persona: spec["persona"],
       ephemeral: Map.has_key?(s.ephemeral, n),
       incarnation: s.incarnations[n],
+      revision: Map.get(s.revisions, n, 0),
       runner_access: runner_access?(spec),
       seq: s.seq
     }
@@ -827,8 +833,10 @@ defmodule GenAgentServer.Manager do
                crashed: MapSet.delete(s.crashed, n)
            }, %{spec | "session_id" => started_with}}
 
+        # Runner callers must not mistake what a backend returned for an error
+        # the server produced: keep its origin. Admins get the bare reason.
         {:error, {:backend_start_failed, r}} ->
-          {:error, r}
+          if Backends.tagging?(), do: {:error, {:backend_error, r}}, else: {:error, r}
 
         {:error, r} ->
           {:error, r}

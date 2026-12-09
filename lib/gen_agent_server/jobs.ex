@@ -135,6 +135,7 @@ defmodule GenAgentServer.Jobs do
           created_by: if(meta[:actor] == :runner, do: :runner, else: :admin),
           prompt: prompt,
           incarnation: target.incarnation,
+          revision: target[:revision],
           ref: nil,
           pid: nil,
           mon: nil,
@@ -533,7 +534,7 @@ defmodule GenAgentServer.Jobs do
                 {complete(s, id, "failed", nil, {:agent_not_running, agent}), keep, held}
 
               # Queued by a runner, but the agent is no longer runner-reachable.
-              priv[:created_by] == :runner and t.runner_access != true ->
+              priv[:created_by] == :runner and not runner_valid?(priv, t) ->
                 {complete(s, id, "failed", nil, :not_permitted), keep, held}
 
               MapSet.member?(held, agent) or MapSet.member?(s.busy, agent) or
@@ -571,15 +572,21 @@ defmodule GenAgentServer.Jobs do
 
   # Revoking runner access fails the agent's queued runner-created jobs
   # instead of letting them run on the new definition.
-  defp revoke_runner_jobs(s, _n, %{runner_access: true}), do: s
+  # A runner job stays valid only while the agent is runner-reachable and
+  # still on the definition revision it was admitted under.
+  defp runner_valid?(priv, t),
+    do: t.runner_access == true and priv[:revision] == t[:revision]
 
-  defp revoke_runner_jobs(s, n, _t) do
+  defp revoke_runner_jobs(s, n, t) do
     {revoked, keep} =
       Enum.split_with(s.pending, fn id ->
-        match?(
-          [{_, %{"agent" => ^n, "status" => "queued"}, %{created_by: :runner}}],
-          :ets.lookup(s.table, id)
-        )
+        case :ets.lookup(s.table, id) do
+          [{_, %{"agent" => ^n, "status" => "queued"}, %{created_by: :runner} = priv}] ->
+            not runner_valid?(priv, t)
+
+          _ ->
+            false
+        end
       end)
 
     Enum.reduce(revoked, %{s | pending: keep}, fn id, s ->

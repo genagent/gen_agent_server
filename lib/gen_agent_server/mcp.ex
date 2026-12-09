@@ -541,34 +541,43 @@ if Code.ensure_loaded?(Snodo.Server) do
     ]
     @safe_atoms [:runner_persona_required, :runner_backend_override]
 
-    defp runner_describe({:server_error, {tag, _} = inner})
+    # Default deny: the runner formatter renders only `{:runner_safe, code,
+    # names}`, built by `runner_safe/1` from errors the server itself detected
+    # (never from backend-originated terms, which arrive as `{:backend_error,
+    # _}` or `{:backend_start_failed, _}` and become a fixed generic code).
+    defp runner_describe(reason), do: reason |> runner_safe() |> render_safe()
+
+    defp runner_safe({:server_error, {tag, _} = inner})
          when tag in [:unknown_option, :reserved_option],
-         do: describe(inner)
+         do: {:runner_safe, :server, inner}
 
-    defp runner_describe({:server_error, {:invalid_option, k, _value}}),
-      do: "invalid value for option #{inspect(PublicError.label(k))} (see options_reference)"
+    defp runner_safe({:server_error, {:invalid_option, k, _value}}),
+      do: {:runner_safe, :invalid_option, PublicError.label(k)}
 
-    defp runner_describe({:backend_error, _}),
-      do: "the backend rejected the options (invalid_options)"
+    defp runner_safe({:backend_error, _}), do: {:runner_safe, :invalid_options, nil}
+    defp runner_safe({:backend_start_failed, _}), do: {:runner_safe, :backend_start_failed, nil}
+    defp runner_safe(r) when r in @safe_atoms, do: {:runner_safe, :server, r}
 
-    defp runner_describe({:backend_start_failed, _}),
-      do: "agent could not be started (backend_start_failed)"
-
-    defp runner_describe(r) when r in @safe_atoms, do: describe(r)
-
-    defp runner_describe(r) when is_tuple(r) and tuple_size(r) > 0 do
-      if elem(r, 0) in @safe_tags, do: describe(r), else: "request failed#{code(r)}"
+    defp runner_safe(r) when is_tuple(r) and tuple_size(r) > 0 do
+      if elem(r, 0) in @safe_tags,
+        do: {:runner_safe, :server, r},
+        else: {:runner_safe, :request_failed, nil}
     end
 
-    defp runner_describe(r), do: "request failed#{code(r)}"
+    defp runner_safe(_), do: {:runner_safe, :request_failed, nil}
 
-    # A stable, value-free code: the atom, or a tuple's leading atom.
-    defp code(r) when is_atom(r), do: " (#{r})"
+    defp render_safe({:runner_safe, :server, err}), do: describe(err)
 
-    defp code(r) when is_tuple(r) and tuple_size(r) > 0 and is_atom(elem(r, 0)),
-      do: " (#{elem(r, 0)})"
+    defp render_safe({:runner_safe, :invalid_option, name}),
+      do: "invalid value for option #{inspect(name)} (see options_reference)"
 
-    defp code(_), do: ""
+    defp render_safe({:runner_safe, :invalid_options, _}),
+      do: "the backend rejected the options (invalid_options)"
+
+    defp render_safe({:runner_safe, :backend_start_failed, _}),
+      do: "agent could not be started (backend_start_failed)"
+
+    defp render_safe({:runner_safe, :request_failed, _}), do: "request failed (request_failed)"
 
     @doc false
     # Clients authenticated with the runner token carry `%{role: :runner}`.
@@ -754,16 +763,23 @@ if Code.ensure_loaded?(Snodo.Server) do
            :ok <- check_origin(values(request, "origin"), state) do
         authenticate(values(request, "authorization") |> List.first(), state)
       else
-        :forbidden -> {:response, %Response{status: 403, headers: [], body: ""}}
+        :forbidden -> forbidden()
       end
+    rescue
+      # Whatever a hostile header does to the parsers, the answer is a 403,
+      # never a dropped connection.
+      _ -> forbidden()
     end
+
+    defp forbidden, do: {:response, %Response{status: 403, headers: [], body: ""}}
 
     defp values(request, name),
       do: for({k, v} <- request.headers, String.downcase(k) == name, do: v)
 
     defp check_host([host], %{ip: ip, port: port}) do
       # Anything that does not parse is refused, never an exception.
-      with [_, name, p] <-
+      with true <- visible_ascii?(String.trim(host)),
+           [_, name, p] <-
              Regex.run(~r/^(\[[^\[\]]*\]|[^:\[\]]*):(\d{1,5})$/, String.trim(host)),
            true <- String.to_integer(p) == port,
            true <- host_name_ok?(name, ip) do
@@ -775,6 +791,10 @@ if Code.ensure_loaded?(Snodo.Server) do
 
     # Missing or repeated Host headers are ambiguous.
     defp check_host(_other, _state), do: :forbidden
+
+    # Checked before any charlist or address conversion.
+    defp visible_ascii?(bin),
+      do: bin != "" and for(<<b <- bin>>, b not in 0x21..0x7E, do: b) == []
 
     # `localhost`, or an address literal equal to the bound one as an address
     # (so `[0:0:0:0:0:0:0:1]` is `::1`).
