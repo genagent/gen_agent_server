@@ -231,7 +231,8 @@ defmodule GenAgentServer do
 
   @doc "Submit and wait. Returns the job (possibly still running if `timeout` passed)."
   def ask(agent, prompt, opts \\ []) do
-    with {:ok, id} <- submit(agent, prompt, opts),
+    with {:ok, _view} <- job_view(opts),
+         {:ok, id} <- submit(agent, prompt, opts),
          do: await(id, Keyword.get(opts, :timeout, 300_000), opts)
   end
 
@@ -261,20 +262,45 @@ defmodule GenAgentServer do
     end
   end
 
-  @doc "Wait up to `timeout` ms for a job to finish; returns the job either way."
-  def await(job_id, timeout \\ 300_000, opts \\ []),
-    do: GenServer.call(jobs(opts), {:await, job_id, timeout}, timeout + 5_000)
-
-  @doc "Read a job without consuming it."
-  def get_job(job_id, opts \\ []) do
-    case :ets.lookup(GenAgentServer.Jobs.table(jobs(opts)), job_id) do
-      [{_, job, _}] -> {:ok, job}
-      [] -> {:error, {:unknown_job, job_id}}
+  @doc """
+  Wait up to `timeout` ms for a job to finish; returns the job either way.
+  Option `view: :summary` returns only id, status, timestamps and numeric progress.
+  """
+  def await(job_id, timeout \\ 300_000, opts \\ []) do
+    with {:ok, view} <- job_view(opts),
+         {:ok, job} <- GenServer.call(jobs(opts), {:await, job_id, timeout}, timeout + 5_000) do
+      {:ok, GenAgentServer.JobView.apply(job, view)}
     end
   end
 
-  @doc "List jobs, newest first. Filters: `:agent`, `:status`, `:limit` (50)."
+  @doc """
+  Read a job without consuming it. Option `view: :summary` returns only id,
+  status, timestamps and numeric progress counters.
+  """
+  def get_job(job_id, opts \\ []) do
+    with {:ok, view} <- job_view(opts) do
+      case :ets.lookup(GenAgentServer.Jobs.table(jobs(opts)), job_id) do
+        [{_, job, _}] -> {:ok, GenAgentServer.JobView.apply(job, view)}
+        [] -> {:error, {:unknown_job, job_id}}
+      end
+    end
+  end
+
+  @doc """
+  List jobs, newest first. Filters: `:agent`, `:status`, `:limit` (50).
+  Option `view: :summary` returns compact entries (raises `ArgumentError` for
+  an unknown view).
+  """
   def list_jobs(opts \\ []) do
+    view =
+      case job_view(opts) do
+        {:ok, v} ->
+          v
+
+        {:error, :invalid_view} ->
+          raise ArgumentError, "invalid job view (expected :full or :summary)"
+      end
+
     GenAgentServer.Jobs.table(jobs(opts))
     |> :ets.tab2list()
     |> Enum.map(&elem(&1, 1))
@@ -282,6 +308,7 @@ defmodule GenAgentServer do
     |> Enum.filter(&(is_nil(opts[:status]) or &1["status"] == opts[:status]))
     |> Enum.sort_by(& &1["submitted_at"], :desc)
     |> Enum.take(Keyword.get(opts, :limit, 50))
+    |> Enum.map(&GenAgentServer.JobView.apply(&1, view))
   end
 
   @doc "Concurrency limits and current load: running, running_by_backend, queued."
@@ -301,6 +328,9 @@ defmodule GenAgentServer do
   def usage(opts \\ []), do: GenAgentServer.Usage.snapshot(usage_server(opts), opts)
 
   # -------------------------------------------------------------- helpers
+
+  defp job_view(name) when is_atom(name), do: {:ok, :full}
+  defp job_view(opts), do: GenAgentServer.JobView.parse(Keyword.get(opts, :view, :full))
 
   defp instance(opts) when is_list(opts), do: Keyword.get(opts, :server, @default)
   defp instance(name) when is_atom(name), do: name

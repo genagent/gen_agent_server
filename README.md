@@ -375,6 +375,24 @@ Tools: `backends_list`, `options_reference`, `persona_list/get/put/delete`,
 `agent_list/get/start/update/stop/delete/notify`, `run`, `submit`, `job_wait`,
 `job_get`, `job_list`, `job_cancel`, `usage`.
 
+### Polling without loading results
+
+Use `"view":"summary"` on `job_list`, `job_get` and `job_wait` to read job
+IDs, status and timestamps. Where the caller can see progress, a summary
+also includes event and tool-call counts. It omits prompts, labels, output,
+activity text, errors and usage. The same option is available as
+`view: :summary` on `GenAgentServer.list_jobs/1`, `get_job/2` and `await/3`.
+
+```sh
+bin/gas job_list '{"status":"running","limit":5,"view":"summary"}'
+bin/gas job_wait '{"job_id":"job_…","wait_seconds":30,"view":"summary"}'
+bin/gas job_get '{"job_id":"job_…"}'
+```
+
+Omit `view` or use `"full"` for the usual response. Lists still return brief
+entries. Reading a summary leaves the full result available until job expiry
+or server restart.
+
 ### Sending prompts from the shell
 
 `bin/gas` calls the HTTP server with the admin token by default. To use the
