@@ -10,7 +10,8 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
   ## Options
 
     * `--stdio` / `--http` — transport (default stdio).
-    * `--port N`, `--host IP` — HTTP listener (default 127.0.0.1:4790). Binding
+    * `--port N`, `--host IP` — HTTP listener (default 127.0.0.1:4790; N must be
+      a fixed port, 0 is refused). Binding
       beyond loopback is refused unless `--allow-remote` is given.
     * `--state PATH` — persist personas/agents to a JSON file. Default for
       `--http`: `~/.local/share/gen_agent_server/state.json`; stdio is in-memory
@@ -25,8 +26,11 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
       token for HTTP, created with mode 0600 like the admin one when missing
       (also `GEN_AGENT_SERVER_RUNNER_TOKEN_FILE`). Runner clients can read,
       run, submit, wait, cancel and notify using existing personas and agents,
-      but cannot create, update or delete personas or agents, and cannot set
-      options a backend marks sensitive or internal. The admin token
+      but cannot create, update or delete personas or agents. Their `run` must
+      name a persona, cannot override the backend and may set only options the
+      backend describes and does not mark sensitive, internal or secret. Their
+      reads redact those options and show full job details only for jobs a
+      runner created. The admin token
       (`--token-file`) can do everything. To bridge as a runner, point
       `--token-file` (or `GEN_AGENT_SERVER_TOKEN_FILE`) of the bridge at the
       runner token file. Tokens readable by the same OS user are not a hard
@@ -34,7 +38,8 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
     * `--allowed-origin ORIGIN` — accept browser requests from ORIGIN (for
       example `http://localhost:3000`; repeatable, none by default). Requests
       with any other `Origin` header get 403. Requests without an `Origin`
-      header (CLI clients, the bridge) are unaffected. Independently, HTTP
+      header (CLI clients, the bridge) are unaffected. This is admission
+      only; the endpoint answers no CORS preflight. Independently, HTTP
       requests whose `Host` is not the bound address or `localhost` with the
       bound port are refused (DNS rebinding), so reach a non-loopback bind
       through its bound IP.

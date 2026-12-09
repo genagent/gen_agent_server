@@ -207,10 +207,15 @@ The HTTP listener refuses (403) a request whose `Host` header is not the
 bound address or `localhost` with the bound port, which stops DNS-rebinding
 pages from reaching a loopback server. It also refuses any request carrying an
 `Origin` header unless that origin was allowed with `--allowed-origin ORIGIN`
-(repeatable, none by default, compared exactly including scheme and port).
-CLI clients and the bridge send no `Origin` and are unaffected. The checks run
-before authentication, also with `--no-token`. A non-loopback bind
-(`--allow-remote`) must therefore be reached through its bound IP.
+(repeatable, none by default, compared exactly including scheme and port;
+IPv6 origins as `http://[::1]:3000`). Zero or several `Host` or `Origin`
+headers are refused. `--allowed-origin` controls admission only: the endpoint
+answers no CORS preflight, so it does not make the server usable from a
+browser page. CLI clients and the bridge send no `Origin` and are unaffected.
+The checks run before authentication, also with `--no-token`. A non-loopback
+bind (`--allow-remote`) must therefore be reached through its bound IP. The
+port must be fixed: `--port 0` (and a port-0 library listener) is refused,
+because Host is pinned to the bound port.
 
 ### Admin and runner tokens
 
@@ -222,14 +227,35 @@ like the admin one; it must differ from the admin token):
 mix gen_agent_server.serve --http --runner-token-file ~/.config/gen_agent_server/runner-token
 ```
 
-A client presenting the runner token can read (lists and gets, already
-redacted), `run`, `submit`, `job_wait`, `job_cancel` and `agent_notify`, using
-existing personas and agents. It cannot call `persona_put`, `persona_delete`,
-`agent_start`, `agent_update`, `agent_stop` or `agent_delete`, and in `run` it
-cannot set any option the backend marks `sensitive` or `internal` (setting one
-to `null` counts). For a backend without an option schema it can set no
-options. The MCP error names the option, never its value. stdio mode is
-always admin.
+A client presenting the runner token can read, `run`, `submit`, `job_wait`,
+`job_cancel` and `agent_notify`, using existing personas and agents. It cannot
+call `persona_put`, `persona_delete`, `agent_start`, `agent_update`,
+`agent_stop` or `agent_delete`. stdio mode is always admin. The runner token
+and the admin token must differ, and a runner token without an admin token is
+refused, also when embedding `GenAgentServer.MCP.http_child_spec/1`.
+
+`run` as a runner:
+
+- must name an existing `persona`; the persona's resolved backend is the one
+  checked and launched. There is no default persona: to offer one, configure
+  a persona for runners. The top-level `backend` override is refused.
+- may set only option keys that exist in that backend's schema and are
+  neither `sensitive` nor `internal` (nor `secret`, which arrives with
+  gen_agent 0.14 and is honored when present). Unknown keys, including
+  `watchdog_ms`, and any key set to `null`, are checked the same way. For a
+  backend without a schema every override is refused. The check runs in the
+  same manager operation that resolves the persona and launches the agent,
+  on the raw override keys. The MCP error names the keys, never their values.
+
+Reads are projected for runners. `persona_get`, `agent_get` and the lists
+replace the value of every option the backend marks `sensitive`, `internal`
+or `secret`, plus `env`, with `"[redacted]"`; all values are redacted for a
+backend without a schema. Each job records whether an admin or a runner
+created it (`created_by`). A runner gets full details (prompt preview, result,
+error, progress, session id) only for jobs a runner created. For admin-created
+jobs `job_get`, `job_wait`, `job_list` and `job_cancel` return metadata only:
+id, label, agent, status, timestamps, usage totals and `created_by`. Admin
+responses are unchanged.
 
 Recommended setup: the operator keeps the admin token for managing personas
 and agents. Agents and plugin sessions get the runner token. The bridge (and
@@ -249,7 +275,14 @@ given with `--scrub-env NAME` (repeatable, or `GEN_AGENT_SERVER_SCRUB_ENV`,
 comma separated; library option `scrub_env: [...]`). The adapters do this by
 passing `false` for the variable in `env`. Explicit persona or agent `env`
 still wins, so an operator can deliberately pass one through. The scrub is
-applied at launch and is not stored or shown in reads.
+applied at launch, before the option validation probe (`start_session/1`),
+and is not stored or shown in reads.
+
+Contract for custom CLI backends: declare an `env` option in the schema and
+treat a `false` value as "unset this inherited variable" when starting the
+child. A backend whose schema has no `env` option (for example an HTTP
+backend that spawns nothing) is not failed: the manager logs one warning at
+start that agents of that backend inherit the server environment.
 
 Tools: `backends_list`, `options_reference`, `persona_list/get/put/delete`,
 `agent_list/get/start/update/stop/delete/notify`, `run`, `submit`, `job_wait`,
