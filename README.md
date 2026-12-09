@@ -88,6 +88,41 @@ in a module that does.
 `GenAgentServer.Store.Memory`. Implement `GenAgentServer.Store` to use
 anything else. Jobs are not persisted.
 
+### Usage and telemetry
+
+`GenAgentServer.usage()` returns in-memory totals under `"agents"`, `"personas"`,
+`"backends"`, and `"total"`. Pass any combination of `agent:`, `persona:`, and
+`backend:` to filter all four sections. Jobs without a persona contribute to
+the other sections. Ephemeral `run` jobs contribute to persona, backend, and
+overall totals. Totals are per runner instance, survive job expiry and Manager
+restarts, and reset on runner restart.
+
+Each total includes a `"jobs"` map of terminal status counts and a `"turns"`
+count of settled jobs that were dispatched to their agent (a job cancelled
+while still waiting for capacity counts as a job but not a turn). Turns
+started by `notify` or `agent_notify` are excluded.
+
+Token totals include `"input_tokens"`, `"output_tokens"`,
+`"cached_input_tokens"`, and `"cache_write_input_tokens"`. Input token counts
+follow each backend's definition. Codex and OpenAI include cached input tokens,
+while Claude and Anthropic exclude them. Mixed-backend input totals sum the
+reported values. Codex reports deltas from its last completed turn. The first
+completed turn after a resume can lack usage, and a later successful job can
+include usage from an earlier failed or interrupted turn.
+
+`"cost_usd"` sums reported costs and is `nil` (JSON `null`) when no matching
+job reported a cost. Every terminal job exposes top-level `"usage"` and
+`"cost_usd"`, with `nil` for unavailable values. Only completed jobs have a
+`"result"`, which also carries usage and any reported cost.
+
+The Jobs process emits `[:gen_agent_server, :job, :submitted]` on submission,
+`[:gen_agent_server, :job, :started]` on the first stream event, and
+`[:gen_agent_server, :job, :finished]` on settlement. All three carry
+`:job_id`, `:agent`, `:persona`, `:backend`, `:status`, and `:ephemeral`
+metadata. Submission measures `:system_time` in native units. Start and finish
+measure elapsed `:duration_ms` since submission. Finish also measures
+`:input_tokens`, `:output_tokens`, and `:cost_usd` when reported.
+
 ## Standalone MCP server
 
 Requires the optional `:snodo` dependency.
@@ -105,7 +140,7 @@ personas can grant agents shell access. See `mix help gen_agent_server.serve`.
 
 Tools: `backends_list`, `options_reference`, `persona_list/get/put/delete`,
 `agent_list/get/start/update/stop/notify`, `run`, `submit`, `job_wait`,
-`job_get`, `job_list`, `job_cancel`.
+`job_get`, `job_list`, `job_cancel`, `usage`.
 
 ## Claude Code plugin
 

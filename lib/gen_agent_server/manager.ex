@@ -31,6 +31,7 @@ defmodule GenAgentServer.Manager do
       agents: Map.merge(Keyword.get(opts, :agents, %{}), saved["agents"] || %{}),
       ephemeral: %{},
       pids: %{},
+      active_backends: %{},
       monitors: %{},
       restarts: %{},
       crashed: MapSet.new()
@@ -213,8 +214,15 @@ defmodule GenAgentServer.Manager do
   def handle_call({:agent_meta, n}, _f, s) do
     case fetch_spec(s, n) do
       {:ok, spec} ->
-        {backend, _} = resolve(s, spec)
-        {:reply, %{"backend" => backend, "persona" => spec["persona"]}, s}
+        # Prefer the backend the running agent was launched with.
+        backend = Map.get(s.active_backends, n) || elem(resolve(s, spec), 0)
+
+        {:reply,
+         %{
+           "backend" => backend,
+           "persona" => spec["persona"],
+           "ephemeral" => Map.has_key?(s.ephemeral, n)
+         }, s}
 
       _ ->
         {:reply, nil, s}
@@ -240,7 +248,13 @@ defmodule GenAgentServer.Manager do
 
   def handle_info({:DOWN, mon, :process, _pid, reason}, s) do
     {n, monitors} = Map.pop(s.monitors, mon)
-    s = %{s | monitors: monitors, pids: Map.delete(s.pids, n)}
+
+    s = %{
+      s
+      | monitors: monitors,
+        pids: Map.delete(s.pids, n),
+        active_backends: Map.delete(s.active_backends, n)
+    }
 
     if n && known?(s, n) && abnormal?(reason) do
       restart_crashed(n, reason, s)
@@ -319,7 +333,8 @@ defmodule GenAgentServer.Manager do
 
     case Map.fetch(s.backends, backend) do
       {:ok, spec} ->
-        with {:ok, opts} <- Backends.validate(spec, options), do: {:ok, {spec.module, opts}}
+        with {:ok, opts} <- Backends.validate(spec, options),
+             do: {:ok, {backend, spec.module, opts}}
 
       :error ->
         {:error, {:unknown_backend, backend, Map.keys(s.backends)}}
@@ -381,8 +396,7 @@ defmodule GenAgentServer.Manager do
 
   # Returns the spec as launched, which the caller must store.
   defp launch(n, spec, s) do
-    with {:ok, {mod, opts}} <- resolve_opts(s, spec) do
-      {backend, _} = resolve(s, spec)
+    with {:ok, {backend, mod, opts}} <- resolve_opts(s, spec) do
       spec = bind_session(spec, backend)
       opts = if sid = spec["session_id"], do: Keyword.put(opts, :__resume__, sid), else: opts
 
@@ -401,6 +415,7 @@ defmodule GenAgentServer.Manager do
            %{
              s
              | pids: Map.put(s.pids, n, pid),
+               active_backends: Map.put(s.active_backends, n, backend),
                monitors: Map.put(s.monitors, mon, n),
                crashed: MapSet.delete(s.crashed, n)
            }, spec}
@@ -424,7 +439,13 @@ defmodule GenAgentServer.Manager do
         if mon, do: Process.demonitor(mon, [:flush])
         GenAgent.stop(n)
         wait_unregistered(n, pid)
-        %{s | pids: pids, monitors: Map.delete(s.monitors, mon)}
+
+        %{
+          s
+          | pids: pids,
+            active_backends: Map.delete(s.active_backends, n),
+            monitors: Map.delete(s.monitors, mon)
+        }
     end
   end
 

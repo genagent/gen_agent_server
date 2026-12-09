@@ -3,7 +3,8 @@ defmodule GenAgentServer.FakeBackend do
   Deterministic test backend. Conversations are kept in a public ETS table
   keyed by session id, so resuming a session id restores its history across
   agent restarts. Prompts: "slow:<ms>" sleeps, "crash" raises in the turn
-  task, "tool" emits a tool_use, "fail" returns an error terminal.
+  task, "tool" emits a tool_use, "fail" returns an error terminal, and "priced"
+  reports cost and cache tokens.
   """
   @behaviour GenAgent.Backend
   alias GenAgent.Event
@@ -70,15 +71,41 @@ defmodule GenAgentServer.FakeBackend do
                 do: [Event.new(:tool_use, %{name: "Read", input: %{}})],
                 else: []
 
+            usage = %{input_tokens: 1, output_tokens: 2}
+            result = %{text: text, session_id: sid}
+
+            raw = %{
+              "usage" => %{
+                "input_tokens" => 1,
+                "output_tokens" => 2,
+                "cache_read_input_tokens" => 3,
+                "cache_creation_input_tokens" => 4
+              }
+            }
+
             terminal =
-              if prompt == "fail",
-                do: Event.new(:error, %{reason: :fake_failure}),
-                else: Event.new(:result, %{text: text, session_id: sid})
+              case prompt do
+                "fail" ->
+                  Event.new(:error, %{reason: :fake_failure})
+
+                "struct-error" ->
+                  Event.new(:error, %{reason: %RuntimeError{message: "fake struct error"}})
+
+                "priced-failure" ->
+                  reason = GenAgent.Backend.Error.normalize(:claude, %{cost_usd: 0.125})
+                  Event.new(:error, %{reason: reason, data: raw})
+
+                "priced" ->
+                  Event.new(:result, Map.merge(result, %{cost_usd: 0.125, raw: raw}))
+
+                _ ->
+                  Event.new(:result, result)
+              end
 
             {tools ++
                [
                  Event.new(:text, %{text: text}),
-                 Event.new(:usage, %{input_tokens: 1, output_tokens: 2}),
+                 Event.new(:usage, usage),
                  terminal
                ], :done}
 

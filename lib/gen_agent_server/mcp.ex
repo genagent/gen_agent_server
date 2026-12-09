@@ -364,6 +364,25 @@ if Code.ensure_loaded?(Snodo.Server) do
       end
     end
 
+    tool "usage",
+      description:
+        "In-memory totals for settled jobs by agent, persona, and backend. Notify turns are excluded. Turns count jobs that were dispatched to their agent. Codex can omit usage on the first completed turn after resume and include usage from failed or interrupted turns in a later successful job." do
+      argument("agent", :string)
+      argument("persona", :string)
+      argument("backend", :string)
+
+      @impl true
+      def call(args, _ctx) do
+        {:ok,
+         GenAgentServer.usage(
+           agent: args["agent"],
+           persona: args["persona"],
+           backend: args["backend"],
+           server: GenAgentServer.MCP.instance()
+         )}
+      end
+    end
+
     tool "job_cancel", description: "Cancel a queued job or interrupt a running one." do
       argument("job_id", :string, required: true)
       @impl true

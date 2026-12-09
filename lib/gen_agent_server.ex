@@ -79,12 +79,14 @@ defmodule GenAgentServer do
     manager = manager(name)
 
     children = [
+      {GenAgentServer.Usage, name: usage_server(name)},
       {GenAgentServer.Manager, Keyword.put(opts, :name, manager)},
       {GenAgentServer.Jobs,
        Keyword.merge(
          Keyword.take(opts, [:job_ttl_ms, :max_jobs, :max_concurrent, :max_concurrent_per_backend]),
          name: jobs(name),
-         manager: manager
+         manager: manager,
+         usage: usage_server(name)
        )}
     ]
 
@@ -224,12 +226,20 @@ defmodule GenAgentServer do
   @doc "Cancel a queued job or interrupt a running one."
   def cancel(job_id, opts \\ []), do: GenServer.call(jobs(opts), {:cancel, job_id}, @call)
 
+  @doc """
+  Return in-memory usage totals for settled jobs, broken down by agent, persona,
+  and backend. The optional string filters `:agent`, `:persona`, and `:backend`
+  apply together to every breakdown and the overall total.
+  """
+  def usage(opts \\ []), do: GenAgentServer.Usage.snapshot(usage_server(opts), opts)
+
   # -------------------------------------------------------------- helpers
 
   defp instance(opts) when is_list(opts), do: Keyword.get(opts, :server, @default)
   defp instance(name) when is_atom(name), do: name
   defp manager(opts), do: Module.concat(instance(opts), Manager)
   defp jobs(opts), do: Module.concat(instance(opts), Jobs)
+  defp usage_server(opts), do: Module.concat(instance(opts), Usage)
 
   defp stringify(%{} = map) when not is_struct(map),
     do: Map.new(map, fn {k, v} -> {to_string(k), stringify(v)} end)
