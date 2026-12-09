@@ -32,7 +32,13 @@ defmodule GenAgentServer.MCP.HTTPPost do
       body
     ]
 
-    with {:ok, sock} <- mod.connect(String.to_charlist(uri.host), port, opts, 10_000) do
+    {address, opts} =
+      case :inet.parse_ipv6strict_address(String.to_charlist(uri.host)) do
+        {:ok, ip6} -> {ip6, [:inet6 | opts]}
+        _ -> {String.to_charlist(uri.host), opts}
+      end
+
+    with {:ok, sock} <- mod.connect(address, port, opts, 10_000) do
       try do
         with :ok <- mod.send(sock, request),
              {:ok, raw} <- recv_all(mod, sock, [], deadline(timeout)) do

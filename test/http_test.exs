@@ -39,7 +39,7 @@ defmodule GenAgentServer.HTTPTest do
     request =
       [
         "POST /mcp HTTP/1.1\r\n",
-        if(host, do: "host: #{host}\r\n", else: ""),
+        for(h <- List.wrap(host), do: "host: #{h}\r\n"),
         "content-type: application/json\r\naccept: application/json, text/event-stream\r\n",
         "authorization: Bearer s3cret\r\n",
         Enum.map(extra, fn {k, v} -> "#{k}: #{v}\r\n" end),
@@ -113,6 +113,91 @@ defmodule GenAgentServer.HTTPTest do
     accept = {"accept", "application/json, text/event-stream"}
     assert {:ok, 200, _, _} = HTTPPost.post(url, [accept], @init, 5_000)
     assert raw(url, "evil.example:#{port}") == 403
+  end
+
+  test "exactly one Host header is required", %{url: url} do
+    port = URI.parse(url).port
+    good = "127.0.0.1:#{port}"
+    assert raw(url, [good, good]) == 403
+    assert raw(url, [good, "evil.example"]) == 403
+    assert raw(url, ["evil.example", good]) == 403
+    assert raw(url, good, [{"origin", "http://a.example"}, {"origin", "http://a.example"}]) == 403
+  end
+
+  test "token combinations are validated for every entry point" do
+    base = [port: 40_000 + :rand.uniform(9_000)]
+
+    assert_raise ArgumentError, ~r/requires token/, fn ->
+      GenAgentServer.MCP.http_child_spec(base ++ [runner_token: "r"])
+    end
+
+    assert_raise ArgumentError, ~r/must differ/, fn ->
+      GenAgentServer.MCP.http_child_spec(base ++ [token: "x", runner_token: "x"])
+    end
+
+    # The gate initializer enforces the same rules when used directly.
+    assert_raise ArgumentError, ~r/requires token/, fn ->
+      GenAgentServer.MCP.RequestGate.init([port: 1, runner_token: "r"], %{path: "/mcp"})
+    end
+
+    assert_raise ArgumentError, ~r/must differ/, fn ->
+      GenAgentServer.MCP.RequestGate.init(
+        [port: 1, token: "x", runner_token: "x"],
+        %{path: "/mcp"}
+      )
+    end
+  end
+
+  test "an ephemeral port is refused" do
+    assert_raise ArgumentError, ~r/fixed port/, fn ->
+      GenAgentServer.MCP.http_child_spec(port: 0, token: "x")
+    end
+  end
+
+  describe "IPv6 loopback" do
+    # Skipped (passes vacuously) on hosts without an IPv6 loopback.
+    defp ipv6? do
+      case :gen_tcp.listen(0, [:inet6, ip: {0, 0, 0, 0, 0, 0, 0, 1}]) do
+        {:ok, sock} ->
+          :gen_tcp.close(sock)
+          true
+
+        {:error, _} ->
+          false
+      end
+    end
+
+    test "the bridge client connects and bracketed IPv6 origins are allowed" do
+      if ipv6?(), do: ipv6_roundtrip()
+    end
+
+    defp ipv6_roundtrip do
+      port = 40_000 + :rand.uniform(9_000)
+
+      {mod, args} =
+        GenAgentServer.MCP.http_child_spec(
+          ip: {0, 0, 0, 0, 0, 0, 0, 1},
+          port: port,
+          token: "s3cret",
+          allowed_origins: ["http://[::1]:3000"]
+        )
+
+      start_supervised!({mod, args}, id: :v6_listener)
+      url = "http://[::1]:#{port}/mcp"
+
+      headers = [
+        {"accept", "application/json, text/event-stream"},
+        {"authorization", "Bearer s3cret"}
+      ]
+
+      assert {:ok, 200, _, _} = HTTPPost.post(url, headers, @init, 5_000)
+
+      assert {:ok, 200, _, _} =
+               HTTPPost.post(url, [{"origin", "http://[::1]:3000"} | headers], @init, 5_000)
+
+      assert {:ok, 403, _, _} =
+               HTTPPost.post(url, [{"origin", "http://[::1]:3001"} | headers], @init, 5_000)
+    end
   end
 
   test "unreachable server is an error, not a crash" do

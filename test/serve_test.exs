@@ -129,7 +129,7 @@ defmodule GenAgentServer.ServeTest do
       [
         "--http",
         "--port",
-        "0",
+        Integer.to_string(40_000 + :rand.uniform(20_000)),
         "--config",
         cfg,
         "--state",

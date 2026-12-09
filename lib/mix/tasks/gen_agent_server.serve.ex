@@ -141,8 +141,15 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
     if runner_token && runner_token == token,
       do: Mix.raise("the runner token must differ from the admin token")
 
-    start_runner(opts, state)
     port = opts[:port] || 4790
+
+    if port not in 1..65_535,
+      do:
+        Mix.raise(
+          "--port must be a fixed port in 1..65535 (0 is not supported: Host is pinned to it)"
+        )
+
+    start_runner(opts, state)
 
     {mod, args} =
       GenAgentServer.MCP.http_child_spec(

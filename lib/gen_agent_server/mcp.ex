@@ -38,27 +38,33 @@ if Code.ensure_loaded?(Snodo.Server) do
     `runner_token:` adds the restricted runner token, `allowed_origins:` lists
     the `Origin` values accepted (none by default; requests without an
     `Origin` header are fine). Requests whose `Host` is not the bound address
-    or `localhost` with the bound port are refused (DNS rebinding). Port 0
-    accepts any port in `Host`.
+    or `localhost` with the bound port are refused (DNS rebinding), and so are
+    requests with zero or several `Host` headers. The port must be fixed (port 0
+    is refused, since the listener cannot report it to the gate). `runner_token`
+    without `token`, or equal to it, raises `ArgumentError`.
     """
     def http_child_spec(opts) do
       ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
       port = Keyword.get(opts, :port, 4790)
 
-      gate =
-        {GenAgentServer.MCP.RequestGate,
-         token: opts[:token],
-         runner_token: opts[:runner_token],
-         ip: ip,
-         port: port,
-         allowed_origins: Keyword.get(opts, :allowed_origins, [])}
+      gate_opts = [
+        token: opts[:token],
+        runner_token: opts[:runner_token],
+        ip: ip,
+        port: port,
+        allowed_origins: Keyword.get(opts, :allowed_origins, [])
+      ]
+
+      GenAgentServer.MCP.RequestGate.validate!(gate_opts)
+      gate = {GenAgentServer.MCP.RequestGate, gate_opts}
 
       # Snodo checks Origin again (by default it accepts any local origin);
-      # allow only the hosts of the explicitly allowed origins.
+      # allow only the hosts of the explicitly allowed origins. IPv6 literals
+      # are bracketed.
       origin_hosts =
         for o <- Keyword.get(opts, :allowed_origins, []),
             %URI{host: h, port: p} when is_binary(h) <- [URI.parse(o)],
-            do: "#{h}:#{p}"
+            do: "#{if String.contains?(h, ":"), do: "[#{h}]", else: h}:#{p}"
 
       {Snodo.Transport.StreamableHTTP.Server,
        [
@@ -602,6 +608,7 @@ if Code.ensure_loaded?(Snodo.Server) do
 
     @impl true
     def init(opts, _ctx) do
+      validate!(opts)
       ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
       host = ip |> :inet.ntoa() |> to_string()
       host = if String.contains?(host, ":"), do: "[" <> host <> "]", else: host
@@ -610,27 +617,51 @@ if Code.ensure_loaded?(Snodo.Server) do
         token: opts[:token],
         runner_token: opts[:runner_token],
         hosts: Enum.uniq([String.downcase(host), "localhost"]),
-        port: Keyword.get(opts, :port, 0),
+        port: Keyword.fetch!(opts, :port),
         origins: opts |> Keyword.get(:allowed_origins, []) |> Enum.map(&normalize_origin/1)
       }
     end
 
+    @doc """
+    Raises `ArgumentError` for combinations that would silently weaken access:
+    a runner token without an admin token (the listener would be open), equal
+    tokens (the runner token would be admin), and a port that is not fixed
+    (Host cannot be pinned to an ephemeral port).
+    """
+    def validate!(opts) do
+      token = opts[:token]
+      runner = opts[:runner_token]
+
+      cond do
+        runner && is_nil(token) ->
+          raise ArgumentError, "runner_token requires token (the admin token)"
+
+        runner && runner == token ->
+          raise ArgumentError, "runner_token must differ from token"
+
+        not (is_integer(opts[:port]) and opts[:port] in 1..65_535) ->
+          raise ArgumentError,
+                "the HTTP listener needs a fixed port (1..65535): Host is checked against it"
+
+        true ->
+          :ok
+      end
+    end
+
     @impl true
     def check(request, state) do
-      with :ok <- check_host(header(request, "host"), state),
-           :ok <- check_origin(header(request, "origin"), state) do
-        authenticate(header(request, "authorization"), state)
+      with :ok <- check_host(values(request, "host"), state),
+           :ok <- check_origin(values(request, "origin"), state) do
+        authenticate(values(request, "authorization") |> List.first(), state)
       else
         :forbidden -> {:response, %Response{status: 403, headers: [], body: ""}}
       end
     end
 
-    defp header(request, name),
-      do: Enum.find_value(request.headers, fn {k, v} -> String.downcase(k) == name && v end)
+    defp values(request, name),
+      do: for({k, v} <- request.headers, String.downcase(k) == name, do: v)
 
-    defp check_host(nil, _state), do: :forbidden
-
-    defp check_host(host, %{hosts: hosts, port: port}) do
+    defp check_host([host], %{hosts: hosts, port: port}) do
       {name, given_port} =
         case Regex.run(~r/^(\[[^\]]*\]|[^:]*)(?::(\d+))?$/, String.trim(host)) do
           [_, name] -> {name, nil}
@@ -638,15 +669,20 @@ if Code.ensure_loaded?(Snodo.Server) do
           _ -> {nil, nil}
         end
 
-      if (name && String.downcase(name) in hosts) and (port == 0 or given_port == port),
+      if (name && String.downcase(name) in hosts) and given_port == port,
         do: :ok,
         else: :forbidden
     end
 
-    defp check_origin(nil, _state), do: :ok
+    # Missing or repeated Host headers are ambiguous.
+    defp check_host(_other, _state), do: :forbidden
 
-    defp check_origin(origin, %{origins: origins}),
+    defp check_origin([], _state), do: :ok
+
+    defp check_origin([origin], %{origins: origins}),
       do: if(normalize_origin(origin) in origins, do: :ok, else: :forbidden)
+
+    defp check_origin(_repeated, _state), do: :forbidden
 
     defp normalize_origin(origin), do: origin |> String.trim() |> String.downcase()
 
