@@ -67,7 +67,7 @@ defmodule GenAgentServer.MCP.Bridge do
         error_reply(
           ctx,
           msg,
-          "gen_agent_server bridge: #{GenAgentServer.PublicError.describe(reason)} (#{ctx.url})"
+          "gen_agent_server bridge: #{GenAgentServer.PublicError.describe(reason)}"
         )
     end
   end

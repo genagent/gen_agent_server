@@ -3,8 +3,8 @@ defmodule GenAgentServer.PublicError do
 
   @ansi ~r/(?:\e\[|\x{009B})[0-?]*[ -\/]*[@-~]|(?:\e\]|\x{009D})[^\a\e\x{009C}]*(?:\a|\e\\|\x{009C}|$)|\e[P^_X][^\e]*(?:\e\\|$)|\e[ -\/]*[0-~]/u
   @controls ~r/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u
-  @authorization ~r/\b(Bearer|Basic) +[^\s"'<>;,]+/iu
-  @query_secret ~r/\b((?:[a-z0-9]+[_-])*(?:key|token|secret)=)[^&#\s"'<>]*/iu
+  @authorization ~r/\b(Bearer|Basic)\s+(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s"'<>;,]+)/iu
+  @query_secret ~r/\b((?:[a-z0-9]+[_-])*(?:key|token|secret)=)(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^&#\s"'<>]*)/iu
   @key_token ~r/\b(?:sk-[\w*-]+|(?:sk_|pk_live_|key[-_]|gh[pousr]_|github_pat_|xox[baprs]-|AIza|AKIA)[\w*-]{6,})/iu
 
   def info(%GenAgent.Backend.Error{} = error) do
