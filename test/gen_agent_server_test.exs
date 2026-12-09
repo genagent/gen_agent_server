@@ -301,7 +301,7 @@ defmodule GenAgentServerTest do
           }
         )
 
-        assert [%{"name" => "seed"}] = GenAgentServer.list_agents()
+        assert %{"name" => "seed", "state" => "idle"} = List.last(GenAgentServer.list_agents())
 
         assert {:ok, %{"options" => %{"mode" => "loud"}}} =
                  GenAgentServer.update_agent("seed", %{"options" => %{"mode" => "loud"}})
@@ -310,6 +310,36 @@ defmodule GenAgentServerTest do
     assert log =~ "invalid agent seed bad-options: options_must_be_an_object"
     assert log =~ "invalid agent seed bad-spec: agent_spec_must_be_an_object"
     assert log =~ "invalid agent seed Bad-name: invalid_name"
+  end
+
+  test "quarantine preserves invalid definitions through saves and supports deletion", %{
+    path: path
+  } do
+    bad = %{"backend" => "missing", "options" => %{"env" => %{"EXAMPLE" => "private"}}}
+    File.write!(path, JSON.encode!(%{"agents" => %{"persisted" => bad, "broken" => false}}))
+    seeds = %{"configured" => %{"options" => []}}
+    boot(path, agents: seeds)
+
+    assert Enum.map(GenAgentServer.list_agents(), & &1["status"]) == [
+             "invalid",
+             "invalid",
+             "invalid"
+           ]
+
+    assert {:ok, %{"status" => "invalid", "reason" => "unknown_backend"} = invalid} =
+             GenAgentServer.get_agent("persisted")
+
+    refute Map.has_key?(invalid, "options")
+    assert {:ok, _} = GenAgentServer.put_persona("new", %{})
+
+    assert JSON.decode!(File.read!(path))["agents"] ==
+             Map.merge(seeds, %{"persisted" => bad, "broken" => false})
+
+    assert :ok = GenAgentServer.delete_agent("configured")
+    assert :ok = GenAgentServer.delete_agent("persisted")
+    stop_supervised!(GenAgentServer)
+    boot(path, agents: seeds)
+    assert [%{"name" => "broken", "status" => "invalid"}] = GenAgentServer.list_agents()
   end
 
   describe "sessions stay with the backend that issued them" do

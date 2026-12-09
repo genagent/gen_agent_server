@@ -150,6 +150,9 @@ defmodule GenAgentServer do
   @doc "Stop and forget an agent."
   def stop_agent(name, opts \\ []), do: GenServer.call(manager(opts), {:agent_stop, name}, @call)
 
+  @doc "Delete an agent, including a quarantined definition."
+  def delete_agent(name, opts \\ []), do: stop_agent(name, opts)
+
   def get_agent(name, opts \\ []), do: GenServer.call(manager(opts), {:agent_get, name})
   def list_agents(opts \\ []), do: GenServer.call(manager(opts), :agent_list)
 

@@ -21,6 +21,10 @@ defmodule GenAgentServer.Manager do
     {:ok, store} = store_mod.init(store_opts)
     {:ok, saved} = store_mod.load(store)
 
+    seeds = Keyword.get(opts, :agents, %{})
+    deleted_seeds = saved["deleted_agent_seeds"] || []
+    definitions = Map.merge(Map.drop(seeds, deleted_seeds), saved["agents"] || %{})
+
     state = %{
       store: {store_mod, store},
       backends: Backends.registry(Keyword.get(opts, :backends, %{})),
@@ -28,7 +32,10 @@ defmodule GenAgentServer.Manager do
       max_agents: Keyword.get(opts, :max_agents, 32),
       max_ephemeral: Keyword.get(opts, :max_ephemeral, 256),
       personas: Map.merge(Keyword.get(opts, :personas, %{}), saved["personas"] || %{}),
-      agents: normalize_seeds(Map.merge(Keyword.get(opts, :agents, %{}), saved["agents"] || %{})),
+      agents: %{},
+      quarantined: %{},
+      seed_names: MapSet.new(Map.keys(seeds)),
+      deleted_seeds: deleted_seeds,
       ephemeral: %{},
       pids: %{},
       active_backends: %{},
@@ -44,29 +51,30 @@ defmodule GenAgentServer.Manager do
       seq: 0
     }
 
-    {:ok, state, {:continue, :boot}}
+    {:ok, state, {:continue, {:boot, definitions}}}
   end
 
   @impl true
-  def handle_continue(:boot, s) do
+  def handle_continue({:boot, definitions}, s) do
     s =
-      Enum.reduce(s.agents, s, fn {name, spec}, acc ->
-        acc = put_in(acc.incarnations[name], random_id(6))
+      Enum.reduce(definitions, s, fn {name, attrs}, acc ->
+        with {:ok, spec} <- normalize_spec(name, attrs),
+             {:ok, running, spec} <-
+               launch(name, spec, put_in(acc.incarnations[name], random_id(6))) do
+          Logger.info(
+            "gen_agent_server: started #{name} (session #{spec["session_id"] || "new"})"
+          )
 
-        case launch(name, spec, acc) do
-          {:ok, acc, spec} ->
-            Logger.info(
-              "gen_agent_server: started #{name} (session #{spec["session_id"] || "new"})"
-            )
-
-            store_spec(acc, name, spec)
-
+          store_spec(running, name, spec)
+        else
           {:error, reason} ->
+            reason = GenAgentServer.PublicError.describe(reason)
+
             Logger.error(
-              "gen_agent_server: could not start #{name}: #{GenAgentServer.PublicError.describe(reason)}"
+              "gen_agent_server: invalid agent seed #{GenAgentServer.PublicError.label(name)}: #{reason}"
             )
 
-            acc
+            put_in(acc.quarantined[name], %{definition: attrs, reason: reason})
         end
       end)
 
@@ -194,6 +202,16 @@ defmodule GenAgentServer.Manager do
     end
   end
 
+  def handle_call({:agent_stop, n}, _f, s) when is_map_key(s.quarantined, n) do
+    deleted_seeds =
+      if MapSet.member?(s.seed_names, n),
+        do: Enum.uniq([n | s.deleted_seeds]),
+        else: s.deleted_seeds
+
+    s = %{s | quarantined: Map.delete(s.quarantined, n), deleted_seeds: deleted_seeds}
+    {:reply, save(s), s}
+  end
+
   def handle_call({:agent_stop, n}, _f, s) do
     if known?(s, n) do
       persistent? = Map.has_key?(s.agents, n)
@@ -215,6 +233,9 @@ defmodule GenAgentServer.Manager do
     end
   end
 
+  def handle_call({:agent_get, n}, _f, s) when is_map_key(s.quarantined, n),
+    do: {:reply, {:ok, invalid_summary(n, s.quarantined[n])}, s}
+
   def handle_call({:agent_get, n}, _f, s) do
     case fetch_spec(s, n) do
       {:ok, spec} -> {:reply, {:ok, describe(s, n, spec)}, s}
@@ -224,7 +245,9 @@ defmodule GenAgentServer.Manager do
 
   def handle_call(:agent_list, _f, s) do
     all = Map.merge(s.agents, s.ephemeral)
-    {:reply, Enum.map(Enum.sort(all), fn {n, spec} -> summary(s, n, spec) end), s}
+    active = Enum.map(all, fn {n, spec} -> summary(s, n, spec) end)
+    invalid = Enum.map(s.quarantined, fn {n, entry} -> invalid_summary(n, entry) end)
+    {:reply, Enum.sort_by(active ++ invalid, & &1["name"]), s}
   end
 
   def handle_call({:whereis, n}, _f, s), do: {:reply, Map.get(s.pids, n), s}
@@ -639,7 +662,9 @@ defmodule GenAgentServer.Manager do
     end
   end
 
-  defp known?(s, n), do: Map.has_key?(s.agents, n) or Map.has_key?(s.ephemeral, n)
+  defp known?(s, n),
+    do:
+      Map.has_key?(s.agents, n) or Map.has_key?(s.ephemeral, n) or Map.has_key?(s.quarantined, n)
 
   defp agents_using(s, p),
     do: for({a, spec} <- Map.merge(s.agents, s.ephemeral), spec["persona"] == p, do: a)
@@ -647,21 +672,8 @@ defmodule GenAgentServer.Manager do
   defp personas_extending(s, p),
     do: Enum.sort(for({n, persona} <- s.personas, persona["extends"] == p, do: n))
 
-  defp normalize_seeds(seeds) do
-    Enum.reduce(seeds, %{}, fn {name, attrs}, agents ->
-      case normalize_spec(name, attrs) do
-        {:ok, spec} ->
-          Map.put(agents, name, spec)
-
-        {:error, reason} ->
-          Logger.error(
-            "gen_agent_server: invalid agent seed #{GenAgentServer.PublicError.label(name)}: #{GenAgentServer.PublicError.describe(reason)}"
-          )
-
-          agents
-      end
-    end)
-  end
+  defp invalid_summary(name, entry),
+    do: %{"name" => name, "state" => "invalid", "status" => "invalid", "reason" => entry.reason}
 
   defp normalize_spec(name, attrs) when is_map(attrs) do
     defaults = %{"persona" => nil, "backend" => nil, "options" => %{}, "session_id" => nil}
@@ -697,7 +709,19 @@ defmodule GenAgentServer.Manager do
   defp random_id(bytes), do: :crypto.strong_rand_bytes(bytes) |> Base.encode16(case: :lower)
 
   defp save(%{store: {mod, ref}} = s, reply \\ :ok) do
-    case mod.save(ref, %{"personas" => s.personas, "agents" => s.agents}) do
+    agents =
+      Enum.reduce(s.quarantined, s.agents, fn {name, entry}, acc ->
+        Map.put(acc, name, entry.definition)
+      end)
+
+    state = %{"personas" => s.personas, "agents" => agents}
+
+    state =
+      if s.deleted_seeds == [],
+        do: state,
+        else: Map.put(state, "deleted_agent_seeds", s.deleted_seeds)
+
+    case mod.save(ref, state) do
       :ok ->
         reply
 

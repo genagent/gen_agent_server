@@ -246,6 +246,16 @@ if Code.ensure_loaded?(Snodo.Server) do
           )
     end
 
+    tool "agent_delete", description: "Delete an agent, including an invalid saved definition." do
+      argument("agent", :string, required: true)
+      @impl true
+      def call(%{"agent" => n}, _ctx),
+        do:
+          GenAgentServer.MCP.Helpers.reply(
+            GenAgentServer.delete_agent(n, server: GenAgentServer.MCP.instance())
+          )
+    end
+
     tool "agent_notify",
       description: "Push an external event into an agent; it reacts with a turn of its own." do
       argument("agent", :string, required: true)

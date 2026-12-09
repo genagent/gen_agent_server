@@ -139,7 +139,7 @@ Binding to anything else is refused without `--allow-remote`, because
 personas can grant agents shell access. See `mix help gen_agent_server.serve`.
 
 Tools: `backends_list`, `options_reference`, `persona_list/get/put/delete`,
-`agent_list/get/start/update/stop/notify`, `run`, `submit`, `job_wait`,
+`agent_list/get/start/update/stop/delete/notify`, `run`, `submit`, `job_wait`,
 `job_get`, `job_list`, `job_cancel`, `usage`.
 
 ## Claude Code plugin
