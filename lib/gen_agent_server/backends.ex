@@ -311,10 +311,16 @@ defmodule GenAgentServer.Backends do
 
   def redact_options(_spec, options, _role), do: options
 
+  # Never settable with runner access, whatever the backend's schema says:
+  # `env` can carry credentials, and the manager takes `watchdog_ms` as the
+  # server's own per-turn deadline before the backend sees the options.
+  @never_runner_settable ~w(env watchdog_ms)
+
   @doc """
   Checks the raw override keys of a runner client against the backend: each
-  must exist in the schema and be neither sensitive nor internal. Without a
-  schema every override is refused. Values are never part of the error.
+  must exist in the schema and be neither sensitive, internal nor secret;
+  `env` and `watchdog_ms` are always refused. Without a schema every override
+  is refused. Values are never part of the error.
   """
   def check_runner_overrides(_spec, overrides) when overrides == %{}, do: :ok
 
@@ -331,7 +337,7 @@ defmodule GenAgentServer.Backends do
               not (m[:sensitive] == true or m[:internal] == true or m[:secret] == true),
               do: Atom.to_string(k)
 
-        case Enum.reject(keys, &(&1 in allowed and &1 != "env")) do
+        case Enum.reject(keys, &(&1 in allowed and &1 not in @never_runner_settable)) do
           [] -> :ok
           bad -> {:error, {:runner_forbidden_options, bad}}
         end

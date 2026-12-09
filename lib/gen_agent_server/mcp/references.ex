@@ -27,7 +27,8 @@ defmodule GenAgentServer.MCP.References do
         |> Map.new(fn {key, option} -> {Atom.to_string(key), describe(option)} end)
         |> Map.put(
           "watchdog_ms",
-          "runner option, any backend: per-turn deadline in ms or \"infinity\""
+          "server option, any backend: per-turn deadline in ms or \"infinity\"; " <>
+            "admin only (not settable with runner access)"
         )
         |> Map.put(
           "_note",
@@ -69,7 +70,13 @@ defmodule GenAgentServer.MCP.References do
   defp type_name(other), do: Atom.to_string(other)
 
   defp flags(option) do
-    case Enum.filter([option[:sensitive] && "sensitive", option[:nullable] && "nullable"], & &1) do
+    flags = [
+      option[:sensitive] && "sensitive",
+      option[:secret] && "secret",
+      option[:nullable] && "nullable"
+    ]
+
+    case Enum.filter(flags, & &1) do
       [] -> nil
       flags -> "[" <> Enum.join(flags, ", ") <> "]"
     end
@@ -78,7 +85,7 @@ defmodule GenAgentServer.MCP.References do
   def layering do
     "Agents resolve base options <- base per-backend defaults <- persona.options <- agent.options (later wins; null unsets a key). " <>
       "\"backend\" is a top-level persona/agent field, not an option. Switching backend starts a new session. " <>
-      "Runner option for any backend: \"watchdog_ms\" (per-turn deadline in ms, default 600000, or \"infinity\"). " <>
+      "Server option for any backend (admin only): \"watchdog_ms\" (per-turn deadline in ms, default 600000, or \"infinity\"). " <>
       "Clients with runner access (HTTP runner token) can read, run, submit, wait, cancel and notify using existing personas and agents, " <>
       "but cannot create, update or delete personas or agents. Their run must name a persona (no backend override) and may set only " <>
       "described options not marked [sensitive], internal or secret; backends without an option schema accept no overrides. " <>
