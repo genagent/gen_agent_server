@@ -66,10 +66,14 @@ values come back as precise errors. Keys the runner manages itself (for
 example `resume`) are reserved. Switching an agent's backend starts a new
 session.
 
-Persona and agent reads redact the values of `env`, the usual carrier of
-credentials. Other options stay visible, including those gen_agent marks
-`sensitive`: that flag means security-relevant (permissions, sandbox,
-working directory), which an operator needs to see, not secret. Reads
+Persona and agent reads redact the values of `env` and of every option the
+backend marks `secret: true` (values that can carry credentials, such as
+Claude's `extra_args`, `mcp_config`, `settings`, `agents_json`, `plugin_urls`
+and `runner_options`, or Codex's `config_overrides`). Other options stay
+visible, including those gen_agent marks `sensitive`: that flag means
+security-relevant (permissions, sandbox, working directory), which an
+operator needs to see, not secret. Stored values are never redacted; writing
+back a read (the `"[redacted]"` placeholder) keeps the stored value. Reads
 redact every option value for an unknown backend or a backend without a
 schema. Redaction applies to top-level option keys only.
 Nested values under visible options are returned as stored. Passing
@@ -120,14 +124,17 @@ What is and is not recovered:
 - Any other startup failure from the resume (options, credentials,
   executable) is surfaced, not masked: the agent is reported as `invalid`.
 - The bundled Claude and Codex adapters accept any id at startup and only
-  discover a missing conversation on the first prompt. That turn fails and
-  the job error carries the backend's message (for example "No conversation
-  found with session ID" or "no rollout found for thread id"). The server
-  does not recognise those messages itself, because that belongs in the
-  adapters, so it does not retry. Recover with
-  `agent_update {"reset_session": true}`, which starts a new conversation.
-  A normalized "resume target not found" error from gen_agent will plug into
-  `GenAgentServer.Backends.resume_target_missing?/1`.
+  discover a missing conversation on the first prompt. That turn fails with
+  gen_agent's `%GenAgent.Backend.Error{kind: :session_not_found}`, and core
+  resets the agent's backend session itself. The server then clears the
+  agent's persisted session id at once (for the current launch only), so a
+  restart does not retry the dead id, and the job fails with "the stored
+  session no longer exists; the next turn starts a fresh session" (code
+  `session_not_found`). The prompt is not resubmitted: submit it again if you
+  want it run. `agent_update {"reset_session": true}` remains for discarding a
+  healthy conversation on purpose. `Backends.resume_target_missing?/1`
+  recognises the error, and the same check lets a resume that fails this way
+  at startup fall back to a fresh session.
 
 #### Repairing an invalid agent
 
@@ -270,8 +277,7 @@ never runs on the new definition.
   checked and launched. There is no default persona: to offer one, configure
   a persona for runners. The top-level `backend` override is refused.
 - may set only option keys that exist in that backend's schema and are
-  neither `sensitive` nor `internal` (nor `secret`, which arrives with
-  gen_agent 0.14 and is honored when present). Unknown keys, including
+  neither `sensitive`, `internal` nor `secret`. Unknown keys, including
   `watchdog_ms`, and any key set to `null`, are checked the same way. For a
   backend without a schema every override is refused. The check runs in the
   same manager operation that resolves the persona and launches the agent,

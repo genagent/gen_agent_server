@@ -18,6 +18,9 @@ defmodule GenAgentServer.PublicError do
 
   def info(_reason), do: nil
 
+  def describe(%GenAgent.Backend.Error{kind: :session_not_found}),
+    do: "the stored session no longer exists; the next turn starts a fresh session"
+
   def describe(%GenAgent.Backend.Error{} = error) do
     case message(error.message) do
       text when text not in [nil, ""] -> text

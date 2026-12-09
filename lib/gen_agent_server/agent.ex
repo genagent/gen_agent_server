@@ -40,6 +40,19 @@ defmodule GenAgentServer.Agent do
 
   defp report(s, sid), do: send(s.manager, {:session, s.agent, s.backend, s.launch, sid})
 
+  # A turn whose session no longer exists: core resets its own backend session;
+  # tell the manager so the persisted id is cleared right away. The prompt is
+  # not resubmitted.
+  @impl true
+  def handle_error(_ref, reason, s) do
+    if GenAgentServer.Backends.resume_target_missing?(reason) do
+      sid = GenAgentServer.Backends.missing_session_id(reason)
+      send(s.manager, {:session_missing, s.agent, s.backend, s.launch, sid})
+    end
+
+    {:noreply, s}
+  end
+
   @impl true
   def handle_event(event, s) when is_binary(event),
     do: {:prompt, "External event: #{event}", s}

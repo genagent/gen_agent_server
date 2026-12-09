@@ -170,10 +170,48 @@ defmodule GenAgentServer.RunnerPolicyTest do
 
     assert eff["persona_tag"] == "vis"
     assert eff["token_note"] == "[redacted]"
+  end
 
-    # Admins see everything except env.
-    assert {false, %{"persona" => %{"options" => %{"token_note" => "SECRET-V"}}}} =
-             call(ctx.admin, "persona_get", %{"persona" => "rich"})
+  test "admin reads redact env and secret options only; persistence keeps real values", ctx do
+    {:ok, _} =
+      GenAgentServer.put_persona("rich2", %{
+        "options" => %{
+          "persona_tag" => "vis",
+          "scope" => "read-only",
+          "env" => %{"K" => "v"},
+          "token_note" => "SECRET-V"
+        }
+      })
+
+    {:ok, _} = GenAgentServer.start_agent("ag2", persona: "rich2")
+
+    assert {false, %{"persona" => %{"options" => opts}}} =
+             call(ctx.admin, "persona_get", %{"persona" => "rich2"})
+
+    # Sensitive but not secret stays visible; env and secret are hidden.
+    assert opts == %{
+             "persona_tag" => "vis",
+             "scope" => "read-only",
+             "env" => "[redacted]",
+             "token_note" => "[redacted]"
+           }
+
+    assert {false, %{"options" => aopts, "effective_options" => eff}} =
+             call(ctx.admin, "agent_get", %{"agent" => "ag2"})
+
+    assert aopts == %{} or aopts["token_note"] in [nil, "[redacted]"]
+    assert eff["token_note"] == "[redacted]"
+    assert eff["scope"] == "read-only"
+
+    assert {false, %{"personas" => personas}} = call(ctx.admin, "persona_list", %{})
+    refute inspect(personas) =~ "SECRET-V"
+    refute inspect(call(ctx.admin, "agent_list", %{})) =~ "SECRET-V"
+
+    # Reading and writing back what an admin saw keeps the real values.
+    assert {:ok, _} = GenAgentServer.put_persona("rich2", %{"options" => opts})
+    stored = :sys.get_state(GenAgentServer.Manager).personas["rich2"]["options"]
+    assert stored["token_note"] == "SECRET-V"
+    assert stored["env"] == %{"K" => "v"}
   end
 
   test "runners get full details only for jobs a runner created", ctx do

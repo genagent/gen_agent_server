@@ -434,6 +434,23 @@ defmodule GenAgentServer.Manager do
     {:noreply, apply_session(s, n, backend, launch, sid, true)}
   end
 
+  # The agent's turn failed because its stored session is gone: forget the id
+  # now, so a restart does not try the dead one. Same launch and backend rules
+  # as session reports; an id other than the one reported missing is newer and
+  # stays.
+  def handle_info({:session_missing, n, backend, launch, sid}, s) do
+    with true <- is_binary(launch) and s.launches[n] == launch,
+         {:ok, %{"session_backend" => ^backend, "session_id" => stored} = spec}
+         when is_binary(stored) <- fetch_spec(s, n),
+         true <- is_nil(sid) or sid == stored do
+      s = store_spec(s, n, %{spec | "session_id" => nil})
+      save(s)
+      {:noreply, s}
+    else
+      _ -> {:noreply, s}
+    end
+  end
+
   def handle_info({:DOWN, mon, :process, _pid, reason}, s) do
     {n, monitors} = Map.pop(s.monitors, mon)
 
@@ -750,7 +767,7 @@ defmodule GenAgentServer.Manager do
   # credentials, executable) is returned as is, not masked by a fresh start.
   # The bundled CLI adapters accept any id at startup and only discover a
   # missing session on the first prompt; that failure surfaces as a job error
-  # (recover with agent_update `reset_session: true`).
+  # (the stored id is then cleared, see `{:session_missing, ...}`).
   defp start_resumed(_n, agent_opts, nil),
     do:
       with(

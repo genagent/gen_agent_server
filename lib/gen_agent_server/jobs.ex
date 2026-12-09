@@ -696,6 +696,7 @@ defmodule GenAgentServer.Jobs do
     do: "agent_unavailable"
 
   defp error_code(_, {:rejected, _}), do: "rejected"
+  defp error_code(_, %GenAgent.Backend.Error{kind: :session_not_found}), do: "session_not_found"
 
   defp error_code(_, reason) do
     tag =

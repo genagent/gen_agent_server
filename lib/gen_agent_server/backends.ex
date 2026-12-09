@@ -98,18 +98,27 @@ defmodule GenAgentServer.Backends do
     do: for({key, %{internal: true}} <- schema(spec) || [], do: Atom.to_string(key))
 
   @doc """
-  HOOK for a normalized "resume target not found" backend error.
-
-  gen_agent has no such error yet. The bundled CLI adapters accept any session
-  id at startup and only learn on the first prompt that the conversation is
-  gone; recognising their messages is the adapters' job, so the server does
-  not string-match them. Until core classifies it this always returns `false`,
-  and a missing session surfaces as an ordinary job error, recovered with
-  agent_update `reset_session: true`. When core adds the error, match it here:
-  it then also triggers the fresh-start fallback when launching an agent.
+  Whether a backend error means the session to resume no longer exists:
+  core's `%GenAgent.Backend.Error{kind: :session_not_found}` (the id is in
+  `raw.session_id`), or the plain `{:session_not_found, id}` older adapters
+  return. Used for failed turns and, through the launch
+  fallback, for a resume that fails at startup.
   """
   @spec resume_target_missing?(term()) :: boolean()
+  def resume_target_missing?(%GenAgent.Backend.Error{kind: :session_not_found}), do: true
+  def resume_target_missing?({:session_not_found, _id}), do: true
   def resume_target_missing?(_reason), do: false
+
+  @doc "The missing session id of a `session_not_found` error, when it carries one."
+  @spec missing_session_id(term()) :: String.t() | nil
+  def missing_session_id(%GenAgent.Backend.Error{raw: %{session_id: id}}) when is_binary(id),
+    do: id
+
+  def missing_session_id(%GenAgent.Backend.Error{raw: %{"session_id" => id}}) when is_binary(id),
+    do: id
+
+  def missing_session_id({:session_not_found, id}) when is_binary(id), do: id
+  def missing_session_id(_reason), do: nil
 
   @doc """
   Convert string-keyed JSON options into a backend keyword list. Keys must be
@@ -245,9 +254,9 @@ defmodule GenAgentServer.Backends do
   def redact_options(spec, options, role \\ :admin)
 
   # A runner sees only the values of options the backend describes and marks
-  # neither sensitive, internal nor secret (`secret` arrives with gen_agent
-  # 0.14; it is read when present). `env` is always hidden. Everything is
-  # hidden for an unknown or schemaless backend and for keys the schema lacks.
+  # neither sensitive, internal nor secret. `env` is always hidden. Everything
+  # is hidden for an unknown or schemaless backend and for keys the schema
+  # lacks.
   def redact_options(spec, options, :runner) when is_map(options) do
     schema = (spec && GenAgent.Backend.options_schema(spec.module)) || []
 
@@ -269,14 +278,17 @@ defmodule GenAgentServer.Backends do
       nil ->
         Map.new(options, fn {key, _value} -> {key, "[redacted]"} end)
 
-      _schema ->
+      schema ->
         # gen_agent's `sensitive` flag marks security-relevant options
-        # (permissions, sandbox, working_dir, tools), not secrets. The
-        # operator reading these holds the same token that set them and needs
-        # to see the security posture, so only `env`, the usual carrier of
-        # credentials, is redacted for backends that describe their options.
+        # (permissions, sandbox, working_dir, tools), which operators need to
+        # see. Only `env` and the options marked `secret: true`, the ones
+        # that can carry credentials, are redacted. Persistence keeps the real
+        # values; restore_redacted/2 puts them back on write.
+        secret = for {k, %{secret: true}} <- schema, do: Atom.to_string(k)
+
         Map.new(options, fn {key, value} ->
-          {key, if(to_string(key) == "env", do: "[redacted]", else: value)}
+          name = to_string(key)
+          {key, if(name == "env" or name in secret, do: "[redacted]", else: value)}
         end)
     end
   end
@@ -300,7 +312,7 @@ defmodule GenAgentServer.Backends do
       schema ->
         allowed =
           for {k, m} <- schema,
-              m[:sensitive] != true and m[:internal] != true and m[:secret] != true,
+              not (m[:sensitive] == true or m[:internal] == true or m[:secret] == true),
               do: Atom.to_string(k)
 
         case Enum.reject(keys, &(&1 in allowed and &1 != "env")) do

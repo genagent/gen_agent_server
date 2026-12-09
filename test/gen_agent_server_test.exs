@@ -509,12 +509,63 @@ defmodule GenAgentServerTest do
       {:ok, job} = GenAgentServer.ask("a", "cli-exit", timeout: 2_000)
       assert job["status"] == "failed"
       assert job["error"] =~ "no rollout found for thread id t-1"
-      # The server does not classify CLI messages (see Backends.resume_target_missing?/1).
+      # Raw CLI messages are not classified; only core's session_not_found is.
       refute GenAgentServer.Backends.resume_target_missing?({:cli_exit, "no rollout found"})
 
-      # Recovery: drop the stored session.
+      # An explicit reset still drops the stored session.
       assert {:ok, %{"has_session" => false}} =
                GenAgentServer.update_agent("a", %{"reset_session" => true})
+    end
+
+    test "session_not_found fails the job, clears the persisted id and the next turn works",
+         %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, ok} = GenAgentServer.ask("a", "hello", timeout: 2_000)
+      assert ok["status"] == "completed"
+      sid = ok["result"]["session_id"]
+      Process.sleep(50)
+      assert saved_session(path, "a") == sid
+
+      {:ok, job} = GenAgentServer.ask("a", "session-missing", timeout: 2_000)
+      assert job["status"] == "failed"
+      assert job["error"] =~ "stored session no longer exists"
+      assert job["error"] =~ "next turn starts a fresh session"
+      refute job["error"] =~ sid
+
+      # The dead id is dropped immediately, not on the next successful turn.
+      _ = GenAgentServer.list_agents()
+      assert saved_session(path, "a") == nil
+      assert {:ok, %{"has_session" => false}} = GenAgentServer.get_agent("a")
+
+      # The failed prompt is not resubmitted; the next turn starts fresh.
+      {:ok, next} = GenAgentServer.ask("a", "again", timeout: 2_000)
+      assert next["status"] == "completed"
+      assert next["result"]["text"] =~ "history=0"
+    end
+
+    test "resume_target_missing?/1 recognizes core's error and the plain tuple" do
+      alias GenAgentServer.Backends
+      err = GenAgent.Backend.Error.new(:claude, :session_not_found, %{session_id: "s-1"})
+      assert Backends.resume_target_missing?(err)
+      assert Backends.missing_session_id(err) == "s-1"
+      assert Backends.resume_target_missing?({:session_not_found, "s-2"})
+      refute Backends.resume_target_missing?(:session_not_found)
+      refute Backends.resume_target_missing?(GenAgent.Backend.Error.new(:claude, :other, %{}))
+    end
+
+    test "a missing-session report for a stale launch or newer id is ignored", %{path: path} do
+      boot(path)
+      {:ok, _} = GenAgentServer.start_agent("a")
+      {:ok, ok} = GenAgentServer.ask("a", "hello", timeout: 2_000)
+      sid = ok["result"]["session_id"]
+      Process.sleep(50)
+      manager = Process.whereis(GenAgentServer.Manager)
+
+      send(manager, {:session_missing, "a", "fake", "stale-launch", sid})
+      send(manager, {:session_missing, "a", "fake", launch_ref("a"), "some-older-id"})
+      _ = GenAgentServer.list_agents()
+      assert saved_session(path, "a") == sid
     end
 
     test "a backend without resume support starts fresh with a warning", %{path: path} do
