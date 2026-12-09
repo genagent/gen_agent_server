@@ -25,9 +25,18 @@ defmodule GenAgentServer.Manager do
     deleted_seeds = saved["deleted_agent_seeds"] || []
     definitions = Map.merge(Map.drop(seeds, deleted_seeds), saved["agents"] || %{})
 
+    backends = Backends.registry(Keyword.get(opts, :backends, %{}))
+
+    for {name, spec} <- backends, not Backends.scrubs_env?(spec) do
+      Logger.warning(
+        "gen_agent_server: backend #{inspect(name)} has no env option, so the server cannot " <>
+          "scrub its credentials from agents of that backend: they inherit the server environment"
+      )
+    end
+
     state = %{
       store: {store_mod, store},
-      backends: Backends.registry(Keyword.get(opts, :backends, %{})),
+      backends: backends,
       base: Keyword.get(opts, :base, %{}),
       scrub_env: Keyword.get(opts, :scrub_env, []),
       max_agents: Keyword.get(opts, :max_agents, 32),
@@ -566,7 +575,7 @@ defmodule GenAgentServer.Manager do
     case Map.fetch(s.backends, backend) do
       {:ok, spec} ->
         with {:ok, runner} <- runner_opts(runner),
-             {:ok, opts} <- Backends.validate(spec, options),
+             {:ok, opts} <- Backends.validate(spec, options, s.scrub_env),
              do: {:ok, {backend, spec.module, opts, runner}}
 
       :error ->
@@ -731,7 +740,6 @@ defmodule GenAgentServer.Manager do
   # session id is cleared when the stored one was invalid or unusable.
   defp launch(n, spec, s) do
     with {:ok, {backend, mod, opts, runner}} <- resolve_opts(s, spec) do
-      opts = Backends.scrub_env(Map.fetch!(s.backends, backend), opts, s.scrub_env)
       spec = spec |> bind_session(backend) |> clean_session(n)
       # Unique per launch: session reports from a superseded launch are ignored.
       launch_ref = random_id(8)

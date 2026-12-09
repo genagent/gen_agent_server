@@ -1382,6 +1382,53 @@ defmodule GenAgentServerTest do
                GenAgentServer.get_agent("a")
     end
 
+    test "the scrub is in place before the validation probe can spawn", %{path: path} do
+      Application.put_env(:gen_agent_server, :probe_pid, self())
+      on_exit(fn -> Application.delete_env(:gen_agent_server, :probe_pid) end)
+
+      boot(path,
+        scrub_env: ["MY_SECRET"],
+        backends: %{"probe" => %{module: GenAgentServer.FakeProbeBackend}},
+        base: %{"backend" => "probe"}
+      )
+
+      # Every start_session/1 call, including the validation probe, sees it.
+      assert {:ok, _} = GenAgentServer.put_persona("p", %{"options" => %{}})
+      assert_receive {:probe_env, env}
+      assert env["GEN_AGENT_SERVER_TOKEN"] == false
+      assert env["MY_SECRET"] == false
+
+      {:ok, _} = GenAgentServer.start_agent("a", persona: "p")
+      assert_receive {:probe_env, %{"GEN_AGENT_SERVER_TOKEN_FILE" => false}}
+      flush_probes()
+
+      assert {:ok, _} =
+               GenAgentServer.run("hi", persona: "p") |> then(&GenAgentServer.await(elem(&1, 1)))
+
+      assert_receive {:probe_env, %{"MY_SECRET" => false}}
+    end
+
+    defp flush_probes do
+      receive do
+        {:probe_env, _} -> flush_probes()
+      after
+        50 -> :ok
+      end
+    end
+
+    test "a backend without an env option warns that agents inherit the environment", %{
+      path: path
+    } do
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          boot(path, backends: %{"plain" => %{module: GenAgentServer.FakeSchemalessBackend}})
+        end)
+
+      assert log =~ ~s(backend "plain" has no env option)
+      assert log =~ "inherit the server environment"
+      refute log =~ ~s(backend "fake")
+    end
+
     test "backends without an env option are left alone" do
       spec = GenAgentServer.Backends.registry(%{"s" => GenAgentServer.FakeSchemalessBackend})["s"]
       assert GenAgentServer.Backends.scrub_env(spec, a: 1) == [a: 1]

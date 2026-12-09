@@ -59,7 +59,7 @@ defmodule GenAgentServer.Backends do
   """
   @spec scrub_env(spec(), keyword(), [String.t()]) :: keyword()
   def scrub_env(spec, opts, extra \\ []) do
-    if Keyword.has_key?(schema(spec) || [], :env) do
+    if scrubs_env?(spec) do
       scrub = Map.new(@scrubbed_env ++ extra, &{&1, false})
       explicit = Map.new(opts[:env] || [], fn {k, v} -> {to_string(k), v} end)
       Keyword.put(opts, :env, Map.merge(scrub, explicit))
@@ -128,11 +128,21 @@ defmodule GenAgentServer.Backends do
   is one that has only a schema, since a schema cannot express every rule.
   """
   @spec validate(spec(), map()) :: {:ok, keyword()} | {:error, term()}
-  def validate(spec, map) do
+  def validate(spec, map, scrub \\ []) do
+    # Scrub first: the probe below calls the backend's start_session/1, which
+    # can spawn its CLI.
     with {:ok, opts} <- to_opts(spec, map),
+         opts = scrub_env(spec, opts, scrub),
          :ok <- check(spec.module, opts),
          do: {:ok, opts}
   end
+
+  @doc """
+  True when the backend can honor the scrub: its schema has an `env` option
+  where `false` means unset. Backends without one (for example HTTP backends)
+  inherit the server environment.
+  """
+  def scrubs_env?(spec), do: Keyword.has_key?(schema(spec) || [], :env)
 
   defp check(mod, opts) do
     case GenAgent.Backend.validate_options(mod, opts) do
