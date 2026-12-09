@@ -289,8 +289,9 @@ never runs on the new definition.
   checked and launched. There is no default persona: to offer one, configure
   a persona for runners. The top-level `backend` override is refused.
 - may set only option keys that exist in that backend's schema and are
-  neither `sensitive`, `internal` nor `secret`. Unknown keys, including
-  `watchdog_ms`, and any key set to `null`, are checked the same way. For a
+  neither `sensitive`, `internal` nor `secret`. `env` and the server's
+  `watchdog_ms` are always refused, even when a backend describes them.
+  Unknown keys, and any key set to `null`, are checked the same way. For a
   backend without a schema every override is refused. The check runs in the
   same manager operation that resolves the persona and launches the agent,
   on the raw override keys. The MCP error names the keys, never their values.

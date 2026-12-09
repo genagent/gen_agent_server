@@ -358,4 +358,22 @@ defmodule GenAgentServer.RunnerPolicyTest do
       assert Map.has_key?(GenAgentServer.list_personas(), "viaruntoken")
     end
   end
+
+  defmodule WatchdogSchemaBackend do
+    @moduledoc false
+    def options_schema,
+      do: [watchdog_ms: %{type: :integer}, env: %{type: :map}, mode: %{type: :string}]
+  end
+
+  test "env and watchdog_ms are never runner-settable, even when a backend describes them unflagged" do
+    spec = %{module: WatchdogSchemaBackend}
+    assert :ok = GenAgentServer.Backends.check_runner_overrides(spec, %{"mode" => "x"})
+
+    assert {:error, {:runner_forbidden_options, ["env", "watchdog_ms"]}} =
+             GenAgentServer.Backends.check_runner_overrides(spec, %{
+               "watchdog_ms" => 1,
+               "env" => %{},
+               "mode" => "x"
+             })
+  end
 end
