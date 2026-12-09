@@ -62,7 +62,7 @@ defmodule GenAgentServer.Manager do
              {:ok, running, spec} <-
                launch(name, spec, put_in(acc.incarnations[name], random_id(6))) do
           Logger.info(
-            "gen_agent_server: started #{name} (session #{spec["session_id"] || "new"})"
+            "gen_agent_server: started #{name} (session #{GenAgentServer.PublicError.log_label(spec["session_id"] || "new")})"
           )
 
           store_spec(running, name, spec)
@@ -71,7 +71,7 @@ defmodule GenAgentServer.Manager do
             reason = GenAgentServer.PublicError.describe(reason)
 
             Logger.error(
-              "gen_agent_server: invalid agent seed #{GenAgentServer.PublicError.label(name)}: #{reason}"
+              "gen_agent_server: invalid agent seed #{GenAgentServer.PublicError.log_label(name)}: #{reason}"
             )
 
             put_in(acc.quarantined[name], %{definition: attrs, reason: reason})

@@ -297,7 +297,7 @@ defmodule GenAgentServerTest do
             "seed" => %{"persona" => nil},
             "bad-options" => %{"options" => []},
             "bad-spec" => false,
-            "Bad-name" => %{}
+            "Bad-name\n\e[31mBearer private-log" => %{}
           }
         )
 
@@ -307,9 +307,10 @@ defmodule GenAgentServerTest do
                  GenAgentServer.update_agent("seed", %{"options" => %{"mode" => "loud"}})
       end)
 
-    assert log =~ "invalid agent seed bad-options: options_must_be_an_object"
-    assert log =~ "invalid agent seed bad-spec: agent_spec_must_be_an_object"
-    assert log =~ "invalid agent seed Bad-name: invalid_name"
+    assert log =~ ~s(invalid agent seed "bad-options": options_must_be_an_object)
+    assert log =~ ~s(invalid agent seed "bad-spec": agent_spec_must_be_an_object)
+    assert log =~ ~s(invalid agent seed "Bad-name Bearer [redacted]": invalid_name)
+    refute log =~ "private-log"
   end
 
   test "quarantine preserves invalid definitions through saves and supports deletion", %{
