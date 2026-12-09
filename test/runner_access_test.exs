@@ -1,0 +1,154 @@
+defmodule GenAgentServer.RunnerAccessTest do
+  use ExUnit.Case, async: false
+
+  @leak "TOP-SECRET-LEAK"
+
+  setup do
+    for {n, _} <- GenAgent.list(), do: GenAgent.stop(n)
+
+    start_supervised!(
+      {GenAgentServer,
+       backends: %{
+         "fake" => %{module: GenAgentServer.FakeBackend, atom_values: ["mode"]},
+         "probe" => %{module: GenAgentServer.FakeProbeBackend}
+       },
+       base: %{"backend" => "fake", "options" => %{}},
+       personas: %{
+         "tagger" => %{"options" => %{"persona_tag" => "T"}},
+         "failing" => %{"backend" => "probe", "options" => %{"env" => %{"FAIL" => @leak}}}
+       },
+       agents: %{
+         "broken" => %{"persona" => "failing", "options" => %{}, "runner_access" => true},
+         "broken-closed" => %{"persona" => "failing", "options" => %{}}
+       }}
+    )
+
+    {:ok, admin} = Snodo.Client.direct(GenAgentServer.MCP.runtime())
+
+    {:ok, runner} =
+      Snodo.Client.direct(GenAgentServer.MCP.runtime(), auth: %{role: :runner, subject: "r"})
+
+    {:ok, admin: admin, runner: runner}
+  end
+
+  defp call(c, tool, args) do
+    {:ok, r} = Snodo.Client.call_tool(c, tool, args, timeout: 30_000)
+    {r["isError"], r["structuredContent"] || hd(r["content"])["text"]}
+  end
+
+  test "runners reach only agents with runner_access and their own run agents", ctx do
+    {:ok, _} = GenAgentServer.start_agent("open", persona: "tagger", runner_access: true)
+    {:ok, _} = GenAgentServer.start_agent("closed", persona: "tagger")
+    {:ok, closed_job} = GenAgentServer.ask("closed", "private")
+
+    # Reads list only reachable agents; the others look nonexistent.
+    assert {false, %{"agents" => agents}} = call(ctx.runner, "agent_list", %{})
+    names = Enum.map(agents, & &1["name"])
+    assert "open" in names
+    refute "closed" in names
+    assert {false, %{"agents" => all}} = call(ctx.admin, "agent_list", %{})
+    assert "closed" in Enum.map(all, & &1["name"])
+
+    {true, missing} = call(ctx.runner, "agent_get", %{"agent" => "nonexistent"})
+    {true, hidden} = call(ctx.runner, "agent_get", %{"agent" => "closed"})
+    assert String.replace(hidden, "closed", "N") == String.replace(missing, "nonexistent", "N")
+
+    assert {false, %{"runner_access" => true}} =
+             call(ctx.runner, "agent_get", %{"agent" => "open"})
+
+    # submit, notify and job_cancel: refused for closed agents, same as unknown.
+    for {tool, args, unknown_args} <- [
+          {"submit", %{"agent" => "closed", "prompt" => "x"},
+           %{"agent" => "nonexistent", "prompt" => "x"}},
+          {"agent_notify", %{"agent" => "closed", "event" => "x"},
+           %{"agent" => "nonexistent", "event" => "x"}},
+          {"job_cancel", %{"job_id" => closed_job["id"]}, %{"job_id" => "job_nonexistent"}}
+        ] do
+      assert {true, msg} = call(ctx.runner, tool, args)
+      assert {true, unknown} = call(ctx.runner, tool, unknown_args)
+
+      assert String.replace(msg, ~r/closed|job_[0-9a-f]+/, "N") ==
+               String.replace(unknown, ~r/nonexistent|job_nonexistent/, "N")
+    end
+
+    assert {false, _} = call(ctx.runner, "submit", %{"agent" => "open", "prompt" => "x"})
+    assert {false, _} = call(ctx.runner, "agent_notify", %{"agent" => "open", "event" => "x"})
+
+    # The throwaway agent of a runner's own run is reachable while it runs.
+    assert {false, %{"job" => %{"id" => id, "agent" => eph}}} =
+             call(ctx.runner, "run", %{
+               "prompt" => "slow:300",
+               "persona" => "tagger",
+               "wait_seconds" => 0
+             })
+
+    assert {false, %{"agents" => during}} = call(ctx.runner, "agent_list", %{})
+    assert eph in Enum.map(during, & &1["name"])
+    assert {false, _} = call(ctx.runner, "job_cancel", %{"job_id" => id})
+  end
+
+  test "runner_access is admin-only, validated, persisted and shown", ctx do
+    assert {false, _} =
+             call(ctx.admin, "agent_start", %{
+               "agent" => "x",
+               "persona" => "tagger",
+               "runner_access" => true
+             })
+
+    assert {false, %{"runner_access" => true}} = call(ctx.admin, "agent_get", %{"agent" => "x"})
+
+    assert {false, _} =
+             call(ctx.admin, "agent_update", %{"agent" => "x", "runner_access" => false})
+
+    assert {false, %{"runner_access" => false}} = call(ctx.admin, "agent_get", %{"agent" => "x"})
+
+    assert {true, _} =
+             call(ctx.runner, "agent_update", %{"agent" => "x", "runner_access" => true})
+
+    assert {:error, {:invalid_option, "runner_access", _}} =
+             GenAgentServer.update_agent("x", %{"runner_access" => "yes"})
+  end
+
+  test "runners get a stable status for invalid agents and no backend text", ctx do
+    assert {false, %{"agents" => agents}} = call(ctx.runner, "agent_list", %{})
+    broken = Enum.find(agents, &(&1["name"] == "broken"))
+    assert broken == %{"name" => "broken", "state" => "invalid", "status" => "invalid"}
+    refute Enum.any?(agents, &(&1["name"] == "broken-closed"))
+
+    assert {false, ^broken} = call(ctx.runner, "agent_get", %{"agent" => "broken"}) |> drop_ok()
+    assert {true, _} = call(ctx.runner, "agent_get", %{"agent" => "broken-closed"})
+
+    # Admins keep the diagnostics.
+    assert {false, %{"reason" => reason}} = call(ctx.admin, "agent_get", %{"agent" => "broken"})
+    assert reason
+
+    # A launch failure carries a code, not the backend's text or option values.
+    assert {true, msg} = call(ctx.runner, "run", %{"prompt" => "hi", "persona" => "failing"})
+    refute msg =~ @leak
+    refute msg =~ "cannot start"
+    assert msg =~ "request failed" or msg =~ "could not be started"
+  end
+
+  defp drop_ok({err, map}), do: {err, Map.delete(map, "ok")}
+
+  test "a malformed env is an ordinary option error, not a crash" do
+    for bad <- [17, ["A=b"], %{"A" => 1}, %{"A" => nil}, "x"] do
+      assert {:error, {:invalid_option, :env, _}} =
+               GenAgentServer.put_persona("e", %{"options" => %{"env" => bad}})
+               |> normalize_error()
+
+      assert {:error, {:invalid_option, :env, _}} =
+               GenAgentServer.start_agent("e", options: %{"env" => bad}) |> normalize_error()
+    end
+
+    assert {:ok, _} = GenAgentServer.put_persona("ok", %{"options" => %{"env" => %{"A" => "b"}}})
+
+    assert {:ok, _} =
+             GenAgentServer.put_persona("ok2", %{"options" => %{"env" => %{"A" => false}}})
+
+    assert Process.alive?(Process.whereis(GenAgentServer.Manager))
+  end
+
+  defp normalize_error({:error, {:invalid_option, k, v}}), do: {:error, {:invalid_option, k, v}}
+  defp normalize_error(other), do: other
+end

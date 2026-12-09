@@ -100,6 +100,11 @@ defmodule GenAgentServer.HTTPTest do
     assert raw(url, host, [{"origin", "HTTP://APP.example:3000"}]) == 200
     assert raw(url, host, [{"origin", "http://other.example"}]) == 403
 
+    # A single allowed Origin is admitted; the same Origin twice is ambiguous.
+    one = {"origin", "http://app.example:3000"}
+    assert raw(url, host, [one]) == 200
+    assert raw(url, host, [one, one]) == 403
+
     accept = {"accept", "application/json, text/event-stream"}
 
     assert {:ok, 401, _, _} = HTTPPost.post(url, [accept], @init, 5_000)
@@ -121,7 +126,6 @@ defmodule GenAgentServer.HTTPTest do
     assert raw(url, [good, good]) == 403
     assert raw(url, [good, "evil.example"]) == 403
     assert raw(url, ["evil.example", good]) == 403
-    assert raw(url, good, [{"origin", "http://a.example"}, {"origin", "http://a.example"}]) == 403
   end
 
   test "token combinations are validated for every entry point" do
@@ -155,23 +159,10 @@ defmodule GenAgentServer.HTTPTest do
   end
 
   describe "IPv6 loopback" do
-    # Skipped (passes vacuously) on hosts without an IPv6 loopback.
-    defp ipv6? do
-      case :gen_tcp.listen(0, [:inet6, ip: {0, 0, 0, 0, 0, 0, 0, 1}]) do
-        {:ok, sock} ->
-          :gen_tcp.close(sock)
-          true
+    # Excluded by test_helper.exs only when the host has no IPv6 loopback.
+    @describetag :ipv6
 
-        {:error, _} ->
-          false
-      end
-    end
-
-    test "the bridge client connects and bracketed IPv6 origins are allowed" do
-      if ipv6?(), do: ipv6_roundtrip()
-    end
-
-    defp ipv6_roundtrip do
+    test "the bridge client connects, equivalent Host spellings match, IPv6 origins are allowed" do
       port = 40_000 + :rand.uniform(9_000)
 
       {mod, args} =
@@ -191,6 +182,10 @@ defmodule GenAgentServer.HTTPTest do
       ]
 
       assert {:ok, 200, _, _} = HTTPPost.post(url, headers, @init, 5_000)
+
+      # The same address spelled out in full (compared as an address).
+      expanded = "http://[0:0:0:0:0:0:0:1]:#{port}/mcp"
+      assert {:ok, 200, _, _} = HTTPPost.post(expanded, headers, @init, 5_000)
 
       assert {:ok, 200, _, _} =
                HTTPPost.post(url, [{"origin", "http://[::1]:3000"} | headers], @init, 5_000)

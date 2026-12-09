@@ -137,7 +137,8 @@ defmodule GenAgentServer do
     attrs = %{
       "persona" => opts[:persona],
       "backend" => opts[:backend],
-      "options" => stringify(opts[:options] || %{})
+      "options" => stringify(opts[:options] || %{}),
+      "runner_access" => Keyword.get(opts, :runner_access, false)
     }
 
     GenServer.call(manager(opts), {:agent_start, name, attrs}, @call)
@@ -161,7 +162,24 @@ defmodule GenAgentServer do
   def get_agent(name, opts \\ []),
     do: GenServer.call(manager(opts), {:agent_get, name, Keyword.get(opts, :role, :admin)})
 
-  def list_agents(opts \\ []), do: GenServer.call(manager(opts), :agent_list)
+  def list_agents(opts \\ []),
+    do: GenServer.call(manager(opts), {:agent_list, Keyword.get(opts, :role, :admin)})
+
+  @doc """
+  May a runner client reach this agent (`runner_access: true`, or the throwaway
+  agent of a runner's `run`)? False for unknown agents too.
+  """
+  def runner_agent?(name, opts \\ []),
+    do: GenServer.call(manager(opts), {:runner_agent?, name})
+
+  @doc false
+  # Who created the job (`:admin` or `:runner`); kept out of the job map.
+  def job_created_by(job_id, opts \\ []) do
+    case :ets.lookup(GenAgentServer.Jobs.table(jobs(opts)), job_id) do
+      [{_, _, priv}] -> Map.get(priv, :created_by)
+      [] -> nil
+    end
+  end
 
   @doc "Push an external event into an agent (`handle_event/2` turns it into a turn)."
   def notify(name, event, opts \\ []) do

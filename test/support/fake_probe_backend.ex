@@ -15,7 +15,11 @@ defmodule GenAgentServer.FakeProbeBackend do
     if pid = Application.get_env(:gen_agent_server, :probe_pid),
       do: send(pid, {:probe_env, opts[:env]})
 
-    {:ok, %{opts: opts, session_id: nil}}
+    # A backend error whose text carries a value from the options.
+    case opts[:env] do
+      %{"FAIL" => msg} when is_binary(msg) -> {:error, {:cli_failed, "cannot start: " <> msg}}
+      _ -> {:ok, %{opts: opts, session_id: nil}}
+    end
   end
 
   @impl true

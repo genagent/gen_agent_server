@@ -132,10 +132,42 @@ defmodule GenAgentServer.Backends do
     # Scrub first: the probe below calls the backend's start_session/1, which
     # can spawn its CLI.
     with {:ok, opts} <- to_opts(spec, map),
+         :ok <- check_env_shape(opts),
          opts = scrub_env(spec, opts, scrub),
          :ok <- check(spec.module, opts),
          do: {:ok, opts}
   end
+
+  # `env` is a map, or a list of {name, value} pairs, of string/atom names and
+  # string or `false` values (what the adapters accept). Checked before the
+  # scrub merge so a malformed container is an ordinary option error, with no
+  # value in it.
+  defp check_env_shape(opts) do
+    case Keyword.fetch(opts, :env) do
+      :error ->
+        :ok
+
+      {:ok, env} ->
+        entries =
+          cond do
+            is_map(env) and not is_struct(env) -> {:ok, Map.to_list(env)}
+            is_list(env) and not List.improper?(env) -> {:ok, env}
+            true -> :error
+          end
+
+        with {:ok, list} <- entries,
+             true <- Enum.all?(list, &env_entry?/1) do
+          :ok
+        else
+          _ -> {:error, {:invalid_option, :env, :invalid}}
+        end
+    end
+  end
+
+  defp env_entry?({name, value}),
+    do: (is_binary(name) or is_atom(name)) and (is_binary(value) or value == false)
+
+  defp env_entry?(_), do: false
 
   @doc """
   True when the backend can honor the scrub: its schema has an `env` option

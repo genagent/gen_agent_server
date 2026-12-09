@@ -56,7 +56,7 @@ defmodule GenAgentServer.RunnerPolicyTest do
   end
 
   test "runner clients can read, run, submit, wait, cancel and notify", ctx do
-    {:ok, _} = GenAgentServer.start_agent("a", persona: "tagger")
+    {:ok, _} = GenAgentServer.start_agent("a", persona: "tagger", runner_access: true)
 
     assert {false, %{"personas" => _}} = call(ctx.runner, "persona_list", %{})
     assert {false, %{"agents" => _}} = call(ctx.runner, "agent_list", %{})
@@ -155,7 +155,7 @@ defmodule GenAgentServer.RunnerPolicyTest do
     {:ok, _} =
       GenAgentServer.put_persona("plainer", %{"backend" => "plain", "options" => %{"mode" => "m"}})
 
-    {:ok, _} = GenAgentServer.start_agent("ag", persona: "rich")
+    {:ok, _} = GenAgentServer.start_agent("ag", persona: "rich", runner_access: true)
 
     assert {false, %{"persona" => %{"options" => opts}}} =
              call(ctx.runner, "persona_get", %{"persona" => "rich"})
@@ -177,15 +177,13 @@ defmodule GenAgentServer.RunnerPolicyTest do
   end
 
   test "runners get full details only for jobs a runner created", ctx do
-    {:ok, _} = GenAgentServer.start_agent("a", persona: "tagger")
+    {:ok, _} = GenAgentServer.start_agent("a", persona: "tagger", runner_access: true)
     {:ok, admin_job} = GenAgentServer.ask("a", "admin prompt")
 
     assert {false, %{"job" => seen}} = call(ctx.runner, "job_get", %{"job_id" => admin_job["id"]})
-    assert admin_job["created_by"] == "admin"
 
     assert Map.keys(seen) --
-             ~w(id label agent status submitted_at started_at finished_at usage cost_usd created_by) ==
-             []
+             ~w(id label agent status submitted_at started_at finished_at usage cost_usd) == []
 
     refute Map.has_key?(seen, "prompt")
     refute Map.has_key?(seen, "result")
@@ -203,16 +201,24 @@ defmodule GenAgentServer.RunnerPolicyTest do
              })
 
     assert {false, %{"job" => mine}} = call(ctx.runner, "job_get", %{"job_id" => rid})
-    assert mine["created_by"] == "runner"
     assert mine["result"]["text"] =~ "runner prompt"
 
     assert {false, %{"jobs" => jobs}} = call(ctx.runner, "job_list", %{})
-    assert Enum.find(jobs, &(&1["id"] == admin_job["id"])) |> Map.has_key?("prompt") == false
+    listed = Enum.find(jobs, &(&1["id"] == admin_job["id"]))
+    refute Map.has_key?(listed, "prompt")
+    # The metadata projection is returned directly, with its timestamps and usage.
+    assert %{"started_at" => _, "finished_at" => _, "usage" => _, "cost_usd" => _} = listed
     assert Enum.find(jobs, &(&1["id"] == rid))["prompt"] =~ "runner prompt"
 
-    # Admin responses are unchanged.
+    # Admin responses are unchanged: the creator is private metadata.
     assert {false, %{"job" => full}} = call(ctx.admin, "job_get", %{"job_id" => admin_job["id"]})
     assert full["result"]["text"] =~ "admin prompt"
+
+    for job <- [full, mine, admin_job],
+        do: refute(Map.has_key?(job, "created_by"))
+
+    assert GenAgentServer.job_created_by(rid) == :runner
+    assert GenAgentServer.job_created_by(admin_job["id"]) == :admin
   end
 
   test "backends without a schema accept no option overrides from runners", ctx do
