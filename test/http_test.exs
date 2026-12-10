@@ -12,7 +12,7 @@ defmodule GenAgentServer.HTTPTest do
        backends: %{"fake" => GenAgentServer.FakeBackend}, base: %{"backend" => "fake"}}
     )
 
-    port = 40_000 + :rand.uniform(9_000)
+    port = GenAgentServer.TestLoopback.port()
     {mod, args} = GenAgentServer.MCP.http_child_spec(port: port, token: "s3cret")
     start_supervised!({mod, args})
     {:ok, url: "http://127.0.0.1:#{port}/mcp"}
@@ -200,7 +200,7 @@ defmodule GenAgentServer.HTTPTest do
   end
 
   test "an allowed origin passes, others still fail, and the token is still required" do
-    port = 40_000 + :rand.uniform(9_000)
+    port = GenAgentServer.TestLoopback.port()
 
     {mod, args} =
       GenAgentServer.MCP.http_child_spec(
@@ -227,7 +227,7 @@ defmodule GenAgentServer.HTTPTest do
   end
 
   test "an unauthenticated listener still checks Host and Origin" do
-    port = 40_000 + :rand.uniform(9_000)
+    port = GenAgentServer.TestLoopback.port()
     {mod, args} = GenAgentServer.MCP.http_child_spec(port: port)
     start_supervised!({mod, args}, id: :open_listener)
     url = "http://127.0.0.1:#{port}/mcp"
@@ -245,7 +245,7 @@ defmodule GenAgentServer.HTTPTest do
   end
 
   test "token combinations are validated for every entry point" do
-    base = [port: 40_000 + :rand.uniform(9_000)]
+    base = [port: 4790]
 
     assert_raise ArgumentError, ~r/requires token/, fn ->
       GenAgentServer.MCP.http_child_spec(base ++ [runner_token: "r"])
@@ -279,7 +279,7 @@ defmodule GenAgentServer.HTTPTest do
     @describetag :ipv6
 
     test "the bridge client connects, equivalent Host spellings match, IPv6 origins are allowed" do
-      port = 40_000 + :rand.uniform(9_000)
+      port = GenAgentServer.TestLoopback.port(:inet6)
 
       {mod, args} =
         GenAgentServer.MCP.http_child_spec(

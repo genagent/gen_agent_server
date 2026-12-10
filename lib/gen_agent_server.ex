@@ -339,6 +339,24 @@ defmodule GenAgentServer do
   @doc "Concurrency limits and current load: running, running_by_backend, queued."
   def capacity(opts \\ []), do: GenServer.call(jobs(opts), :capacity)
 
+  @doc """
+  Take a bounded snapshot of live jobs and retained terminal counts.
+  Pass `:server` for a named instance and `:limit` to sample 1–50 active jobs
+  (default 10). The default role is `:admin`. Invalid limits or roles return
+  `{:error, :invalid_limit}` or `{:error, :invalid_role}`.
+  """
+  def monitor(opts \\ []) do
+    limit = Keyword.get(opts, :limit, 10)
+
+    role = Keyword.get(opts, :role, :admin)
+
+    cond do
+      role not in [:admin, :runner] -> {:error, :invalid_role}
+      not is_integer(limit) or limit not in 1..50 -> {:error, :invalid_limit}
+      true -> GenServer.call(jobs(opts), {:monitor, role, limit})
+    end
+  end
+
   @doc "Cancel a queued job or interrupt a running one."
   def cancel(job_id, opts \\ []) do
     msg = if opts[:actor] == :runner, do: {:cancel, job_id, :runner}, else: {:cancel, job_id}

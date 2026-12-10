@@ -488,6 +488,25 @@ if Code.ensure_loaded?(Snodo.Server) do
       end
     end
 
+    tool "monitor",
+      description:
+        "Check queue depth, job activity and retained outcomes in your scope. Samples the oldest active jobs (default 10). Admins also see backend capacity and queue reasons." do
+      argument("limit", :integer, minimum: 1, maximum: 50)
+
+      @impl true
+      def call(args, ctx) do
+        opts = GenAgentServer.MCP.Helpers.read_opts(ctx)
+
+        case GenAgentServer.monitor(Keyword.put(opts, :limit, Map.get(args, "limit", 10))) do
+          {:error, :invalid_limit} ->
+            {:ok, Snodo.Result.error("limit must be an integer from 1 to 50")}
+
+          snapshot ->
+            {:ok, snapshot}
+        end
+      end
+    end
+
     tool "usage",
       description:
         "In-memory totals for settled jobs by agent, persona, and backend. Notify turns are excluded. Turns count jobs that were dispatched to their agent. Codex can omit usage on the first completed turn after resume and include usage from failed or interrupted turns in a later successful job." do
