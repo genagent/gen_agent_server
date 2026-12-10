@@ -191,9 +191,9 @@ defmodule GenAgentServer.Monitor do
 
   defp backend_name(_name), do: nil
 
-  defp saturated?(limit, running), do: is_integer(limit) and running >= limit
-  defp json_limit(:infinity), do: nil
-  defp json_limit(limit), do: limit
+  defp saturated?(limit, running), do: is_number(limit) and running >= limit
+  defp json_limit(limit) when is_number(limit), do: limit
+  defp json_limit(_), do: nil
 
   defp age(nil, _now), do: nil
 
