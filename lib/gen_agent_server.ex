@@ -279,9 +279,17 @@ defmodule GenAgentServer do
   """
   def get_job(job_id, opts \\ []) do
     with {:ok, view} <- job_view(opts) do
-      case :ets.lookup(GenAgentServer.Jobs.table(jobs(opts)), job_id) do
-        [{_, job, _}] -> {:ok, GenAgentServer.JobView.apply(job, view)}
-        [] -> {:error, {:unknown_job, job_id}}
+      table = GenAgentServer.Jobs.table(jobs(opts))
+
+      case view do
+        :summary ->
+          GenAgentServer.JobView.fetch(table, job_id)
+
+        :full ->
+          case :ets.lookup(table, job_id) do
+            [{_, job, _}] -> {:ok, job}
+            [] -> {:error, {:unknown_job, job_id}}
+          end
       end
     end
   end
@@ -301,14 +309,31 @@ defmodule GenAgentServer do
           raise ArgumentError, "invalid job view (expected :full or :summary)"
       end
 
+    case view do
+      :summary ->
+        list_job_summaries(opts, :admin)
+
+      :full ->
+        GenAgentServer.Jobs.table(jobs(opts))
+        |> :ets.tab2list()
+        |> Enum.map(&elem(&1, 1))
+        |> Enum.filter(&(is_nil(opts[:agent]) or &1["agent"] == opts[:agent]))
+        |> Enum.filter(&(is_nil(opts[:status]) or &1["status"] == opts[:status]))
+        |> take_recent_jobs(opts)
+    end
+  end
+
+  @doc false
+  def list_job_summaries(opts, role) when role in [:admin, :runner] do
     GenAgentServer.Jobs.table(jobs(opts))
-    |> :ets.tab2list()
-    |> Enum.map(&elem(&1, 1))
-    |> Enum.filter(&(is_nil(opts[:agent]) or &1["agent"] == opts[:agent]))
-    |> Enum.filter(&(is_nil(opts[:status]) or &1["status"] == opts[:status]))
+    |> GenAgentServer.JobView.select(opts, role)
+    |> take_recent_jobs(opts)
+  end
+
+  defp take_recent_jobs(jobs, opts) do
+    jobs
     |> Enum.sort_by(& &1["submitted_at"], :desc)
     |> Enum.take(Keyword.get(opts, :limit, 50))
-    |> Enum.map(&GenAgentServer.JobView.apply(&1, view))
   end
 
   @doc "Concurrency limits and current load: running, running_by_backend, queued."
