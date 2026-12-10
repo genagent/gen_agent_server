@@ -447,6 +447,26 @@ Omit `view` or use `"full"` for the usual response. Lists still return brief
 entries. Reading a summary leaves the full result available until job expiry
 or server restart.
 
+### Watching known jobs from the shell
+
+```sh
+bin/gas watch job_abc job_def --interval 2 --timeout 300
+```
+
+Pass up to 20 job IDs. The command requests a `job_get` summary for each
+unfinished job and prints one JSON line at first observation and whenever
+its status or visible counters change. A runner may receive only the ID
+and status. The watcher skips unchanged observations and stops polling
+settled jobs. It can miss transitions between polls.
+
+Press Ctrl-C to detach, then run the command again with the same IDs while
+the server retains them. A timeout or interrupt leaves the jobs alone.
+Exit code 0 means all observed jobs reached terminal states. Check each
+status for success or failure. If a job is unknown or expires, the command
+keeps watching the others and exits with 1 when they finish.
+Other watch errors return 1, invalid arguments 2,
+timeouts 124 and interrupts 130. See `bin/gas watch --help` for limits.
+
 ### Sending prompts from the shell
 
 `bin/gas` calls the HTTP server with the admin token by default. To use the
