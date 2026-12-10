@@ -10,6 +10,7 @@ if Code.ensure_loaded?(Snodo.Server) do
     use Snodo.Server,
       name: "gen-agent-server",
       version: "0.1.0",
+      instrumentation: GenAgentServer.MCP.Instrumentation,
       protocols: [
         Snodo.Protocol.V2026_07_28,
         Snodo.Protocol.V2025_11_25,

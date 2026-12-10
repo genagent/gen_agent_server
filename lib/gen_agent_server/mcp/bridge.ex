@@ -57,7 +57,11 @@ defmodule GenAgentServer.MCP.Bridge do
         protocol_headers(ctx, msg) ++
         if(ctx.token, do: [{"authorization", "Bearer " <> ctx.token}], else: [])
 
-    case HTTPPost.post(ctx.url, headers, body, ctx.timeout) do
+    started = System.monotonic_time()
+    result = HTTPPost.post(ctx.url, headers, body, ctx.timeout)
+    telemetry(result, started, body, msg)
+
+    case result do
       {:ok, status, resp_headers, resp_body} ->
         remember(ctx, resp_headers, msg, resp_body)
         emit(ctx, status, resp_headers, resp_body, msg)
@@ -69,6 +73,31 @@ defmodule GenAgentServer.MCP.Bridge do
           "gen_agent_server bridge: #{GenAgentServer.PublicError.describe(reason)}"
         )
     end
+  end
+
+  # One terminal event per forwarded request: the sizes of the bodies as sent
+  # and received, nothing from their content.
+  defp telemetry(result, started, body, msg) do
+    {status, outcome, resp_bytes} =
+      case result do
+        {:ok, s, _h, b} when s in 200..299 -> {s, :ok, byte_size(b)}
+        {:ok, s, _h, b} -> {s, :http_error, byte_size(b)}
+        _ -> {nil, :transport_error, 0}
+      end
+
+    GenAgentServer.MCP.Telemetry.execute(
+      [:gen_agent_server, :mcp, :bridge, :forward],
+      %{
+        duration: System.monotonic_time() - started,
+        request_bytes: byte_size(body),
+        response_bytes: resp_bytes
+      },
+      %{
+        operation: GenAgentServer.MCP.Telemetry.operation(msg["method"]),
+        status: status,
+        outcome: outcome
+      }
+    )
   end
 
   # Stateless clients start with server/discover and never negotiate a

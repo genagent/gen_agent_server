@@ -79,23 +79,24 @@ defmodule GenAgentServer.MCP.HTTPPost do
   end
 
   defp parse(raw) do
-    case :binary.split(raw, "\r\n\r\n") do
-      [head, body] ->
-        [status_line | header_lines] = String.split(head, "\r\n")
-        [_, code | _] = String.split(status_line, " ", parts: 3)
+    with [head, body] <- :binary.split(raw, "\r\n\r\n"),
+         [status_line | header_lines] <- String.split(head, "\r\n"),
+         [version, <<a, b, c>> = code | _]
+         when version in ["HTTP/1.0", "HTTP/1.1"] and a in ?1..?5 and b in ?0..?9 and c in ?0..?9 <-
+           String.split(status_line, " ", parts: 3) do
+      headers =
+        for l <- header_lines,
+            [k, v] = String.split(l, ":", parts: 2),
+            do: {String.downcase(k), String.trim(v)}
 
-        headers =
-          for l <- header_lines,
-              [k, v] = String.split(l, ":", parts: 2),
-              do: {String.downcase(k), String.trim(v)}
-
-        body =
-          if List.keyfind(headers, "transfer-encoding", 0) |> chunked?(),
-            do: dechunk(body, []),
-            else: body
-
+      if List.keyfind(headers, "transfer-encoding", 0) |> chunked?() do
+        with {:ok, decoded} <- dechunk(body, []) do
+          {:ok, String.to_integer(code), headers, decoded}
+        end
+      else
         {:ok, String.to_integer(code), headers, body}
-
+      end
+    else
       _ ->
         {:error, :malformed_response}
     end
@@ -105,20 +106,17 @@ defmodule GenAgentServer.MCP.HTTPPost do
   defp chunked?(nil), do: false
 
   defp dechunk(data, acc) do
-    case :binary.split(data, "\r\n") do
-      [size_line, rest] ->
-        size = size_line |> String.split(";") |> hd() |> String.trim() |> String.to_integer(16)
-
-        if size == 0 or byte_size(rest) < size,
-          do: IO.iodata_to_binary(acc),
-          else:
-            dechunk(binary_part(rest, size + 2, max(byte_size(rest) - size - 2, 0)), [
-              acc,
-              binary_part(rest, 0, size)
-            ])
-
-      _ ->
-        IO.iodata_to_binary(acc)
+    with [size_line, rest] <- :binary.split(data, "\r\n"),
+         [digits | _] <- :binary.split(size_line, ";"),
+         {size, ""} when size >= 0 and size <= byte_size(rest) <-
+           Integer.parse(String.trim_trailing(digits), 16) do
+      case rest do
+        _ when size == 0 -> {:ok, IO.iodata_to_binary(Enum.reverse(acc))}
+        <<chunk::binary-size(^size), "\r\n", tail::binary>> -> dechunk(tail, [chunk | acc])
+        _ -> {:error, :malformed_response}
+      end
+    else
+      _ -> {:error, :malformed_response}
     end
   end
 end
