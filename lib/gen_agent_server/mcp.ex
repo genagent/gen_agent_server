@@ -489,6 +489,35 @@ if Code.ensure_loaded?(Snodo.Server) do
       end
     end
 
+    tool "job_changes",
+      description: "Admin only. Take a job snapshot or page through recent lifecycle changes." do
+      argument("cursor", :string)
+      argument("limit", :integer, minimum: 1, maximum: 50)
+
+      @impl true
+      def call(args, ctx) do
+        GenAgentServer.MCP.Helpers.admin(ctx, "job_changes", fn ->
+          opts =
+            for key <- [:cursor, :limit],
+                {:ok, value} <- [Map.fetch(args, Atom.to_string(key))],
+                do: {key, value}
+
+          opts = opts ++ GenAgentServer.MCP.Helpers.read_opts(ctx)
+
+          case GenAgentServer.job_changes(opts) do
+            {:error, :invalid_limit} ->
+              {:ok, Snodo.Result.error("limit must be an integer from 1 to 50")}
+
+            {:error, :invalid_cursor} ->
+              {:ok, Snodo.Result.error("invalid job changes cursor")}
+
+            result ->
+              {:ok, result}
+          end
+        end)
+      end
+    end
+
     tool "monitor",
       description:
         "Check queue depth, job activity and retained outcomes in your scope. Samples the oldest active jobs (default 10). Admins also see backend capacity and queue reasons." do

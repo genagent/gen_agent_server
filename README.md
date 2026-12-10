@@ -393,7 +393,7 @@ start that agents of that backend inherit the server environment.
 
 Tools: `backends_list`, `options_reference`, `persona_list/get/put/delete`,
 `agent_list/get/start/update/stop/delete/notify`, `run`, `submit`, `job_wait`,
-`job_get`, `job_list`, `job_cancel`, `monitor`, `usage`.
+`job_get`, `job_list`, `job_cancel`, `job_changes`, `monitor`, `usage`.
 
 ### Monitoring live work
 
@@ -428,6 +428,33 @@ Queued work stays visible during automatic agent restarts. Restoring access
 to the same agent restores its retained counts. Reusing a removed agent's
 name does not. Each snapshot scans retained jobs inside the scheduler.
 Leave time between polls and use `job_wait` when waiting on a known job.
+
+### Following job changes
+
+Admins can call `job_changes` to follow jobs without scanning the full list
+on every poll. The first call returns a bounded monitor snapshot and a cursor
+from the same scheduler turn. Store the cursor after processing the snapshot.
+
+```elixir
+%{"snapshot" => snapshot, "cursor" => cursor} = GenAgentServer.job_changes()
+page = GenAgentServer.job_changes(cursor: cursor, limit: 20)
+```
+
+Over MCP, call `bin/gas job_changes` and pass the returned cursor back in
+`bin/gas job_changes '{"cursor":"…","limit":20}'`. Treat the cursor as opaque.
+Each change contains only a job ID and status. A job can appear several
+times in order as it moves from queued to running to a terminal state.
+Advance to the returned cursor after processing each page. Drain pages
+while `has_more` is true, then pause before polling again. Reusing an old
+cursor can replay changes. The limit defaults to 10 and accepts 1 through 50.
+
+The scheduler keeps 256 transitions in memory. If it restarts or the reader
+falls behind, `resync_required: true` comes with a fresh snapshot and cursor
+in place of a page. Rebuild from that snapshot and check
+`omitted_active_jobs` before assuming the sample is complete. Progress
+events and expiry do not generate transitions. A job may already have
+expired when you try to fetch it. Runners can still use `monitor` for their
+own scope.
 
 ### Polling without loading results
 

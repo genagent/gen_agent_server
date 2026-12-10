@@ -31,7 +31,7 @@ defmodule GenAgentServer.Jobs do
   use GenServer
 
   alias GenAgent.Client
-  alias GenAgentServer.Usage
+  alias GenAgentServer.{JobChanges, Usage}
 
   @terminal ~w(completed failed cancelled interrupted)
   @sweep_ms 30_000
@@ -70,6 +70,7 @@ defmodule GenAgentServer.Jobs do
        busy: MapSet.new(),
        refs: %{},
        monitors: %{},
+       changes: JobChanges.new(),
        waiters: %{}
      }, {:continue, :subscribe}}
   end
@@ -155,6 +156,7 @@ defmodule GenAgentServer.Jobs do
 
         :ets.insert(s.table, {id, job, priv})
         emit(:submitted, job, %{system_time: System.system_time()})
+        s = record_change(s, id, "queued")
         s = dispatch_pending(%{s | pending: s.pending ++ [id]})
         {:reply, {:ok, id}, s}
     end
@@ -175,6 +177,22 @@ defmodule GenAgentServer.Jobs do
 
   def handle_call({:monitor, role, limit}, _from, s) do
     {:reply, GenAgentServer.Monitor.snapshot(s, role, limit, @terminal), s}
+  end
+
+  def handle_call({:job_changes, cursor, limit}, _from, s) do
+    result =
+      case cursor do
+        :error -> change_snapshot(s, limit)
+        {:ok, cursor} -> JobChanges.page(s.changes, cursor, limit)
+      end
+
+    reply =
+      case result do
+        :stale -> Map.put(change_snapshot(s, limit), "resync_required", true)
+        reply -> reply
+      end
+
+    {:reply, reply, s}
   end
 
   def handle_call({:await, id, timeout}, from, s) do
@@ -439,6 +457,15 @@ defmodule GenAgentServer.Jobs do
   def handle_info(_msg, s), do: {:noreply, s}
 
   # ----------------------------------------------------------------- helpers
+  defp change_snapshot(s, limit) do
+    %{
+      "snapshot" => GenAgentServer.Monitor.snapshot(s, :admin, limit, @terminal),
+      "cursor" => JobChanges.cursor(s.changes)
+    }
+  end
+
+  defp record_change(s, id, status), do: %{s | changes: JobChanges.record(s.changes, id, status)}
+
   defp lookup(s, id) do
     case :ets.lookup(s.table, id) do
       [{_, job, _}] -> job
@@ -518,6 +545,7 @@ defmodule GenAgentServer.Jobs do
   # Callers run dispatch_pending/1 afterwards when a slot may have freed.
   defp complete(s, id, status, result, error) do
     job = finish(s, id, status, result, error)
+    s = record_change(s, id, status)
     [{_, _, priv}] = :ets.lookup(s.table, id)
     if priv.mon, do: Process.demonitor(priv.mon, [:flush])
     {waiters, rest} = Map.pop(s.waiters, id, [])
@@ -668,6 +696,7 @@ defmodule GenAgentServer.Jobs do
     priv = %{priv | ref: ref, pid: pid, mon: mon, prompt: nil, dispatched: dispatched}
     :ets.insert(s.table, {id, job, priv})
     emit(:started, job, %{duration_ms: elapsed_ms(priv.submitted)})
+    s = record_change(s, id, "running")
 
     %{
       s
