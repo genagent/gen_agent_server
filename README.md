@@ -546,30 +546,34 @@ Set up:
   (`--http --runner-token-file PATH`).
 - An admin sets the server option `"hooks": true` on a persona or agent.
 - The agent needs `runner_access: true`.
-- Only the `claude` backend is supported, and the agent cannot set its own
-  `settings`.
+- Only the `claude` backend is supported. The agent cannot set its own
+  `settings` or `bare: true` (Claude skips hooks in bare mode).
 
 The server then launches Claude with command hooks (`SessionStart`,
 `UserPromptSubmit`, `PostToolUse`, `Stop`, `SubagentStart`, `SubagentStop`)
-that run `bin/gas hook`. It also sets the agent name, the server URL and the
-runner token file path in the agent's environment. `bin/gas hook` sends the
-server only the event name and tool name. The server keeps per-agent
+that run `bin/gas hook --agent NAME --url URL --token-file PATH`. The wiring
+is in the command, not the environment: Claude Code applies the `env` block
+of the user's `~/.claude/settings.json` to hook commands, so
+`bin/gas hook` ignores the `GEN_AGENT_SERVER_*` variables. `bin/gas hook`
+sends the server only the event name and tool name. The server keeps per-agent
 counters (events, last event and tool, time, pending and delivered messages)
 and shows them under `hooks` in `agent_get`. It never stores tool input,
 output or prompts.
 
 Each agent's inbox holds up to 20 messages of up to 4 KiB each. It lives in
-memory and is cleared when the agent stops. `from` is a label the sender
-picks; the server does not verify it.
+memory and is cleared when the agent stops. Messages to an agent whose
+process is not running (crashed or exited) are refused; ones already queued
+wait for it to run again. `from` is a label the sender picks; the server
+does not verify it.
 
 Limitations:
 
 - **Hooks fail open.** If the server is down, slow (over 3 s) or rejects the
   call, `bin/gas hook` prints nothing, writes one line to stderr and exits 0.
   The agent continues and the message stays queued.
-- **Hooks are not a security boundary.** The agent's own processes, including
-  its tool calls, can read the runner token file in their environment and act
-  as a runner client.
+- **Hooks are not a security boundary.** The runner token file's path is in
+  the hook command line, and the agent's own processes, including its tool
+  calls, can read that file and act as a runner client.
 - **Runner clients share one principal.** Any client with the runner token can
   queue messages for, and drain the inbox of, every hooks agent. Scoped access
   is tracked in #153.

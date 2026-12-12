@@ -476,6 +476,8 @@ defmodule GenAgentServer.Manager do
 
   def handle_info({:DOWN, mon, :process, _pid, reason}, s) do
     {n, monitors} = Map.pop(s.monitors, mon)
+    # Messages are refused until a restart (launch) enables hooks again.
+    if n, do: stopped_hooks(s, n)
 
     s = %{
       s
@@ -757,6 +759,9 @@ defmodule GenAgentServer.Manager do
 
   defp enable_hooks(s, n, false, _spec), do: disable_hooks(s, n)
 
+  defp stopped_hooks(%{hooks_server: nil}, _n), do: :ok
+  defp stopped_hooks(s, n), do: GenAgentServer.Hooks.stopped(s.hooks_server, n)
+
   defp disable_hooks(%{hooks_server: nil}, _n), do: :ok
   defp disable_hooks(s, n), do: GenAgentServer.Hooks.disable(s.hooks_server, n)
 
@@ -974,6 +979,7 @@ defmodule GenAgentServer.Manager do
         if mon, do: Process.demonitor(mon, [:flush])
         GenAgent.stop(n)
         wait_unregistered(n, pid)
+        stopped_hooks(s, n)
 
         %{
           s

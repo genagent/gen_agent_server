@@ -3,9 +3,9 @@ defmodule GenAgentServer.Hooks do
   # Experimental provider hooks (Claude only). Two parts:
   #
   #   * Launch wiring: for an agent with the server option `hooks: true`, the
-  #     manager adds Claude `settings` (command hooks running `bin/gas hook`)
-  #     and `env` (agent name, server URL, runner token file path) to the
-  #     backend options. Only paths and names: never a token value.
+  #     manager adds Claude `settings` with command hooks running
+  #     `bin/gas hook --agent NAME --url URL --token-file PATH`. Only paths and
+  #     names: never a token value.
   #   * A process holding, per hooks-enabled agent, a bounded in-memory inbox
   #     and content-free counters. The manager enables and disables agents
   #     here; hook calls and messages never wait on the manager.
@@ -27,8 +27,29 @@ defmodule GenAgentServer.Hooks do
 
   # ------------------------------------------------------------ launch wiring
 
-  @doc "The hook command: the absolute path of `bin/gas`, shell-quoted, plus `hook`."
+  @doc "The base hook command: the absolute path of `bin/gas`, shell-quoted, plus `hook`."
   def default_command, do: shell_quote(@gas) <> " hook"
+
+  @doc """
+  The hook command for agent `name`: the base command with the agent, server
+  URL and runner token file as shell-quoted flags. The wiring is in the
+  command, not the environment: Claude Code applies the `env` of the user's
+  settings to hook commands, overriding the process environment.
+  """
+  def command(base, name, url, token_file) do
+    Enum.join(
+      [
+        base,
+        "--agent",
+        shell_quote(name),
+        "--url",
+        shell_quote(url),
+        "--token-file",
+        shell_quote(token_file)
+      ],
+      " "
+    )
+  end
 
   @doc "Claude settings JSON with one command hook per supported event."
   def settings_json(command) do
@@ -45,10 +66,10 @@ defmodule GenAgentServer.Hooks do
 
   @doc """
   Checks that an agent with `hooks: true` can be wired: a backend that
-  supports hooks, no `settings` of its own, and a server that serves HTTP with
-  a runner token file. With an agent `name`, returns the options with the hook
-  `settings` and `env` added (the agent's own env is kept; ours wins on the
-  three hook variables). Without one (persona validation) only checks.
+  supports hooks, no `settings` of its own, not `bare` (Claude skips hooks in
+  bare mode), and a server that serves HTTP with a runner token file. With an
+  agent `name`, returns the options with the hook `settings` added. Without
+  one (persona validation) only checks.
   """
   def wire(backend_spec, backend, options, config, name) do
     cond do
@@ -57,6 +78,9 @@ defmodule GenAgentServer.Hooks do
 
       Map.has_key?(options, "settings") ->
         {:error, :hooks_with_settings}
+
+      options["bare"] == true ->
+        {:error, :hooks_with_bare}
 
       not is_binary(config[:url]) ->
         {:error, {:hooks_unavailable, :no_http}}
@@ -68,35 +92,11 @@ defmodule GenAgentServer.Hooks do
         {:ok, options}
 
       true ->
-        ours = %{
-          "GEN_AGENT_SERVER_AGENT" => name,
-          "GEN_AGENT_SERVER_URL" => config[:url],
-          "GEN_AGENT_SERVER_TOKEN_FILE" => config[:token_file]
-        }
-
-        with {:ok, env} <- merge_env(options["env"], ours) do
-          command = config[:command] || default_command()
-
-          {:ok,
-           options
-           |> Map.put("settings", settings_json(command))
-           |> Map.put("env", env)}
-        end
+        base = config[:command] || default_command()
+        command = command(base, name, config[:url], config[:token_file])
+        {:ok, Map.put(options, "settings", settings_json(command))}
     end
   end
-
-  defp merge_env(nil, ours), do: {:ok, ours}
-
-  defp merge_env(env, ours) when is_map(env) and not is_struct(env),
-    do: {:ok, Map.merge(Map.new(env, fn {k, v} -> {to_string(k), v} end), ours)}
-
-  defp merge_env(env, ours) when is_list(env) do
-    if Enum.all?(env, &match?({k, _} when is_binary(k) or is_atom(k), &1)),
-      do: merge_env(Map.new(env), ours),
-      else: {:error, {:invalid_option, "env", :invalid}}
-  end
-
-  defp merge_env(_env, _ours), do: {:error, {:invalid_option, "env", :invalid}}
 
   defp shell_quote(path), do: "'" <> String.replace(path, "'", "'\\''") <> "'"
 
@@ -108,6 +108,12 @@ defmodule GenAgentServer.Hooks do
   @doc "Mark `name` hooks-enabled (keeps an existing inbox and counters)."
   def enable(server, name, runner_access?),
     do: GenServer.call(server, {:enable, name, runner_access? == true})
+
+  @doc """
+  Mark `name` not running (its process exited; a restart enables it again).
+  Messages are refused meanwhile; queued ones are kept.
+  """
+  def stopped(server, name), do: GenServer.call(server, {:stopped, name})
 
   @doc "Forget `name`: its inbox and counters are dropped."
   def disable(server, name), do: GenServer.call(server, {:disable, name})
@@ -174,7 +180,13 @@ defmodule GenAgentServer.Hooks do
   @impl true
   def handle_call({:enable, n, runner?}, _f, s) do
     entry = Map.get(s, n, %{inbox: :queue.new(), counters: new_counters()})
-    {:reply, :ok, Map.put(s, n, Map.put(entry, :runner_access, runner?))}
+    entry = Map.merge(entry, %{runner_access: runner?, running: true})
+    {:reply, :ok, Map.put(s, n, entry)}
+  end
+
+  def handle_call({:stopped, n}, _f, s) do
+    s = if Map.has_key?(s, n), do: put_in(s[n].running, false), else: s
+    {:reply, :ok, s}
   end
 
   def handle_call({:disable, n}, _f, s), do: {:reply, :ok, Map.delete(s, n)}
@@ -188,11 +200,16 @@ defmodule GenAgentServer.Hooks do
 
   def handle_call({:message, n, text, from, role}, _f, s) do
     with {:ok, entry} <- reachable(s, n, role) do
-      if :queue.len(entry.inbox) >= @max_messages do
-        {:reply, {:error, {:inbox_full, @max_messages}}, s}
-      else
-        inbox = :queue.in({from, text}, entry.inbox)
-        {:reply, {:ok, :queue.len(inbox)}, Map.put(s, n, %{entry | inbox: inbox})}
+      cond do
+        not entry.running ->
+          {:reply, {:error, {:message_agent_not_running, n}}, s}
+
+        :queue.len(entry.inbox) >= @max_messages ->
+          {:reply, {:error, {:inbox_full, @max_messages}}, s}
+
+        true ->
+          inbox = :queue.in({from, text}, entry.inbox)
+          {:reply, {:ok, :queue.len(inbox)}, Map.put(s, n, %{entry | inbox: inbox})}
       end
     else
       e -> {:reply, e, s}

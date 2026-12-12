@@ -5,10 +5,12 @@
   gas tools                             list tools
   gas watch JOB_ID [JOB_ID ...] [--interval SECONDS] [--timeout SECONDS]
                                         follow job summaries (see gas watch --help)
-  gas hook                              provider hook command (experimental; set up by
+  gas hook --agent NAME --url URL --token-file PATH
+                                        provider hook command (experimental; set up by
                                         the server for agents with hooks: true). Reads
                                         one hook event on stdin, prints hook output or
-                                        nothing, and always exits 0.
+                                        nothing, and always exits 0. Uses only its
+                                        flags, never the GEN_AGENT_SERVER_* variables.
 
 ARGS (optional JSON object), one of:
   '{"json": "args"}'   inline JSON, e.g. gas run '{"prompt": "hi", "persona": "reader"}'
@@ -271,18 +273,39 @@ HOOK_TIMEOUT = 3.0
 HOOK_FIELDS = ("hook_event_name", "tool_name")
 
 
+HOOK_FLAGS = ("--agent", "--url", "--token-file")
+
+
 class HookError(Exception):
     pass
 
 
-def hook_call(replies):
+def hook_args(argv):
+    """Parse --agent, --url and --token-file (each once, nonempty; "--flag value" or
+    "--flag=value"). The GEN_AGENT_SERVER_* variables are ignored on purpose: Claude Code
+    applies the env of the user's settings to hook commands, which can name another server."""
+    values = {}
+    i = 0
+    while i < len(argv):
+        flag, sep, value = argv[i].partition("=")
+        if flag not in HOOK_FLAGS or flag in values:
+            raise HookError("invalid hook arguments")
+        if not sep:
+            i += 1
+            if i >= len(argv):
+                raise HookError("invalid hook arguments")
+            value = argv[i]
+        values[flag] = value
+        i += 1
+    if any(not values.get(flag) for flag in HOOK_FLAGS):
+        raise HookError("hook arguments are missing (--agent, --url, --token-file)")
+    return values["--agent"], values["--url"], values["--token-file"]
+
+
+def hook_call(argv, replies):
     """Read the event from stdin, call hook_event, and put the output (or an error) on replies."""
     try:
-        agent = os.environ.get("GEN_AGENT_SERVER_AGENT")
-        hook_url = os.environ.get("GEN_AGENT_SERVER_URL")
-        hook_token_file = os.environ.get("GEN_AGENT_SERVER_TOKEN_FILE")
-        if not (agent and hook_url and hook_token_file):
-            raise HookError("hook environment is not set")
+        agent, hook_url, hook_token_file = hook_args(argv)
         try:
             event = json.loads(sys.stdin.buffer.read().decode("utf-8"))
         except (ValueError, RecursionError, UnicodeDecodeError):
@@ -321,10 +344,10 @@ def hook_call(replies):
         replies.put(HookError("hook failed"))
 
 
-def hook():
+def hook(argv):
     """Provider hook entry point. Always exits 0: hooks fail open and never block the agent."""
     replies = queue.Queue()
-    threading.Thread(target=hook_call, args=(replies,), daemon=True).start()
+    threading.Thread(target=hook_call, args=(argv, replies), daemon=True).start()
     try:
         reply = replies.get(timeout=HOOK_TIMEOUT)
     except queue.Empty:
@@ -345,7 +368,7 @@ if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
     print(__doc__); sys.exit(0)
 if sys.argv[1] == "hook":
     # Exit without flushing a broken stdout or waiting on the request thread.
-    code = hook()
+    code = hook(sys.argv[2:])
     try:
         sys.stdout.flush()
     except OSError:

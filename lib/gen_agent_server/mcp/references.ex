@@ -34,7 +34,7 @@ defmodule GenAgentServer.MCP.References do
           "hooks",
           "server option, experimental, claude only: true delivers agent_message messages at the agent's next " <>
             "tool call or prompt through provider hooks; needs an HTTP server with a runner token file and " <>
-            "runner_access: true, and cannot be combined with settings; admin only"
+            "runner_access: true, and cannot be combined with settings or bare; admin only"
         )
         |> Map.put(
           "_note",

@@ -60,12 +60,15 @@ defmodule GenAgentServer.HooksTest do
   end
 
   describe "launch wiring" do
-    test "a Claude agent with hooks gets hook settings and env, merged with its own env", ctx do
-      start_hooked("w", options: %{"env" => %{"OWN" => "kept", "GEN_AGENT_SERVER_URL" => "x"}})
+    test "a Claude agent with hooks gets hook settings whose command carries the wiring", ctx do
+      start_hooked("w", options: %{"env" => %{"OWN" => "kept"}})
       opts = backend_opts("w")
 
       settings = JSON.decode!(opts[:settings])
-      command = "'#{@gas}' hook"
+
+      # Flags, not env: Claude Code applies the user's settings env to hooks.
+      command =
+        "'#{@gas}' hook --agent 'w' --url '#{@url}' --token-file '#{ctx.token_file}'"
 
       assert Enum.sort(Map.keys(settings["hooks"])) ==
                Enum.sort(
@@ -79,17 +82,23 @@ defmodule GenAgentServer.HooksTest do
 
       assert Path.type(@gas) == :absolute
 
+      # The agent's env is its own: no hook variables are added, and the
+      # server's credential variables stay scrubbed.
       env = Map.new(opts[:env])
-      assert env["GEN_AGENT_SERVER_AGENT"] == "w"
-      assert env["GEN_AGENT_SERVER_URL"] == @url
-      assert env["GEN_AGENT_SERVER_TOKEN_FILE"] == ctx.token_file
       assert env["OWN"] == "kept"
-      # The server's other credential variables stay scrubbed.
+      refute Map.has_key?(env, "GEN_AGENT_SERVER_AGENT")
+      refute Map.has_key?(env, "GEN_AGENT_SERVER_URL")
+      assert env["GEN_AGENT_SERVER_TOKEN_FILE"] == false
       assert env["GEN_AGENT_SERVER_RUNNER_TOKEN_FILE"] == false
 
       # `hooks` is the server's: the backend never sees it.
       refute Keyword.has_key?(opts, :hooks)
       refute inspect(opts) =~ @secret
+    end
+
+    test "the hook command shell-quotes every value" do
+      assert GenAgentServer.Hooks.command("gas hook", "a", "http://h/mcp", "/p/it's dir") ==
+               "gas hook --agent 'a' --url 'http://h/mcp' --token-file '/p/it'\\''s dir'"
     end
 
     test "agents without hooks get no hook settings or env" do
@@ -127,6 +136,27 @@ defmodule GenAgentServer.HooksTest do
                  options: %{"settings" => "{}"}
                )
 
+      # Claude skips hooks in bare mode.
+      assert {:error, :hooks_with_bare} =
+               GenAgentServer.put_persona("b", %{
+                 "backend" => "claude",
+                 "options" => %{"hooks" => true, "bare" => true}
+               })
+
+      assert {:error, :hooks_with_bare} =
+               GenAgentServer.start_agent("b",
+                 persona: "hooked",
+                 runner_access: true,
+                 options: %{"bare" => true}
+               )
+
+      assert {:ok, "nb"} =
+               GenAgentServer.start_agent("nb",
+                 persona: "hooked",
+                 runner_access: true,
+                 options: %{"bare" => false}
+               )
+
       assert {:error, :hooks_require_runner_access} =
                GenAgentServer.start_agent("closed", persona: "hooked")
 
@@ -151,7 +181,8 @@ defmodule GenAgentServer.HooksTest do
 
       for msg <- [
             GenAgentServer.PublicError.describe({:hooks_unsupported_backend, "codex"}),
-            GenAgentServer.PublicError.describe(:hooks_with_settings)
+            GenAgentServer.PublicError.describe(:hooks_with_settings),
+            GenAgentServer.PublicError.describe(:hooks_with_bare)
           ],
           do: assert(msg =~ "hooks")
     end
@@ -241,6 +272,36 @@ defmodule GenAgentServer.HooksTest do
       start_hooked("w")
       assert {:ok, nil} = event("w", "PostToolUse")
       assert {:ok, %{"hooks" => %{"pending" => 0, "events" => 1}}} = GenAgentServer.get_agent("w")
+    end
+
+    test "refuses messages while the agent's process is not running", ctx do
+      start_hooked("w")
+      assert {:ok, 1} = GenAgentServer.message("w", "queued while running")
+
+      # A normal exit is not restarted: the agent is known but not running.
+      pid = GenAgent.whereis("w")
+      ref = Process.monitor(pid)
+      GenAgent.stop("w")
+      assert_receive {:DOWN, ^ref, _, _, _}, 5_000
+      # Let the manager handle its own DOWN message.
+      _ = GenAgentServer.list_agents()
+
+      assert {:error, {:message_agent_not_running, "w"}} =
+               GenAgentServer.message("w", "while stopped")
+
+      for client <- [ctx.admin, ctx.runner] do
+        assert {true, msg} = call(client, "agent_message", %{"agent" => "w", "text" => "x"})
+        assert msg =~ "is not running"
+      end
+
+      # The queued message is kept and delivered once the agent runs again.
+      assert {:ok, _} = GenAgentServer.update_agent("w", %{})
+      assert {:ok, 2} = GenAgentServer.message("w", "after restart")
+
+      assert {:ok, %{"hookSpecificOutput" => %{"additionalContext" => context}}} =
+               event("w", "PostToolUse")
+
+      assert context =~ "queued while running"
     end
 
     test "is kept across an update that keeps hooks, and dropped when hooks are turned off" do

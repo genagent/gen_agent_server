@@ -46,6 +46,13 @@ defmodule GenAgentServer.PublicError do
     do:
       "the hooks option needs a runner token file (--runner-token-file): hooks authenticate with the runner token"
 
+  def describe(:hooks_with_bare),
+    do: "the hooks option cannot be combined with bare: true: Claude skips hooks in bare mode"
+
+  def describe({:message_agent_not_running, agent}),
+    do:
+      "agent #{inspect(label(agent))} is not running (crashed or stopped); messages are queued only for a running agent"
+
   def describe(:hooks_require_runner_access),
     do:
       "the hooks option requires runner_access: true: hooks call back with the runner token, which reaches only such agents"

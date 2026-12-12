@@ -690,7 +690,8 @@ if Code.ensure_loaded?(Snodo.Server) do
       :hooks_not_enabled,
       :inbox_full,
       :message_too_large,
-      :invalid_message
+      :invalid_message,
+      :message_agent_not_running
     ]
     @safe_atoms [:runner_persona_required, :runner_backend_override, :invalid_event]
 

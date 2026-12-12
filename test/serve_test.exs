@@ -121,8 +121,8 @@ defmodule GenAgentServer.ServeTest do
     assert {:ok, 200, _, _} = initialize(url, [{"authorization", "Bearer " <> File.read!(admin)}])
     assert {:ok, 401, _, _} = initialize(url)
 
-    # Hooks agents get this server's URL and the runner token file's path,
-    # never the token.
+    # Hooks agents' hook command names this server's URL and the runner token
+    # file's path, never the token.
     assert {:ok, "hooked"} =
              GenAgentServer.start_agent("hooked",
                backend: "claude",
@@ -133,9 +133,10 @@ defmodule GenAgentServer.ServeTest do
     %GenAgent.Backends.Claude{opts: opts} =
       :gen_statem.call(GenAgent.whereis("hooked"), :get_backend_session)
 
-    env = Map.new(opts[:env])
-    assert env["GEN_AGENT_SERVER_URL"] == url
-    assert env["GEN_AGENT_SERVER_TOKEN_FILE"] == runner
+    [%{"hooks" => [%{"command" => command}]}] =
+      JSON.decode!(opts[:settings])["hooks"]["PostToolUse"]
+
+    assert command =~ " hook --agent 'hooked' --url '#{url}' --token-file '#{runner}'"
     refute inspect(opts) =~ File.read!(runner)
     :ok = GenAgentServer.stop_agent("hooked")
   end

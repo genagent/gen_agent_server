@@ -66,18 +66,28 @@ class GasHookTest(unittest.TestCase):
         token_file.write_text(TOKEN + "\n")
 
         self.port = server.server_port
+        self.flags = {
+            "--agent": "worker",
+            "--url": f"http://127.0.0.1:{server.server_port}/mcp",
+            "--token-file": str(token_file),
+        }
+        # The wiring comes from flags only. These variables name another
+        # server, as a user's Claude settings env can: gas hook must ignore them.
         self.env = {
             **os.environ,
-            "GEN_AGENT_SERVER_AGENT": "worker",
-            "GEN_AGENT_SERVER_URL": f"http://127.0.0.1:{server.server_port}/mcp",
-            "GEN_AGENT_SERVER_TOKEN_FILE": str(token_file),
+            "GEN_AGENT_SERVER_AGENT": "other",
+            "GEN_AGENT_SERVER_URL": "http://127.0.0.1:1/mcp",
+            "GEN_AGENT_SERVER_TOKEN_FILE": "/nonexistent/other-token",
             "no_proxy": "*",
         }
 
-    def hook(self, stdin=json.dumps(EVENT), env=None):
+    def hook(self, stdin=json.dumps(EVENT), args=None, **flags):
+        if args is None:
+            args = [x for flag, value in {**self.flags, **flags}.items()
+                    if value is not None for x in (flag, value)]
         started = time.monotonic()
-        done = subprocess.run([sys.executable, "-I", str(GAS), "hook"], input=stdin,
-                              env=env or self.env, capture_output=True, text=True, timeout=10)
+        done = subprocess.run([sys.executable, "-I", str(GAS), "hook", *args], input=stdin,
+                              env=self.env, capture_output=True, text=True, timeout=10)
         return done, time.monotonic() - started
 
     def assert_failed_open(self, done, message):
@@ -109,6 +119,14 @@ class GasHookTest(unittest.TestCase):
         self.assertEqual(self.headers[0]["authorization"], "Bearer " + TOKEN)
         self.assertNotIn("private-data", json.dumps(request))
 
+    def test_accepts_flag_equals_value(self):
+        self.replies.append({"result": {"structuredContent": {"ok": True, "output": OUTPUT}}})
+        args = ["--agent=worker", "--url=" + self.flags["--url"],
+                "--token-file=" + self.flags["--token-file"]]
+        done, _ = self.hook(args=args)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertEqual(json.loads(done.stdout), OUTPUT)
+
     def test_prints_nothing_without_output(self):
         self.replies.append({"result": {"structuredContent": {"ok": True}}})
         done, _ = self.hook()
@@ -118,8 +136,7 @@ class GasHookTest(unittest.TestCase):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
-        env = {**self.env, "GEN_AGENT_SERVER_URL": f"http://127.0.0.1:{port}/mcp"}
-        done, _ = self.hook(env=env)
+        done, _ = self.hook(**{"--url": f"http://127.0.0.1:{port}/mcp"})
         self.assert_failed_open(done, "server request failed")
 
     def test_http_error_fails_open(self):
@@ -139,17 +156,31 @@ class GasHookTest(unittest.TestCase):
                 self.assert_failed_open(done, "invalid hook event on stdin")
         self.assertEqual(self.requests, [])
 
-    def test_missing_environment_fails_open(self):
-        for name in ("GEN_AGENT_SERVER_AGENT", "GEN_AGENT_SERVER_URL", "GEN_AGENT_SERVER_TOKEN_FILE"):
-            with self.subTest(name=name):
-                env = {k: v for k, v in self.env.items() if k != name}
-                done, _ = self.hook(env=env)
-                self.assert_failed_open(done, "hook environment is not set")
+    def test_missing_flags_fail_open_even_with_the_environment_set(self):
+        for flag in ("--agent", "--url", "--token-file"):
+            for value in (None, ""):
+                with self.subTest(flag=flag, value=value):
+                    done, _ = self.hook(**{flag: value})
+                    self.assert_failed_open(
+                        done, "hook arguments are missing (--agent, --url, --token-file)")
+        self.assertEqual(self.requests, [])
+
+    def test_invalid_flags_fail_open(self):
+        url, token = self.flags["--url"], self.flags["--token-file"]
+        cases = [
+            ["--agent", "w", "--url", url, "--token-file", token, "--extra", "private-data"],
+            ["--agent", "w", "--agent", "x", "--url", url, "--token-file", token],
+            ["--agent", "w", "--url", url, "--token-file"],
+            ["private-data"],
+        ]
+        for args in cases:
+            with self.subTest(args=args):
+                done, _ = self.hook(args=args)
+                self.assert_failed_open(done, "invalid hook arguments")
         self.assertEqual(self.requests, [])
 
     def test_unreadable_token_file_fails_open(self):
-        env = {**self.env, "GEN_AGENT_SERVER_TOKEN_FILE": "/nonexistent/private-data"}
-        done, _ = self.hook(env=env)
+        done, _ = self.hook(**{"--token-file": "/nonexistent/private-data"})
         self.assert_failed_open(done, "cannot read the token file")
 
     def test_tool_error_and_bad_replies_fail_open(self):
