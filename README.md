@@ -247,6 +247,19 @@ personas can grant agents shell access. See `mix help gen_agent_server.serve`.
 which one model family implements and another reviews. See
 [`examples/README.md`](examples/README.md).
 
+### Discovering tool output schemas
+
+Use MCP `resources/list` to discover the schema resources. Read
+`gen-agent-server://schemas` with `resources/read` for a small index of
+tools with published schemas. Fetch just the version you need.
+
+The first contract, `gen-agent-server://schemas/monitor/v1`, describes the
+`structuredContent` of successful `monitor` calls using JSON Schema
+2020-12. Check `isError` before validating a result. The schema describes
+both admin and runner responses. It contains no job data and reading it
+does not grant access to either view. Check the response's `scope` to see
+which fields are available.
+
 ### MCP telemetry
 
 Attach local `:telemetry` handlers to these events. Both report `:duration`
@@ -414,8 +427,8 @@ Admins also see global limits, backend load and limits, the backend for
 each sampled job and why a job is queued. An agent can be busy even when
 its backend has a free slot. The capacity view includes up to 20 backends,
 prioritizing saturated ones. Invalid UTF-8 names and names over 64 bytes
-are omitted from capacity
-and appear as null on jobs. A null limit means unlimited.
+are omitted from capacity and appear as null on jobs. A null limit means
+no numeric limit is configured.
 
 The MCP server derives the scope from the authenticated caller. Runners
 see counts and samples for runner-created work on accessible agents, plus

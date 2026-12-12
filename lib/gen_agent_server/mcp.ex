@@ -79,6 +79,9 @@ if Code.ensure_loaded?(Snodo.Server) do
     end
 
     # ------------------------------------------------------------- discovery
+    resource(GenAgentServer.MCP.Schemas.Index)
+    resource(GenAgentServer.MCP.Schemas.MonitorV1)
+
     tool "backends_list",
       description:
         "Available agent backends (e.g. claude, codex) and how persona/agent options layer." do
