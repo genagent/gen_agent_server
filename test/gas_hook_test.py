@@ -35,7 +35,7 @@ class GasHookTest(unittest.TestCase):
             def do_POST(self):
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 test.requests.append(request)
-                test.headers.append(dict(self.headers))
+                test.headers.append({k.lower(): v for k, v in self.headers.items()})
                 reply = test.replies.pop(0) if test.replies else None
                 if reply is None:
                     self.send_error(500, "private-data")
