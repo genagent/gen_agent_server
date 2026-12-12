@@ -357,6 +357,35 @@ defmodule GenAgentServer do
     end
   end
 
+  @doc """
+  Read the admin job lifecycle feed for the named `:server`.
+
+  Omit `:cursor` to get an admin monitor snapshot and a cursor captured together.
+  Pass that cursor back to get `"changes"` in transition order, each with only
+  `"id"` and `"status"`. Use the returned `"cursor"` to continue. When
+  `"has_more"` is true, more changes were available at the time of the read.
+  An empty page returns the same cursor.
+
+  `:limit` bounds the active jobs sampled in a snapshot or the changes in a
+  page (1–50, default 10). The feed retains the last 256 transitions in memory.
+  After a restart or retention overrun, the response contains
+  `"resync_required" => true` and a fresh snapshot and cursor. Progress updates
+  and removal of expired jobs do not produce changes.
+
+  Returns `{:error, :invalid_limit}` for invalid limits,
+  `{:error, :invalid_cursor}` for malformed or future cursors, and
+  `{:error, :invalid_role}` for roles other than the default `:admin`.
+  """
+  def job_changes(opts \\ []) do
+    limit = Keyword.get(opts, :limit, 10)
+
+    cond do
+      Keyword.get(opts, :role, :admin) != :admin -> {:error, :invalid_role}
+      not is_integer(limit) or limit not in 1..50 -> {:error, :invalid_limit}
+      true -> GenServer.call(jobs(opts), {:job_changes, Keyword.fetch(opts, :cursor), limit})
+    end
+  end
+
   @doc "Cancel a queued job or interrupt a running one."
   def cancel(job_id, opts \\ []) do
     msg = if opts[:actor] == :runner, do: {:cancel, job_id, :runner}, else: {:cancel, job_id}
