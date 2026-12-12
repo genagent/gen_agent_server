@@ -29,6 +29,45 @@ defmodule GenAgentServer.PublicError do
     end
   end
 
+  # Provider hooks (experimental): the server's own errors, no backend text.
+  def describe({:hooks_unsupported_backend, backend}),
+    do:
+      "the hooks option is supported only for the claude backend so far, not #{inspect(label(backend))}"
+
+  def describe(:hooks_with_settings),
+    do:
+      "the hooks option cannot be combined with the settings option yet: the server provides settings for hooks"
+
+  def describe({:hooks_unavailable, :no_http}),
+    do:
+      "the hooks option needs the server to serve HTTP (mix gen_agent_server.serve --http): hooks call back over HTTP"
+
+  def describe({:hooks_unavailable, :no_runner_token}),
+    do:
+      "the hooks option needs a runner token file (--runner-token-file): hooks authenticate with the runner token"
+
+  def describe(:hooks_require_runner_access),
+    do:
+      "the hooks option requires runner_access: true: hooks call back with the runner token, which reaches only such agents"
+
+  def describe({:hooks_not_enabled, agent}),
+    do:
+      "agent #{inspect(label(agent))} does not have hooks enabled; use submit (a new prompt) or agent_notify (an event) instead"
+
+  def describe({:inbox_full, max}) when is_integer(max),
+    do:
+      "the agent's message inbox is full (#{max} messages); messages are delivered at its next tool call or prompt"
+
+  def describe({:message_too_large, max}) when is_integer(max),
+    do: "message text is longer than #{max} bytes"
+
+  def describe({:invalid_message, :text}), do: "message text must be non-empty UTF-8"
+
+  def describe({:invalid_message, :from}),
+    do: "from must be 1 to 64 bytes of printable text without double quotes"
+
+  def describe(:invalid_event), do: "event must be an object"
+
   def describe(reason) when is_atom(reason) or is_binary(reason), do: label(reason)
 
   def describe({:interrupt, {kind, reason}}) when is_atom(kind) and is_atom(reason),

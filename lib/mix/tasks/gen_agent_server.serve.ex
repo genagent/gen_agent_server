@@ -159,7 +159,17 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
           "--port must be a fixed port in 1..65535 (0 is not supported: Host is pinned to it)"
         )
 
-    start_runner(opts, state)
+    # Agents with `hooks: true` call back here with the runner token: they
+    # get the URL and the token file's path, never the token.
+    host = opts[:host] || "127.0.0.1"
+    url_host = if String.contains?(host, ":"), do: "[#{host}]", else: host
+
+    hooks = [
+      url: "http://#{url_host}:#{port}/mcp",
+      token_file: runner_path && Path.expand(runner_path)
+    ]
+
+    start_runner(opts, state, hooks)
 
     {mod, args} =
       GenAgentServer.MCP.http_child_spec(
@@ -180,7 +190,7 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
     Process.sleep(:infinity)
   end
 
-  defp start_runner(opts, state_path) do
+  defp start_runner(opts, state_path, hooks \\ []) do
     config = load_config(opts[:config] || env("GEN_AGENT_SERVER_CONFIG"))
     workdir = Path.expand(opts[:workdir] || env("GEN_AGENT_SERVER_WORKDIR") || File.cwd!())
 
@@ -202,7 +212,8 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
         base: base,
         personas: config["personas"] || %{},
         agents: config["agents"] || %{},
-        scrub_env: scrub_env(opts)
+        scrub_env: scrub_env(opts),
+        hooks: hooks
       )
   end
 

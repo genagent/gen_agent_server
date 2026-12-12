@@ -346,6 +346,70 @@ if Code.ensure_loaded?(Snodo.Server) do
           )
     end
 
+    tool "agent_message",
+      description:
+        "Experimental. Queue a message for a running agent with hooks enabled (Claude only). It reaches the model at the agent's next tool call or next prompt, framed as a message from another agent, not from the user. For other agents use submit or agent_notify." do
+      argument("agent", :string, required: true)
+
+      argument("text", :string,
+        required: true,
+        description: "Message text, at most 4096 bytes. An agent's inbox holds 20 messages."
+      )
+
+      argument("from", :string,
+        description: "Sender label shown to the model (self-asserted; default \"unknown\")."
+      )
+
+      @impl true
+      def call(%{"agent" => n, "text" => text} = a, ctx),
+        do:
+          GenAgentServer.MCP.Helpers.reply(
+            GenAgentServer.message(n, text,
+              from: a["from"],
+              actor: GenAgentServer.MCP.Helpers.actor(ctx),
+              server: GenAgentServer.MCP.instance()
+            ),
+            &%{
+              "agent" => n,
+              "queued" => true,
+              "pending" => &1,
+              "delivery" => "at the agent's next tool call or next prompt"
+            },
+            ctx
+          )
+    end
+
+    tool "hook_event",
+      description:
+        "Internal: called by `gas hook` from an agent's provider hooks. Records content-free counters and returns any queued messages as hook output." do
+      argument("agent", :string, required: true)
+
+      argument(
+        "event",
+        %{
+          "type" => "object",
+          "additionalProperties" => true,
+          "description" => "The hook event (hook_event_name, tool_name)."
+        },
+        required: true
+      )
+
+      @impl true
+      def call(%{"agent" => n, "event" => event}, ctx),
+        do:
+          GenAgentServer.MCP.Helpers.reply(
+            GenAgentServer.hook_event(n, event,
+              actor: GenAgentServer.MCP.Helpers.actor(ctx),
+              server: GenAgentServer.MCP.instance()
+            ),
+            fn
+              nil -> %{}
+              output -> %{"output" => output}
+            end,
+            ctx
+          )
+    end
+
     # ------------------------------------------------------------------ jobs
     tool "run",
       description:
@@ -622,9 +686,13 @@ if Code.ensure_loaded?(Snodo.Server) do
       :admin_only,
       :runner_forbidden_options,
       :runner_options_without_schema,
-      :queue_full
+      :queue_full,
+      :hooks_not_enabled,
+      :inbox_full,
+      :message_too_large,
+      :invalid_message
     ]
-    @safe_atoms [:runner_persona_required, :runner_backend_override]
+    @safe_atoms [:runner_persona_required, :runner_backend_override, :invalid_event]
 
     # Default deny: the runner formatter renders only `{:runner_safe, code,
     # names}`, built by `runner_safe/1` from errors the server itself detected
@@ -773,7 +841,7 @@ if Code.ensure_loaded?(Snodo.Server) do
     defp describe({:runner_forbidden_options, keys}),
       do:
         "option(s) #{labels(keys)} cannot be set with runner access: only options the backend " <>
-          "describes and does not mark sensitive, internal or secret are allowed, never env or watchdog_ms " <>
+          "describes and does not mark sensitive, internal or secret are allowed, never env, watchdog_ms or hooks " <>
           "(see options_reference)"
 
     defp describe({:runner_options_without_schema, keys}),

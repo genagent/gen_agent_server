@@ -31,6 +31,12 @@ defmodule GenAgentServer.MCP.References do
             "admin only (not settable with runner access)"
         )
         |> Map.put(
+          "hooks",
+          "server option, experimental, claude only: true delivers agent_message messages at the agent's next " <>
+            "tool call or prompt through provider hooks; needs an HTTP server with a runner token file and " <>
+            "runner_access: true, and cannot be combined with settings; admin only"
+        )
+        |> Map.put(
           "_note",
           "Unknown keys are rejected. Option values given as strings are converted to atoms where the type says atom."
         )
@@ -86,6 +92,7 @@ defmodule GenAgentServer.MCP.References do
     "Agents resolve base options <- base per-backend defaults <- persona.options <- agent.options (later wins; null unsets a key). " <>
       "\"backend\" is a top-level persona/agent field, not an option. Switching backend starts a new session. " <>
       "Server option for any backend (admin only): \"watchdog_ms\" (per-turn deadline in ms, default 600000, or \"infinity\"). " <>
+      "Experimental server option for claude (admin only): \"hooks\": true (agent_message reaches the running agent at its next tool call or prompt). " <>
       "Clients with runner access (HTTP runner token) can read, run, submit, wait, cancel and notify using existing personas and agents, " <>
       "but cannot create, update or delete personas or agents. Their run must name a persona (no backend override) and may set only " <>
       "described options not marked [sensitive], internal or secret; backends without an option schema accept no overrides. " <>

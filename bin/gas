@@ -5,6 +5,10 @@
   gas tools                             list tools
   gas watch JOB_ID [JOB_ID ...] [--interval SECONDS] [--timeout SECONDS]
                                         follow job summaries (see gas watch --help)
+  gas hook                              provider hook command (experimental; set up by
+                                        the server for agents with hooks: true). Reads
+                                        one hook event on stdin, prints hook output or
+                                        nothing, and always exits 0.
 
 ARGS (optional JSON object), one of:
   '{"json": "args"}'   inline JSON, e.g. gas run '{"prompt": "hi", "persona": "reader"}'
@@ -262,8 +266,91 @@ def watch(argv):
     return 1 if expired else 0
 
 
+HOOK_TIMEOUT = 3.0
+# Only these event fields go to the server: never tool input, output or prompts.
+HOOK_FIELDS = ("hook_event_name", "tool_name")
+
+
+class HookError(Exception):
+    pass
+
+
+def hook_call(replies):
+    """Read the event from stdin, call hook_event, and put the output (or an error) on replies."""
+    try:
+        agent = os.environ.get("GEN_AGENT_SERVER_AGENT")
+        hook_url = os.environ.get("GEN_AGENT_SERVER_URL")
+        hook_token_file = os.environ.get("GEN_AGENT_SERVER_TOKEN_FILE")
+        if not (agent and hook_url and hook_token_file):
+            raise HookError("hook environment is not set")
+        try:
+            event = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+        except (ValueError, RecursionError, UnicodeDecodeError):
+            raise HookError("invalid hook event on stdin")
+        if not isinstance(event, dict):
+            raise HookError("invalid hook event on stdin")
+        event = {k: event[k] for k in HOOK_FIELDS if isinstance(event.get(k), str)}
+        try:
+            with open(os.path.expanduser(hook_token_file)) as f:
+                token = f.read().strip()
+        except OSError:
+            raise HookError("cannot read the token file")
+        payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "hook_event", "arguments": {"agent": agent, "event": event}}}
+        hook_headers = dict(headers, authorization="Bearer " + token)
+        req = urllib.request.Request(hook_url, json.dumps(payload).encode(), hook_headers)
+        try:
+            with urllib.request.urlopen(req, timeout=HOOK_TIMEOUT) as r:
+                raw = r.read().decode()
+        except (OSError, http.client.HTTPException):
+            raise HookError("server request failed")
+        try:
+            if raw.startswith("event:") or raw.startswith("data:"):
+                raw = [l[5:].strip() for l in raw.splitlines() if l.startswith("data:")][-1]
+            result = json.loads(raw)["result"]
+        except (ValueError, KeyError, IndexError, TypeError, RecursionError):
+            raise HookError("invalid server reply")
+        if not isinstance(result, dict) or result.get("isError"):
+            raise HookError("hook_event failed")
+        content = result.get("structuredContent")
+        output = content.get("output") if isinstance(content, dict) else None
+        replies.put(output if isinstance(output, dict) else None)
+    except HookError as exc:
+        replies.put(exc)
+    except Exception:
+        replies.put(HookError("hook failed"))
+
+
+def hook():
+    """Provider hook entry point. Always exits 0: hooks fail open and never block the agent."""
+    replies = queue.Queue()
+    threading.Thread(target=hook_call, args=(replies,), daemon=True).start()
+    try:
+        reply = replies.get(timeout=HOOK_TIMEOUT)
+    except queue.Empty:
+        reply = HookError("timed out")
+    except KeyboardInterrupt:
+        reply = HookError("interrupted")
+    try:
+        if isinstance(reply, HookError):
+            print("gas hook: " + str(reply), file=sys.stderr)
+        elif reply is not None:
+            print(json.dumps(reply, separators=(",", ":")), flush=True)
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
 if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
     print(__doc__); sys.exit(0)
+if sys.argv[1] == "hook":
+    # Exit without flushing a broken stdout or waiting on the request thread.
+    code = hook()
+    try:
+        sys.stdout.flush()
+    except OSError:
+        pass
+    os._exit(code)
 if sys.argv[1] == "watch":
     sys.exit(watch(sys.argv[2:]))
 load_token()

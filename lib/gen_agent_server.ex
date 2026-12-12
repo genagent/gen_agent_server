@@ -53,6 +53,12 @@ defmodule GenAgentServer do
     * `:max_concurrent_per_backend` — e.g. `%{"codex" => 2}`.
     * `:max_agents` (32 persistent), `:max_ephemeral` (256 `run` agents),
       `:job_ttl_ms` (1h), `:max_jobs` (1000 retained), `:max_pending` (1000 queued).
+    * `:hooks` — experimental provider hooks for agents with the server
+      option `"hooks" => true` (Claude only): `url:` this server's MCP URL and
+      `token_file:` the runner token file the hook authenticates with (both
+      required for such agents), `command:` the hook command (default the
+      absolute path of `bin/gas` plus `hook`). `mix gen_agent_server.serve
+      --http --runner-token-file PATH` sets the first two.
   """
 
   use Supervisor
@@ -80,7 +86,10 @@ defmodule GenAgentServer do
 
     children = [
       {GenAgentServer.Usage, name: usage_server(name)},
-      {GenAgentServer.Manager, Keyword.put(opts, :name, manager)},
+      # Before the manager, which enables hooks agents in it as they launch.
+      {GenAgentServer.Hooks, name: hooks_server(name)},
+      {GenAgentServer.Manager,
+       opts |> Keyword.put(:name, manager) |> Keyword.put(:hooks_server, hooks_server(name))},
       {GenAgentServer.Jobs,
        Keyword.merge(
          Keyword.take(opts, [
@@ -194,6 +203,42 @@ defmodule GenAgentServer do
     case GenServer.call(manager(opts), msg) do
       nil -> {:error, {:unknown_agent, name}}
       pid -> GenAgent.Client.notify(pid, event)
+    end
+  end
+
+  @doc """
+  Experimental. Queue `text` for an agent with hooks enabled; it reaches the
+  model at the agent's next tool call or next prompt. Options: `:from` (a
+  self-asserted sender label, default `"unknown"`), `:actor` (`:runner`
+  limits this to agents runners may reach). Returns `{:ok, pending}`.
+  """
+  def message(name, text, opts \\ []) do
+    role = if opts[:actor] == :runner, do: :runner, else: :admin
+
+    case GenAgentServer.Hooks.message(hooks_server(opts), name, text, opts[:from], role) do
+      {:error, :not_enabled} -> not_enabled(name, role, opts)
+      other -> other
+    end
+  end
+
+  @doc false
+  # Called by `bin/gas hook` through the hook_event tool. Returns
+  # `{:ok, output | nil}`: output is the hook's JSON reply, if any.
+  def hook_event(name, event, opts \\ []) do
+    role = if opts[:actor] == :runner, do: :runner, else: :admin
+
+    case GenAgentServer.Hooks.event(hooks_server(opts), name, event, role) do
+      {:error, :not_enabled} -> not_enabled(name, role, opts)
+      other -> other
+    end
+  end
+
+  # An agent the caller may see but without hooks gets a pointer to submit and
+  # notify; anything else is unknown (a runner learns nothing more).
+  defp not_enabled(name, role, opts) do
+    case get_agent(name, server: instance(opts), role: role) do
+      {:ok, _} -> {:error, {:hooks_not_enabled, name}}
+      _ -> {:error, {:unknown_agent, name}}
     end
   end
 
@@ -409,6 +454,7 @@ defmodule GenAgentServer do
   defp manager(opts), do: Module.concat(instance(opts), Manager)
   defp jobs(opts), do: Module.concat(instance(opts), Jobs)
   defp usage_server(opts), do: Module.concat(instance(opts), Usage)
+  defp hooks_server(opts), do: Module.concat(instance(opts), Hooks)
 
   defp stringify(%{} = map) when not is_struct(map),
     do: Map.new(map, fn {k, v} -> {to_string(k), stringify(v)} end)

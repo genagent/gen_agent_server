@@ -39,6 +39,10 @@ defmodule GenAgentServer.Manager do
       backends: backends,
       base: Keyword.get(opts, :base, %{}),
       scrub_env: Keyword.get(opts, :scrub_env, []),
+      # Provider hook wiring (url, token_file, command) and the process that
+      # holds hooks agents' inboxes; see GenAgentServer.Hooks.
+      hooks: Map.new(Keyword.get(opts, :hooks, [])),
+      hooks_server: Keyword.get(opts, :hooks_server),
       max_agents: Keyword.get(opts, :max_agents, 32),
       max_ephemeral: Keyword.get(opts, :max_ephemeral, 256),
       personas: Map.merge(Keyword.get(opts, :personas, %{}), saved["personas"] || %{}),
@@ -256,7 +260,7 @@ defmodule GenAgentServer.Manager do
       new = Map.put_new(new, "session_backend", old_backend)
       new = if changes["reset_session"] == true, do: %{new | "session_id" => nil}, else: new
 
-      case resolve_opts(s, new) do
+      case resolve_opts(s, new, n) do
         {:ok, _} ->
           old_launch = s.launches[n]
           stopped = halt(n, s)
@@ -312,6 +316,7 @@ defmodule GenAgentServer.Manager do
     if known?(s, n) do
       persistent? = Map.has_key?(s.agents, n)
       s = halt(n, s)
+      disable_hooks(s, n)
 
       s = %{
         s
@@ -428,6 +433,7 @@ defmodule GenAgentServer.Manager do
   def handle_call({:agent_dispose, n, inc}, _f, s) do
     if Map.has_key?(s.ephemeral, n) and s.incarnations[n] == inc do
       s = halt(n, s)
+      disable_hooks(s, n)
 
       s = %{
         s
@@ -694,29 +700,68 @@ defmodule GenAgentServer.Manager do
     Persona.resolve(s.base, persona, spec)
   end
 
-  defp resolve_opts(s, spec) do
+  # Checked before an update halts the running agent.
+  defp resolve_opts(s, spec, n) do
     with {:ok, persona} <- Persona.effective(s.personas, spec["persona"]),
-         do: validate(s, persona, spec)
+         {:ok, {_, _, _, _, hooks?}} = ok <- validate(s, persona, spec, n),
+         :ok <- hooks_access(hooks?, spec),
+         do: ok
   end
 
-  # Runner options configure the GenAgent process, not the backend, and are
-  # split off before the backend sees the rest.
-  @runner_keys ["watchdog_ms"]
+  # Server options are split off before the backend sees the rest:
+  # `watchdog_ms` configures the GenAgent process, `hooks` makes the server
+  # add provider hook settings and env (see GenAgentServer.Hooks).
+  @runner_keys ["watchdog_ms", "hooks"]
 
-  defp validate(s, persona, agent) do
+  # `name` is the agent being launched; nil when validating a persona, which
+  # checks the hook wiring without producing it.
+  defp validate(s, persona, agent, name \\ nil) do
     {backend, options} = Persona.resolve(s.base, persona, agent)
     {runner, options} = Map.split(options, @runner_keys)
+    {hooks, runner} = Map.pop(runner, "hooks")
 
     case Map.fetch(s.backends, backend) do
       {:ok, spec} ->
         with {:ok, runner} <- runner_opts(runner),
+             {:ok, hooks?} <- hooks_flag(hooks),
+             {:ok, options} <- with_hooks(s, hooks?, spec, backend, options, name),
              {:ok, opts} <- Backends.validate(spec, options, s.scrub_env),
-             do: {:ok, {backend, spec.module, opts, runner}}
+             do: {:ok, {backend, spec.module, opts, runner, hooks?}}
 
       :error ->
         {:error, {:unknown_backend, backend, Map.keys(s.backends)}}
     end
   end
+
+  defp hooks_flag(v) when is_boolean(v), do: {:ok, v}
+  defp hooks_flag(nil), do: {:ok, false}
+  defp hooks_flag(v), do: {:error, {:invalid_option, "hooks", v}}
+
+  defp with_hooks(_s, false, _spec, _backend, options, _name), do: {:ok, options}
+
+  defp with_hooks(s, true, spec, backend, options, name),
+    do: GenAgentServer.Hooks.wire(spec, backend, options, s.hooks, name)
+
+  # The hook calls back with the runner token, so it can reach only agents
+  # runners may reach.
+  defp hooks_access(true, spec) do
+    if runner_access?(spec), do: :ok, else: {:error, :hooks_require_runner_access}
+  end
+
+  defp hooks_access(false, _spec), do: :ok
+
+  defp enable_hooks(%{hooks_server: nil}, _n, _hooks?, _spec), do: :ok
+
+  defp enable_hooks(s, n, true, spec),
+    do: GenAgentServer.Hooks.enable(s.hooks_server, n, runner_access?(spec))
+
+  defp enable_hooks(s, n, false, _spec), do: disable_hooks(s, n)
+
+  defp disable_hooks(%{hooks_server: nil}, _n), do: :ok
+  defp disable_hooks(s, n), do: GenAgentServer.Hooks.disable(s.hooks_server, n)
+
+  defp hooks_counters(%{hooks_server: nil}, _n), do: nil
+  defp hooks_counters(s, n), do: GenAgentServer.Hooks.counters(s.hooks_server, n)
 
   defp runner_opts(runner) do
     Enum.reduce_while(runner, {:ok, []}, fn
@@ -876,7 +921,7 @@ defmodule GenAgentServer.Manager do
   # Returns the spec as launched, which the caller must store and save: its
   # session id is cleared when the stored one was invalid or unusable.
   defp launch(n, spec, s) do
-    with {:ok, {backend, mod, opts, runner}} <- resolve_opts(s, spec) do
+    with {:ok, {backend, mod, opts, runner, hooks?}} <- resolve_opts(s, spec, n) do
       spec = spec |> bind_session(backend) |> clean_session(n)
       # Unique per launch: session reports from a superseded launch are ignored.
       launch_ref = random_id(8)
@@ -896,6 +941,7 @@ defmodule GenAgentServer.Manager do
       case start_resumed(n, agent_opts, spec["session_id"]) do
         {:ok, pid, started_with} ->
           mon = Process.monitor(pid)
+          enable_hooks(s, n, hooks?, spec)
 
           {:ok,
            %{
@@ -1011,12 +1057,19 @@ defmodule GenAgentServer.Manager do
     schema_spec =
       Enum.uniq([s.backends[Map.get(s.active_backends, n)], s.backends[backend]])
 
-    Map.merge(summary(s, n, spec), %{
-      "options" => Backends.redact_options(schema_spec, spec["options"], role),
-      "backend" => backend,
-      "effective_options" => Backends.redact_options(schema_spec, options, role),
-      "session_id" => spec["session_id"]
-    })
+    description =
+      Map.merge(summary(s, n, spec), %{
+        "options" => Backends.redact_options(schema_spec, spec["options"], role),
+        "backend" => backend,
+        "effective_options" => Backends.redact_options(schema_spec, options, role),
+        "session_id" => spec["session_id"]
+      })
+
+    # Content-free hook counters, for agents launched with hooks enabled.
+    case hooks_counters(s, n) do
+      nil -> description
+      counters -> Map.put(description, "hooks", counters)
+    end
   end
 
   defp summary(s, n, spec) do

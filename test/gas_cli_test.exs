@@ -169,6 +169,49 @@ defmodule GasCliTest do
     refute out =~ "secret-content"
   end
 
+  test "hook sends only the event and tool name, and always exits 0", %{tmp_dir: dir, url: url} do
+    token = write!(dir, "runner-token", "TOKEN-VALUE\n")
+
+    event =
+      write!(
+        dir,
+        "event.json",
+        JSON.encode!(%{
+          "hook_event_name" => "PostToolUse",
+          "tool_name" => "Bash",
+          "tool_input" => %{"command" => "secret-content"}
+        })
+      )
+
+    hook = fn env, stdin ->
+      System.cmd("sh", ["-c", ~s(python3 -I "$0" hook 2>&1 < "$GAS_IN"), @gas],
+        env: [{"GAS_IN", stdin} | env]
+      )
+    end
+
+    env = [
+      {"GEN_AGENT_SERVER_AGENT", "w"},
+      {"GEN_AGENT_SERVER_URL", url},
+      {"GEN_AGENT_SERVER_TOKEN_FILE", token}
+    ]
+
+    # The fake server replies without output: nothing is printed.
+    assert {"", 0} = hook.(env, event)
+
+    assert sent_args() == %{
+             "agent" => "w",
+             "event" => %{"hook_event_name" => "PostToolUse", "tool_name" => "Bash"}
+           }
+
+    # No hook environment: one line on stderr (merged here), still exit 0.
+    assert {"gas hook: hook environment is not set\n", 0} =
+             hook.([{"GEN_AGENT_SERVER_AGENT", nil}], event)
+
+    {out, 0} = hook.(env, write!(dir, "bad.json", "secret-content"))
+    assert out == "gas hook: invalid hook event on stdin\n"
+    refute_receive {:request, _}, 200
+  end
+
   test "help documents the options", %{url: url} do
     {out, 0} = gas(["--help"], url)
     assert out =~ "--file KEY=PATH"
