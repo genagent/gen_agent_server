@@ -3,6 +3,8 @@
 
   gas <tool> [ARGS] [--file KEY=PATH]...
   gas tools                             list tools
+  gas watch JOB_ID [JOB_ID ...] [--interval SECONDS] [--timeout SECONDS]
+                                        follow job summaries (see gas watch --help)
 
 ARGS (optional JSON object), one of:
   '{"json": "args"}'   inline JSON, e.g. gas run '{"prompt": "hi", "persona": "reader"}'
@@ -19,17 +21,28 @@ All forms must be a JSON object.
 
 Env: GEN_AGENT_SERVER_URL (default http://127.0.0.1:4790/mcp),
      GEN_AGENT_SERVER_TOKEN_FILE (default ~/.config/gen_agent_server/token).
-Prints the tool's structured result as JSON; exits 1 on a tool error.
+Generic tool calls print the structured result as JSON and exit 1 on a tool error.
 """
-import argparse, json, os, sys, urllib.request
+import argparse
+import http.client
+import json
+import os
+import queue
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
 
 url = os.environ.get("GEN_AGENT_SERVER_URL", "http://127.0.0.1:4790/mcp")
 token_file = os.path.expanduser(os.environ.get("GEN_AGENT_SERVER_TOKEN_FILE", "~/.config/gen_agent_server/token"))
 headers = {"content-type": "application/json", "accept": "application/json, text/event-stream",
            "mcp-protocol-version": "2025-06-18"}
-if os.path.exists(token_file):
-    with open(token_file) as f:
-        headers["authorization"] = "Bearer " + f.read().strip()
+
+def load_token():
+    if os.path.exists(token_file):
+        with open(token_file) as f:
+            headers["authorization"] = "Bearer " + f.read().strip()
 
 def die(msg):
     print("gas: " + msg, file=sys.stderr)
@@ -102,7 +115,7 @@ def parse_args(argv):
         args[key] = read_text(path)
     return args
 
-def rpc(method, params, id=1):
+def rpc(method, params, id=1, timeout=700):
     payload = {"jsonrpc": "2.0", "id": id, "method": method, "params": params}
     try:
         # Python's decoder accepts NaN, Infinity and overflowing exponents.
@@ -110,14 +123,150 @@ def rpc(method, params, id=1):
     except (ValueError, RecursionError):
         die("cannot encode arguments as JSON: check number range and nesting")
     req = urllib.request.Request(url, body, headers)
-    with urllib.request.urlopen(req, timeout=700) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         raw = r.read().decode()
     if raw.startswith("event:") or raw.startswith("data:"):
         raw = [l[5:].strip() for l in raw.splitlines() if l.startswith("data:")][-1]
     return json.loads(raw)
 
+
+TERMINAL = ("completed", "failed", "cancelled", "interrupted")
+
+
+class WatchParser(argparse.ArgumentParser):
+    def error(self, message):
+        die("invalid watch arguments (see gas watch --help)")
+
+
+class WatchError(Exception):
+    pass
+
+
+class UnknownJob(WatchError):
+    pass
+
+
+def job_summary(job_id, timeout):
+    response = rpc("tools/call", {
+        "name": "job_get",
+        "arguments": {"job_id": job_id, "view": "summary"},
+    }, timeout=timeout)
+    if "error" in response:
+        raise WatchError("job_get RPC failed")
+    result = response["result"]
+    if result.get("isError"):
+        for item in result.get("content", []):
+            if item.get("type") == "text" and item["text"].startswith("unknown_job:"):
+                raise UnknownJob("job is unknown or expired")
+        raise WatchError("job_get failed")
+
+    job = result["structuredContent"]["job"]
+    status = job["status"]
+    if job["id"] != job_id or status not in ("queued", "running") + TERMINAL:
+        raise WatchError("invalid job summary")
+    snapshot = {"id": job_id, "status": status}
+    progress = job.get("progress")
+    if isinstance(progress, dict):
+        for key in ("events", "tool_calls"):
+            if type(progress.get(key)) is int:
+                snapshot[key] = progress[key]
+    return snapshot
+
+
+def fetch_summaries(requests, replies):
+    # Only the caller writes output. A DNS lookup or trickling HTTP reply
+    # can outlive a socket timeout, so the caller also bounds its own wait.
+    for request in iter(requests.get, None):
+        try:
+            replies.put(job_summary(*request))
+        except Exception as exc:
+            replies.put(exc)
+
+
+def watch(argv):
+    parser = WatchParser(
+        prog="gas watch", allow_abbrev=False,
+        description="Poll up to 20 job IDs with read-only job_get summaries. "
+                    "Print one JSON line on the first observation and each status or "
+                    "counter change. Lines contain id, status, and any integer events "
+                    "and tool_calls counts.",
+        epilog="Exit 0 when all jobs are terminal, 1 on watch errors, "
+               "2 on invalid arguments, 124 on timeout, or 130 on Ctrl-C.",
+    )
+    parser.add_argument("job_ids", metavar="JOB_ID", nargs="+")
+    parser.add_argument("--interval", type=float, default=1.0, metavar="SECONDS",
+                        help="delay between polling rounds, 0.1 to 60 seconds (default 1)")
+    parser.add_argument("--timeout", type=float, default=600.0, metavar="SECONDS",
+                        help="total watch time, above 0 through 86400 seconds (default 600)")
+    args = parser.parse_intermixed_args(argv)
+    if len(args.job_ids) > 20 or any(not job_id.strip() for job_id in args.job_ids):
+        die("watch requires 1 to 20 nonblank job IDs")
+    if not 0.1 <= args.interval <= 60 or not 0 < args.timeout <= 86400:
+        die("watch requires an interval of 0.1 to 60 and a timeout above 0 through 86400")
+
+    pending = dict.fromkeys(args.job_ids)
+    requests, replies = queue.Queue(), queue.Queue()
+    expired = False
+    deadline = time.monotonic() + args.timeout
+    try:
+        load_token()
+        threading.Thread(target=fetch_summaries, args=(requests, replies), daemon=True).start()
+        while pending:
+            for job_id, previous in list(pending.items()):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                requests.put((job_id, remaining))
+                snapshot = replies.get(timeout=remaining)
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                if isinstance(snapshot, UnknownJob):
+                    position = args.job_ids.index(job_id) + 1
+                    print(f"gas: job is unknown or expired (argument {position})", file=sys.stderr)
+                    del pending[job_id]
+                    expired = True
+                    continue
+                if isinstance(snapshot, Exception):
+                    raise snapshot
+                if snapshot != previous:
+                    print(json.dumps(snapshot, separators=(",", ":")), flush=True)
+                if snapshot["status"] in TERMINAL:
+                    del pending[job_id]
+                else:
+                    pending[job_id] = snapshot
+            if pending:
+                time.sleep(max(0, min(args.interval, deadline - time.monotonic())))
+    except KeyboardInterrupt:
+        print("gas: watch interrupted", file=sys.stderr)
+        return 130
+    except (TimeoutError, queue.Empty):
+        print("gas: watch timed out", file=sys.stderr)
+        return 124
+    except BrokenPipeError:
+        # Do not retry a failed stdout flush at interpreter shutdown.
+        sys.stdout = None
+        return 1
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            print("gas: watch timed out", file=sys.stderr)
+            return 124
+        print("gas: watch HTTP request failed", file=sys.stderr)
+        return 1
+    except (WatchError, OSError, http.client.HTTPException, ValueError, RecursionError,
+            AttributeError, IndexError, KeyError, TypeError) as exc:
+        message = str(exc) if isinstance(exc, WatchError) else "watch request or reply failed"
+        print("gas: " + message, file=sys.stderr)
+        return 1
+    finally:
+        requests.put(None)
+    return 1 if expired else 0
+
+
 if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
     print(__doc__); sys.exit(0)
+if sys.argv[1] == "watch":
+    sys.exit(watch(sys.argv[2:]))
+load_token()
 if sys.argv[1] == "tools":
     if len(sys.argv) != 2:
         die("tools takes no arguments")

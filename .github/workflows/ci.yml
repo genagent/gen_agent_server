@@ -38,3 +38,5 @@ jobs:
       - run: mix format --check-formatted
       - run: mix compile --warnings-as-errors
       - run: mix test
+      - name: Test the job watcher against loopback HTTP
+        run: python3 -I test/gas_watch_test.py
