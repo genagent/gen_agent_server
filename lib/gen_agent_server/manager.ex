@@ -61,9 +61,10 @@ defmodule GenAgentServer.Manager do
       # A fresh id per agent definition: kept across crash restarts and
       # updates, new when a name is stopped and created again.
       incarnations: Map.take(saved["agent_incarnations"] || %{}, Map.keys(definitions)),
+      # Also kept for tasks, which are bound to the agent they created.
       retain_incarnations:
         match?({mod, _} when mod != GenAgentServer.JobStore.Memory, opts[:job_store]) or
-          Map.has_key?(saved, "agent_incarnations"),
+          opts[:task_store] != nil or Map.has_key?(saved, "agent_incarnations"),
       # Bumped by every successful agent_update, which replaces the running
       # agent. Queued runner jobs are bound to the revision they were admitted
       # under.
@@ -190,21 +191,23 @@ defmodule GenAgentServer.Manager do
   def handle_call({:agent_start, n, attrs}, _f, s) do
     ephemeral? = attrs["ephemeral"] == true
     n = if ephemeral? and is_nil(n), do: "run-" <> random_id(4), else: n
+    # A task chooses its agent's incarnation, so that it can record it first.
+    task = attrs["incarnation"]
 
     with :ok <- valid_flag(attrs),
          :ok <- no_placeholders(attrs["options"]),
          {:ok, spec} <-
            normalize_spec(
              n,
-             Map.put(
-               Map.take(attrs, ["persona", "backend", "options"]),
-               "runner_access",
-               attrs["runner_access"] == true
-             )
+             attrs
+             |> Map.take(["persona", "backend", "options"])
+             |> Map.put("runner_access", attrs["runner_access"] == true)
+             |> Map.merge(if task, do: %{"task" => true}, else: %{})
            ),
          :ok <- if(known?(s, n), do: {:error, {:already_exists, n}}, else: :ok),
          :ok <- capacity(s, ephemeral?),
-         {:ok, s, spec} <- launch(n, spec, put_in(s.incarnations[n], random_id(6))) do
+         {:ok, s, spec} <-
+           launch(n, spec, put_in(s.incarnations[n], task || random_id(6))) do
       s = if ephemeral?, do: put_in(s.ephemeral[n], spec), else: put_in(s.agents[n], spec)
       reply = if ephemeral?, do: {:ok, n}, else: save(s, {:ok, n})
       {:reply, reply, notify(s, n)}
@@ -313,6 +316,26 @@ defmodule GenAgentServer.Manager do
     else
       e -> {:reply, e, s}
     end
+  end
+
+  # Stops `n` only while it is still the incarnation the caller knows.
+  def handle_call({:agent_stop, n, inc}, f, s) do
+    if s.incarnations[n] == inc,
+      do: handle_call({:agent_stop, n}, f, s),
+      else: {:reply, {:error, {:unknown_agent, n}}, s}
+  end
+
+  def handle_call({:incarnation, n}, _f, s), do: {:reply, s.incarnations[n], s}
+
+  # The agents a runner may reach now, each with its incarnation.
+  def handle_call(:runner_incarnations, _f, s) do
+    quarantined = for {n, entry} <- s.quarantined, do: {n, entry.definition}
+    specs = Enum.concat([s.agents, s.ephemeral, quarantined])
+
+    reachable =
+      for {n, spec} <- specs, runner_access?(spec), into: %{}, do: {n, s.incarnations[n]}
+
+    {:reply, reachable, s}
   end
 
   def handle_call({:agent_stop, n}, _f, s) when is_map_key(s.quarantined, n) do
@@ -869,6 +892,7 @@ defmodule GenAgentServer.Manager do
       incarnation: s.incarnations[n],
       revision: Map.get(s.revisions, n, 0),
       runner_access: runner_access?(spec),
+      task: spec["task"] == true,
       seq: s.seq
     }
   end

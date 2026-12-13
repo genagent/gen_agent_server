@@ -13,7 +13,8 @@ defmodule GenAgentServer.Usage do
   def start_link(opts),
     do: GenServer.start_link(__MODULE__, :ok, name: Keyword.fetch!(opts, :name))
 
-  def record(server, job), do: GenServer.call(server, {:record, job})
+  # `task` is the incarnation of a task agent, nil for any other agent.
+  def record(server, job, task), do: GenServer.call(server, {:record, job, task})
 
   def snapshot(server, opts), do: GenServer.call(server, {:snapshot, opts})
 
@@ -21,9 +22,9 @@ defmodule GenAgentServer.Usage do
   def init(:ok), do: {:ok, :ets.new(__MODULE__, [:set, :private])}
 
   @impl true
-  def handle_call({:record, job}, _from, table) do
+  def handle_call({:record, job, task}, _from, table) do
     agent = unless job["ephemeral"], do: job["agent"]
-    key = {agent, job["persona"], job["backend"]}
+    key = {agent, job["persona"], job["backend"], task}
     usage = job["usage"] || %{}
 
     counts =
@@ -45,13 +46,14 @@ defmodule GenAgentServer.Usage do
   end
 
   def handle_call({:snapshot, opts}, _from, table) do
-    pattern = {opts[:agent] || :_, opts[:persona] || :_, opts[:backend] || :_}
+    pattern = {opts[:agent] || :_, opts[:persona] || :_, opts[:backend] || :_, :_}
 
     totals =
       :ets.match_object(table, {pattern, :_})
+      |> Enum.filter(&shown?(&1, opts[:reachable]))
       |> Enum.reduce(
         %{"agents" => %{}, "personas" => %{}, "backends" => %{}, "total" => @empty},
-        fn {{agent, persona, backend}, counts}, acc ->
+        fn {{agent, persona, backend, _task}, counts}, acc ->
           acc
           |> update_group("agents", agent, counts)
           |> update_group("personas", persona, counts)
@@ -62,6 +64,11 @@ defmodule GenAgentServer.Usage do
 
     {:reply, totals, table}
   end
+
+  # `reachable` is given for runners only.
+  defp shown?(_row, nil), do: true
+  defp shown?({{_, _, _, nil}, _}, _reachable), do: true
+  defp shown?({{agent, _, _, task}, _}, reachable), do: reachable[agent] == task
 
   defp update_group(acc, _group, nil, _counts), do: acc
 

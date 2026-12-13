@@ -93,6 +93,7 @@ defmodule GenAgentServer.Jobs do
       revision: record["revision"],
       incarnation: record["incarnation"],
       target_ephemeral: record["target_ephemeral"],
+      task: record["task"] == true,
       last_event: nil,
       submitted: nil,
       dispatched: nil
@@ -142,8 +143,10 @@ defmodule GenAgentServer.Jobs do
       is_nil(target) and is_nil(looked_up) ->
         {:reply, {:error, :lookup_needed}, s}
 
-      # Gone, or replaced by another agent of the same name since the lookup.
-      is_nil(target) or (looked_up && looked_up.incarnation != target.incarnation) ->
+      # Gone, or replaced by another agent of the same name since the lookup
+      # or since the caller learned which agent it means.
+      is_nil(target) or replaced?(looked_up, target) or
+          meta[:incarnation] not in [nil, target.incarnation] ->
         {:reply, {:error, {:unknown_agent, agent}}, s}
 
       # Runner access is checked here, against the target this operation acts
@@ -188,6 +191,7 @@ defmodule GenAgentServer.Jobs do
           prompt: prompt,
           incarnation: target.incarnation,
           target_ephemeral: target.ephemeral,
+          task: target[:task] == true,
           revision: target[:revision],
           ref: nil,
           pid: nil,
@@ -263,13 +267,14 @@ defmodule GenAgentServer.Jobs do
   # the current target; anything else looks like an unknown job.
   def handle_call({:cancel, id, :runner}, from, s) do
     case :ets.lookup(s.table, id) do
-      [{_, %{"agent" => agent, "status" => st}, _}] ->
+      [{_, %{"agent" => agent, "status" => st}, priv}] ->
         # A live agent the runner cannot reach hides its jobs, finished or not.
-        # An agent that is gone (a finished run) has nothing left to protect.
+        # An agent that is gone (a finished run) has nothing left to protect,
+        # but a task's jobs are only as visible as the task.
         reachable? =
           case s.targets[agent] do
-            nil -> st in @terminal
-            target -> target.runner_access == true
+            nil -> st in @terminal and not priv.task
+            target -> target.runner_access == true and same_task_agent?(priv, target)
           end
 
         if reachable?,
@@ -604,7 +609,7 @@ defmodule GenAgentServer.Jobs do
 
     if priv.mon, do: Process.demonitor(priv.mon, [:flush])
     # Before the waiters, so a caller that saw the job end finds its task moved.
-    notify_tasks(s, job)
+    notify_tasks(s, job, priv)
     {waiters, rest} = Map.pop(s.waiters, id, [])
 
     Enum.each(waiters, fn {from, timer} ->
@@ -632,17 +637,27 @@ defmodule GenAgentServer.Jobs do
     }
   end
 
-  # Like the job store, not told about the failures a VM shutdown produces.
-  defp notify_tasks(%{tasks: nil}, _job), do: :ok
+  # The outcome travels with the notification: the job may be evicted before
+  # the task process reads it. Like the job store, not told about the failures
+  # a VM shutdown produces.
+  defp notify_tasks(%{tasks: nil}, _job, _priv), do: :ok
 
-  defp notify_tasks(s, %{"id" => id, "status" => status}) do
+  defp notify_tasks(s, %{"status" => status} = job, priv) do
     pid = Process.whereis(s.tasks)
 
     if pid && (status == "completed" or not s.vm_stopping?.()),
-      do: send(pid, {:task_job_finished, id})
+      do: send(pid, {:task_job_finished, job, priv.error_code})
 
     :ok
   end
+
+  defp replaced?(nil, _target), do: false
+  defp replaced?(looked_up, target), do: looked_up.incarnation != target.incarnation
+
+  defp same_task_agent?(%{task: true} = priv, target),
+    do: priv.incarnation == target.incarnation
+
+  defp same_task_agent?(_priv, _target), do: true
 
   # Walk the queue in FIFO order, dispatching every job whose agent is free
   # and whose backend and the global limit have room. Jobs that cannot go yet
@@ -819,7 +834,7 @@ defmodule GenAgentServer.Jobs do
     # for both active and pending work. Leave those records unsettled.
     unless s.writer && status != "completed" && s.vm_stopping?.() do
       Writer.put(s.writer, job, priv)
-      :ok = Usage.record(s.usage, job)
+      :ok = Usage.record(s.usage, job, if(priv.task, do: priv.incarnation))
     end
 
     :ets.insert(s.table, {id, job, priv})

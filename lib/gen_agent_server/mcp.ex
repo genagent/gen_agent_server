@@ -547,6 +547,7 @@ if Code.ensure_loaded?(Snodo.Server) do
 
               :full ->
                 opts
+                |> Keyword.put(:actor, GenAgentServer.MCP.Helpers.actor(ctx))
                 |> GenAgentServer.list_jobs()
                 |> Enum.map(&GenAgentServer.MCP.Helpers.list_entry(&1, ctx))
             end
@@ -614,9 +615,10 @@ if Code.ensure_loaded?(Snodo.Server) do
       argument("backend", :string)
 
       @impl true
-      def call(args, _ctx) do
+      def call(args, ctx) do
         {:ok,
          GenAgentServer.usage(
+           actor: GenAgentServer.MCP.Helpers.actor(ctx),
            agent: args["agent"],
            persona: args["persona"],
            backend: args["backend"],
@@ -994,10 +996,21 @@ if Code.ensure_loaded?(Snodo.Server) do
     def wait_job({:ok, id}, seconds, inst, ctx, view) do
       seconds = seconds |> max(0) |> min(600)
 
+      hidden = {:error, {:unknown_job, id}}
+
+      hidden? = fn ->
+        runner?(ctx) and GenAgentServer.job_hidden_from_runners?(id, server: inst)
+      end
+
       result =
-        if seconds > 0,
-          do: GenAgentServer.await(id, seconds * 1000, server: inst),
-          else: GenAgentServer.get_job(id, server: inst)
+        cond do
+          hidden?.() -> hidden
+          seconds > 0 -> GenAgentServer.await(id, seconds * 1000, server: inst)
+          true -> GenAgentServer.get_job(id, server: inst)
+        end
+
+      # Access can be revoked while waiting.
+      result = if hidden?.(), do: hidden, else: result
 
       reply(
         result,

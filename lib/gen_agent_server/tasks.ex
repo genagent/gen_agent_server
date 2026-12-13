@@ -3,11 +3,19 @@ defmodule GenAgentServer.Tasks do
   # Task records beside jobs (experimental). The only writer of the task store,
   # so every change is serialized and each record is saved with its events.
   #
-  # A task's latest job drives it: Jobs sends {:task_job_finished, id} and the
-  # outcome is applied once ("settled_job"). It is also applied before any
-  # operation that reads or changes the task, so none acts on a stale state.
+  # A task's latest job drives it: Jobs sends the finished job and its outcome
+  # is applied once ("settled_job"). It is also applied before any operation
+  # that reads or changes the task, so none acts on a stale state, and before
+  # "job_id" is replaced, so none is lost.
   # A state the worker chose during a job (anything but "working") survives that
   # job completing; a job that does not complete always stops the task.
+  #
+  # A task belongs to the agent launch it created, its name and "incarnation":
+  # a later agent of the same name is not the task's agent.
+  #
+  # The record is saved before the agent is started. One found on boot with no
+  # job was cut short: it takes over the job accepted for it, if any, and is
+  # stopped as "start interrupted" otherwise. Nothing is started again.
   use GenServer
   require Logger
 
@@ -31,13 +39,43 @@ defmodule GenAgentServer.Tasks do
   @max_tags 16
   @snapshot_limit 200
 
-  @private ~w(report_job settled_job idempotency_hash)
+  @private ~w(report_job settled_job idempotency_hash incarnation)
   # Free text a runner does not get back, as with admin job results.
   @content ~w(last_report question options outputs idempotency_key close_note)
   @row ~w(id title state owner tags priority updated_at)
 
   def start_link(opts),
     do: GenServer.start_link(__MODULE__, opts, name: Keyword.fetch!(opts, :name))
+
+  # Runs in the caller: only plain data reaches this process, where an encoder
+  # or a `length/1` could not handle anything else.
+  def input(given) do
+    Enum.reduce_while(given, {:ok, %{}}, fn {key, value}, {:ok, acc} ->
+      if plain?(value) do
+        {:cont, {:ok, Map.put(acc, Atom.to_string(key), stringify(value))}}
+      else
+        message =
+          "#{key} must be plain data: UTF-8 strings, numbers, booleans, atoms, lists and maps"
+
+        {:halt, invalid(message)}
+      end
+    end)
+  end
+
+  defp plain?(value) when is_binary(value), do: String.valid?(value)
+  defp plain?(value) when is_atom(value) or is_number(value), do: true
+  defp plain?([]), do: true
+  defp plain?([head | tail]), do: is_list(tail) and plain?(head) and plain?(tail)
+  defp plain?(%_{}), do: false
+
+  defp plain?(%{} = map),
+    do: Enum.all?(map, fn {k, v} -> (is_atom(k) or is_binary(k)) and plain?(k) and plain?(v) end)
+
+  defp plain?(_), do: false
+
+  defp stringify(%{} = map), do: Map.new(map, fn {k, v} -> {to_string(k), stringify(v)} end)
+  defp stringify(list) when is_list(list), do: Enum.map(list, &stringify/1)
+  defp stringify(value), do: value
 
   @impl true
   def init(opts) do
@@ -59,9 +97,9 @@ defmodule GenAgentServer.Tasks do
   def terminate(_reason, s), do: s.mod.close(s.ref)
 
   @impl true
-  def handle_info({:task_job_finished, job_id}, s) do
-    with {:ok, tasks} <- s.mod.list(s.ref, %{job_id: job_id}) do
-      Enum.each(tasks, &settle(s, &1))
+  def handle_info({:task_job_finished, job, code}, s) do
+    with {:ok, tasks} <- s.mod.list(s.ref, %{job_id: job["id"]}) do
+      Enum.each(tasks, &settle(s, &1, {job, code}))
     end
 
     {:noreply, s}
@@ -76,7 +114,8 @@ defmodule GenAgentServer.Tasks do
     reply =
       with {:ok, task} <- fetch(s, id, role),
            {:ok, events} <- s.mod.events(s.ref, id, 10) do
-        {:ok, Map.merge(public(task, role), %{"job" => job_summary(s, task), "events" => events})}
+        extra = %{"job" => job_summary(s, task, role), "events" => events}
+        {:ok, Map.merge(public(s, task, role), extra)}
       end
 
     {:reply, reply, s}
@@ -90,7 +129,7 @@ defmodule GenAgentServer.Tasks do
            :ok <- open(task),
            {:ok, new} <- apply_update(s, task, attrs),
            {:ok, new} <- save(s, task, new) do
-        {:ok, public(new, role)}
+        {:ok, public(s, new, role)}
       end
 
     {:reply, reply, s}
@@ -114,7 +153,7 @@ defmodule GenAgentServer.Tasks do
          :ok <- parent(s, spec.fields["parent_id"]) do
       launch(s, spec)
     else
-      {:existing, task} -> {:ok, public(task, :admin)}
+      {:existing, task} -> {:ok, public(s, task, :admin)}
       error -> error
     end
   end
@@ -191,84 +230,104 @@ defmodule GenAgentServer.Tasks do
     with {:ok, _} <- fetch(s, id, :admin), do: :ok
   end
 
-  # The record is written after the prompt is accepted, so a refused start
-  # leaves nothing behind. Calls from the new worker queue behind this one.
+  # The record, with its idempotency key, is saved first, so that a repeat of a
+  # request cut short finds it. A refused start removes it again. Calls from
+  # the new worker queue behind this one.
   defp launch(s, spec) do
-    short = :crypto.strong_rand_bytes(6) |> Base.encode16(case: :lower)
-    id = "task_" <> short
-    agent = "task-" <> short
+    short = random_hex(6)
+    task = new_task(spec, "task_" <> short, "task-" <> short)
 
-    with :ok <- start_agent(s, agent, spec) do
-      case submit(s, agent, id, spec.prompt <> worker_note(id)) do
-        {:ok, job_id} ->
-          create(s, spec, id, agent, job_id)
-
-        error ->
-          GenAgentServer.stop_agent(agent, server: s.server)
-          error
+    with :ok <- write(s, task, []) do
+      case begin(s, task, spec) do
+        {:ok, job_id} -> accept(s, task, job_id)
+        error -> discard(s, task, error)
       end
     end
   end
+
+  defp new_task(spec, id, agent) do
+    at = now()
+
+    Map.merge(spec.fields, %{
+      "id" => id,
+      "state" => "not_started",
+      "agent" => agent,
+      "incarnation" => random_hex(6),
+      "job_id" => nil,
+      "last_report" => nil,
+      "question" => nil,
+      "options" => [],
+      "outputs" => [],
+      "created_at" => at,
+      "updated_at" => at,
+      "closed_at" => nil,
+      "outcome" => nil,
+      "close_note" => nil,
+      "report_job" => nil,
+      "settled_job" => nil
+    })
+  end
+
+  defp begin(s, task, spec) do
+    with :ok <- start_agent(s, task, spec),
+         do: submit(s, task, spec.prompt <> worker_note(task["id"]))
+  end
+
+  defp accept(s, task, job_id) do
+    new = %{task | "state" => "working", "job_id" => job_id, "updated_at" => now()}
+
+    case write(s, new, started_events(new)) do
+      :ok ->
+        {:ok, public(s, new, :admin)}
+
+      error ->
+        GenAgentServer.cancel(job_id, server: s.server)
+        discard(s, task, error)
+    end
+  end
+
+  defp discard(s, task, error) do
+    stop_agent(s, task)
+    with {:error, reason} <- s.mod.delete(s.ref, task["id"]), do: log_write_failure(reason)
+    error
+  end
+
+  defp started_events(task),
+    do: [created_event(task), event(task, "task.working", task["updated_at"])]
+
+  defp created_event(task),
+    do: event(%{task | "state" => "not_started"}, "task.created", task["created_at"])
 
   # The worker cannot report on a task whose id it does not know.
   defp worker_note(id),
     do:
       "\n\n[This work is task #{id}. Report questions, blockers and outputs with the task_update tool.]"
 
-  defp start_agent(s, agent, spec) do
+  defp start_agent(s, task, spec) do
     opts = [
       persona: spec.fields["persona"],
       options: spec.options,
       runner_access: spec.runner_access,
+      incarnation: task["incarnation"],
       server: s.server
     ]
 
-    case GenAgentServer.start_agent(agent, opts) do
+    case GenAgentServer.start_agent(task["agent"], opts) do
       {:ok, _} -> :ok
       {:ok, _, _warning} -> :ok
       error -> error
     end
   end
 
-  defp submit(s, agent, task_id, prompt),
-    do: GenAgentServer.submit(agent, prompt, label: task_id, server: s.server)
+  # Already gone is as good as stopped.
+  defp stop_agent(s, task) do
+    opts = [incarnation: task["incarnation"], server: s.server]
+    GenAgentServer.stop_agent(task["agent"], opts)
+  end
 
-  defp create(s, spec, id, agent, job_id) do
-    at = now()
-
-    task =
-      Map.merge(spec.fields, %{
-        "id" => id,
-        "state" => "working",
-        "agent" => agent,
-        "job_id" => job_id,
-        "last_report" => nil,
-        "question" => nil,
-        "options" => [],
-        "outputs" => [],
-        "created_at" => at,
-        "updated_at" => at,
-        "closed_at" => nil,
-        "outcome" => nil,
-        "close_note" => nil,
-        "report_job" => nil,
-        "settled_job" => nil
-      })
-
-    events = [
-      event(%{task | "state" => "not_started"}, "task.created", at),
-      event(task, "task.working", at)
-    ]
-
-    case s.mod.commit(s.ref, task, events) do
-      :ok ->
-        {:ok, public(task, :admin)}
-
-      {:error, reason} ->
-        GenAgentServer.cancel(job_id, server: s.server)
-        GenAgentServer.stop_agent(agent, server: s.server)
-        {:error, {:task_store_failed, reason}}
-    end
+  defp submit(s, task, prompt) do
+    opts = [label: task["id"], incarnation: task["incarnation"], server: s.server]
+    GenAgentServer.submit(task["agent"], prompt, opts)
   end
 
   # ---------------------------------------------------------------- update
@@ -360,10 +419,12 @@ defmodule GenAgentServer.Tasks do
   defp message(s, id, text, from) do
     with {:ok, text} <- prompt(text),
          {:ok, task} <- fetch(s, id, :admin),
-         :ok <- open(task) do
+         :ok <- open(task),
+         :ok <- own_agent(s, task) do
+      # The job can end at any time: settle again before "job_id" is replaced.
       if live?(s, task),
         do: deliver(s, task, text, from),
-        else: resume(s, task, text)
+        else: resume(s, settle(s, task), text)
     end
   end
 
@@ -374,7 +435,7 @@ defmodule GenAgentServer.Tasks do
   end
 
   defp resume(s, task, text) do
-    with {:ok, job_id} <- submit(s, task["agent"], task["id"], text) do
+    with {:ok, job_id} <- submit(s, task, text) do
       new = clear_question(%{task | "state" => "working", "job_id" => job_id})
 
       case save(s, task, new) do
@@ -401,7 +462,7 @@ defmodule GenAgentServer.Tasks do
 
       with {:ok, new} <- save(s, task, new) do
         if running?(s, task), do: cancel(s, task["job_id"])
-        {:ok, public(new, :admin)}
+        {:ok, public(s, new, :admin)}
       end
     end
   end
@@ -423,9 +484,8 @@ defmodule GenAgentServer.Tasks do
 
       with {:ok, new} <- save(s, task, new) do
         if running?(s, task), do: cancel(s, task["job_id"])
-        # Already gone is as good as stopped.
-        GenAgentServer.stop_agent(task["agent"], server: s.server)
-        {:ok, public(new, :admin)}
+        stop_agent(s, task)
+        {:ok, public(s, new, :admin)}
       end
     end
   end
@@ -451,9 +511,8 @@ defmodule GenAgentServer.Tasks do
   defp visible(tasks, _s, :admin), do: tasks
 
   defp visible(tasks, s, :runner) do
-    agents = GenAgentServer.list_agents(server: s.server, role: :runner)
-    names = MapSet.new(agents, & &1["name"])
-    Enum.filter(tasks, &MapSet.member?(names, &1["agent"]))
+    reachable = GenAgentServer.runner_incarnations(server: s.server)
+    Enum.filter(tasks, &(reachable[&1["agent"]] == &1["incarnation"]))
   end
 
   defp changes(s, attrs) do
@@ -554,11 +613,13 @@ defmodule GenAgentServer.Tasks do
 
   defp reachable(_s, _task, :admin), do: :ok
 
-  defp reachable(s, task, :runner) do
-    case GenAgentServer.get_agent(task["agent"], server: s.server, role: :runner) do
-      {:ok, _} -> :ok
-      _ -> {:error, :unreachable}
-    end
+  defp reachable(s, task, :runner),
+    do: if(visible([task], s, :runner) == [], do: {:error, :unreachable}, else: :ok)
+
+  defp own_agent(s, task) do
+    if GenAgentServer.agent_incarnation(task["agent"], server: s.server) == task["incarnation"],
+      do: :ok,
+      else: {:error, {:unknown_agent, task["agent"]}}
   end
 
   defp open(%{"state" => state}) when state in @closed, do: {:error, :task_closed}
@@ -573,8 +634,16 @@ defmodule GenAgentServer.Tasks do
     end
   end
 
-  defp job_summary(s, task) do
-    if job = job(s, task["job_id"]), do: JobView.summary(job)
+  # As job_get: a runner sees progress only of jobs a runner created.
+  defp job_summary(s, task, role) do
+    if job = job(s, task["job_id"]) do
+      summary = JobView.summary(job)
+
+      if role == :admin or
+           GenAgentServer.job_created_by(job["id"], server: s.server) == :runner,
+         do: summary,
+         else: Map.delete(summary, "progress")
+    end
   end
 
   # The task is still waiting for its job's outcome.
@@ -599,19 +668,38 @@ defmodule GenAgentServer.Tasks do
   defp settle(_s, %{"job_id" => id, "settled_job" => id} = task), do: task
 
   defp settle(s, task) do
-    case job(s, task["job_id"]) do
-      %{"status" => status} = job when status in @terminal ->
-        case save(s, task, outcome(s, task, job)) do
-          {:ok, new} -> new
-          {:error, _} -> task
-        end
-
-      _ ->
-        task
+    case finished(s, task["job_id"]) do
+      nil -> task
+      outcome -> apply_outcome(s, task, outcome)
     end
   end
 
-  defp outcome(_s, task, %{"status" => "completed"} = job) do
+  # With the outcome a notification carried.
+  defp settle(_s, %{"state" => state} = task, _outcome) when state in @closed, do: task
+  defp settle(_s, %{"job_id" => id, "settled_job" => id} = task, _outcome), do: task
+  defp settle(s, task, outcome), do: apply_outcome(s, task, outcome)
+
+  # A notification still queued holds the outcome of a job evicted meanwhile.
+  defp finished(s, id) do
+    receive do
+      {:task_job_finished, %{"id" => ^id} = job, code} -> {job, code}
+    after
+      0 ->
+        case GenAgentServer.job_record(id, server: s.server) do
+          {%{"status" => status}, _code} = outcome when status in @terminal -> outcome
+          _ -> nil
+        end
+    end
+  end
+
+  defp apply_outcome(s, task, {job, code}) do
+    case save(s, task, outcome(task, job, code)) do
+      {:ok, new} -> new
+      {:error, _} -> task
+    end
+  end
+
+  defp outcome(task, %{"status" => "completed"} = job, _code) do
     new = %{task | "settled_job" => job["id"]}
 
     new =
@@ -622,13 +710,11 @@ defmodule GenAgentServer.Tasks do
     if task["state"] == "working", do: %{new | "state" => "ready_for_review"}, else: new
   end
 
-  defp outcome(s, task, %{"status" => status} = job) do
-    kind = GenAgentServer.job_error_code(job["id"], server: s.server) || status
-
+  defp outcome(task, %{"status" => status} = job, code) do
     clear_question(%{
       task
       | "state" => "stopped",
-        "last_report" => "job #{status}: #{kind}",
+        "last_report" => "job #{status}: #{code || status}",
         "settled_job" => job["id"]
     })
   end
@@ -637,7 +723,34 @@ defmodule GenAgentServer.Tasks do
   # Nothing is resubmitted.
   defp recover(s) do
     {:ok, tasks} = s.mod.list(s.ref, %{open: true})
-    Enum.each(tasks, &recover(s, &1, job(s, &1["job_id"])))
+
+    Enum.each(tasks, fn
+      %{"state" => "not_started", "job_id" => nil} = task -> recover_start(s, task)
+      task -> recover(s, task, job(s, task["job_id"]))
+    end)
+  end
+
+  # The start was cut short. A job accepted for it carries the task's id.
+  defp recover_start(s, task) do
+    jobs = GenAgentServer.list_jobs(server: s.server, agent: task["agent"], limit: 1_000_000)
+
+    job =
+      Enum.find(jobs, fn %{"id" => id, "label" => label} ->
+        label == task["id"] and
+          GenAgentServer.job_private(id, :incarnation, server: s.server) == task["incarnation"]
+      end)
+
+    at = now()
+
+    if job do
+      new = %{task | "state" => "working", "job_id" => job["id"], "updated_at" => at}
+      :ok = write(s, new, started_events(new))
+      recover(s, new, job)
+    else
+      new = %{task | "state" => "stopped", "updated_at" => at}
+      new = %{new | "last_report" => "start interrupted"}
+      :ok = write(s, new, [created_event(new), event(new, "task.stopped", at)])
+    end
   end
 
   defp recover(s, task, nil), do: abandon(s, task)
@@ -674,17 +787,24 @@ defmodule GenAgentServer.Tasks do
     new = if kind, do: %{new | "updated_at" => at}, else: new
     events = if kind, do: [event(new, kind, at)], else: []
 
-    case s.mod.commit(s.ref, new, events) do
+    with :ok <- write(s, new, events), do: {:ok, new}
+  end
+
+  defp write(s, task, events) do
+    case s.mod.commit(s.ref, task, events) do
       :ok ->
-        {:ok, new}
+        :ok
 
       {:error, reason} ->
-        Logger.error(
-          "gen_agent_server: task store write failed: #{GenAgentServer.PublicError.describe(reason)}"
-        )
-
+        log_write_failure(reason)
         {:error, {:task_store_failed, reason}}
     end
+  end
+
+  defp log_write_failure(reason) do
+    Logger.error(
+      "gen_agent_server: task store write failed: #{GenAgentServer.PublicError.describe(reason)}"
+    )
   end
 
   # Never prompts, reports or questions.
@@ -697,8 +817,27 @@ defmodule GenAgentServer.Tasks do
     }
   end
 
-  defp public(task, :admin), do: Map.drop(task, @private)
-  defp public(task, :runner), do: Map.drop(task, @private ++ @content)
+  defp public(_s, task, :admin), do: Map.drop(task, @private)
+
+  defp public(s, task, :runner) do
+    task = Map.drop(task, @private ++ @content)
+    %{task | "parent_id" => visible_parent(s, task["parent_id"])}
+  end
+
+  # A parent the runner cannot reach looks like no parent.
+  defp visible_parent(_s, nil), do: nil
+
+  defp visible_parent(s, id) do
+    with {:ok, %{} = parent} <- s.mod.get(s.ref, id),
+         :ok <- reachable(s, parent, :runner) do
+      id
+    else
+      _ -> nil
+    end
+  end
+
+  defp random_hex(bytes),
+    do: bytes |> :crypto.strong_rand_bytes() |> Base.encode16(case: :lower)
 
   defp clear_question(task), do: %{task | "question" => nil, "options" => []}
 

@@ -148,6 +148,14 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
     end
 
     @impl true
+    def delete(db, id) do
+      transaction(db, fn ->
+        run!(db, "DELETE FROM task_tags WHERE task_id = ?", [id])
+        run!(db, "DELETE FROM tasks WHERE id = ?", [id])
+      end)
+    end
+
+    @impl true
     def get(db, id) do
       with {:ok, rows} <- query(db, "SELECT record FROM tasks WHERE id = ?", [id]) do
         {:ok, rows |> decode_records() |> List.first()}

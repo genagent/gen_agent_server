@@ -6,8 +6,8 @@ defmodule GenAgentServer.JobStore do
   Each record contains the admin job_get map (id, agent, persona, backend,
   ephemeral flag, label, status, timestamps, prompt preview, progress summary,
   result including session id, public error and error info, usage and cost),
-  plus creator role, runner error code, agent incarnation, revision and
-  ephemeral ownership. Treat previews, labels, results and errors as sensitive.
+  plus creator role, runner error code, agent incarnation, revision,
+  ephemeral ownership and whether a task owns the agent. Treat previews, labels, results and errors as sensitive.
   No separate full prompt, stream events, pids, refs or monitors are stored.
   A short prompt fits in the preview and a result can quote its input.
 

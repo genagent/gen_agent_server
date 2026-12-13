@@ -173,6 +173,12 @@ defmodule GenAgentServer do
         do: Map.put(attrs, "runner_access", opts[:runner_access]),
         else: attrs
 
+    # Internal: set by tasks, see `GenAgentServer.Tasks`.
+    attrs =
+      if opts[:incarnation],
+        do: Map.put(attrs, "incarnation", opts[:incarnation]),
+        else: attrs
+
     GenServer.call(manager(opts), {:agent_start, name, attrs}, @call)
   end
 
@@ -186,7 +192,15 @@ defmodule GenAgentServer do
     do: GenServer.call(manager(opts), {:agent_update, name, stringify(changes)}, @call)
 
   @doc "Stop and forget an agent."
-  def stop_agent(name, opts \\ []), do: GenServer.call(manager(opts), {:agent_stop, name}, @call)
+  def stop_agent(name, opts \\ []) do
+    # Internal `:incarnation`: leave a later agent of the same name alone.
+    message =
+      if inc = opts[:incarnation],
+        do: {:agent_stop, name, inc},
+        else: {:agent_stop, name}
+
+    GenServer.call(manager(opts), message, @call)
+  end
 
   @doc "Delete an agent, including a quarantined definition."
   def delete_agent(name, opts \\ []), do: stop_agent(name, opts)
@@ -198,6 +212,60 @@ defmodule GenAgentServer do
     do: GenServer.call(manager(opts), {:agent_list, Keyword.get(opts, :role, :admin)})
 
   @doc false
+  def agent_incarnation(name, opts \\ []),
+    do: GenServer.call(manager(opts), {:incarnation, name})
+
+  @doc false
+  def runner_incarnations(opts \\ []),
+    do: GenServer.call(manager(opts), :runner_incarnations)
+
+  @doc false
+  # The job with its server-defined error code, read together.
+  def job_record(job_id, opts \\ []) do
+    case :ets.lookup(GenAgentServer.Jobs.table(jobs(opts)), job_id) do
+      [{_, job, priv}] -> {job, priv[:error_code]}
+      [] -> nil
+    end
+  end
+
+  @doc false
+  # A job of a task agent exists for runners only while they can reach the
+  # agent it ran on, like the task itself.
+  def job_hidden_from_runners?(job_id, opts \\ []),
+    do: reject_hidden([%{"id" => job_id}], opts) == []
+
+  defp reject_hidden(list, opts) do
+    table = GenAgentServer.Jobs.table(jobs(opts))
+
+    # Selected, not looked up: a row can be large and these reads are polled.
+    task_jobs =
+      for %{"id" => id} <- list,
+          is_binary(id),
+          launch <- :ets.select(table, task_launch(id)),
+          into: %{},
+          do: {id, launch}
+
+    if task_jobs == %{} do
+      list
+    else
+      reachable = runner_incarnations(opts)
+
+      Enum.reject(list, fn %{"id" => id} ->
+        case task_jobs[id] do
+          {agent, incarnation} -> reachable[agent] != incarnation
+          nil -> false
+        end
+      end)
+    end
+  end
+
+  # The agent launch of a task's job, and nothing for any other job.
+  defp task_launch(id) do
+    head = {id, %{"agent" => :"$1"}, %{task: true, incarnation: :"$2"}}
+    [{head, [], [{{:"$1", :"$2"}}]}]
+  end
+
+  @doc false
   # Who created the job (`:admin` or `:runner`); kept out of the job map.
   def job_created_by(job_id, opts \\ []), do: job_private(job_id, :created_by, opts)
 
@@ -205,7 +273,8 @@ defmodule GenAgentServer do
   # A server-defined code for a failed job (never backend text).
   def job_error_code(job_id, opts \\ []), do: job_private(job_id, :error_code, opts)
 
-  defp job_private(job_id, key, opts) do
+  @doc false
+  def job_private(job_id, key, opts) do
     case :ets.lookup(GenAgentServer.Jobs.table(jobs(opts)), job_id) do
       [{_, _, priv}] -> Map.get(priv, key)
       [] -> nil
@@ -340,7 +409,7 @@ defmodule GenAgentServer do
   """
   def submit(agent, prompt, opts \\ []) when is_binary(prompt) do
     with {:ok, label} <- normalize_label(opts[:label]) do
-      meta = Map.new(Keyword.take(opts, [:ephemeral, :actor]))
+      meta = Map.new(Keyword.take(opts, [:ephemeral, :actor, :incarnation]))
       submit_job(agent, prompt, Map.put(meta, :label, label), opts)
     end
   end
@@ -472,6 +541,7 @@ defmodule GenAgentServer do
         |> Enum.map(&elem(&1, 1))
         |> Enum.filter(&(is_nil(opts[:agent]) or &1["agent"] == opts[:agent]))
         |> Enum.filter(&(is_nil(opts[:status]) or &1["status"] == opts[:status]))
+        |> visible_jobs(opts, opts[:actor])
         |> take_recent_jobs(opts)
     end
   end
@@ -480,8 +550,12 @@ defmodule GenAgentServer do
   def list_job_summaries(opts, role) when role in [:admin, :runner] do
     GenAgentServer.Jobs.table(jobs(opts))
     |> GenAgentServer.JobView.select(opts, role)
+    |> visible_jobs(opts, role)
     |> take_recent_jobs(opts)
   end
+
+  defp visible_jobs(list, opts, :runner), do: reject_hidden(list, opts)
+  defp visible_jobs(list, _opts, _role), do: list
 
   defp take_recent_jobs(jobs, opts) do
     jobs
@@ -550,7 +624,15 @@ defmodule GenAgentServer do
   and backend. The optional string filters `:agent`, `:persona`, and `:backend`
   apply together to every breakdown and the overall total.
   """
-  def usage(opts \\ []), do: GenAgentServer.Usage.snapshot(usage_server(opts), opts)
+  def usage(opts \\ []) do
+    # A runner's totals leave out task agents it cannot reach.
+    opts =
+      if opts[:actor] == :runner,
+        do: Keyword.put(opts, :reachable, runner_incarnations(opts)),
+        else: Keyword.delete(opts, :reachable)
+
+    GenAgentServer.Usage.snapshot(usage_server(opts), opts)
+  end
 
   # ---------------------------------------------------------------- tasks
 
@@ -570,8 +652,8 @@ defmodule GenAgentServer do
     keys = ~w(persona owner tags priority provider role parent_id idempotency_key options
               runner_access)a
 
-    attrs = opts |> task_attrs(keys) |> Map.merge(%{"title" => title, "prompt" => prompt})
-    task_call({:start, attrs}, opts)
+    input = opts |> task_input(keys) |> Map.merge(%{title: title, prompt: prompt})
+    task_call(input, &{:start, &1}, opts)
   end
 
   @doc """
@@ -579,8 +661,10 @@ defmodule GenAgentServer do
   events. With `role: :runner`, only tasks whose agent runners may reach, and
   without their free text.
   """
-  def task_get(task_id, opts \\ []),
-    do: task_call({:get, task_id, task_role(opts[:role])}, opts)
+  def task_get(task_id, opts \\ []) do
+    role = task_role(opts[:role])
+    task_call(%{task_id: task_id}, &{:get, &1["task_id"], role}, opts)
+  end
 
   @doc """
   Experimental. Compact task rows, most recently updated first. Filters:
@@ -588,8 +672,9 @@ defmodule GenAgentServer do
   (1–200, default 50). `role: :runner` as in `task_get/2`.
   """
   def task_list(opts \\ []) do
-    attrs = task_attrs(opts, [:state, :tag, :owner, :updated_since, :limit])
-    task_call({:list, attrs, task_role(opts[:role])}, opts)
+    input = task_input(opts, [:state, :tag, :owner, :updated_since, :limit])
+    role = task_role(opts[:role])
+    task_call(input, &{:list, &1, role}, opts)
   end
 
   @doc """
@@ -599,8 +684,10 @@ defmodule GenAgentServer do
   `actor: :runner` limits this to tasks whose agent runners may reach.
   """
   def task_update(task_id, opts) do
-    attrs = task_attrs(opts, [:state, :report, :question, :options, :outputs])
-    task_call({:update, task_id, attrs, task_role(opts[:actor])}, opts)
+    input = task_input(opts, [:state, :report, :question, :options, :outputs])
+    role = task_role(opts[:actor])
+    message = &{:update, &1["task_id"], Map.delete(&1, "task_id"), role}
+    task_call(Map.put(input, :task_id, task_id), message, opts)
   end
 
   @doc """
@@ -608,19 +695,25 @@ defmodule GenAgentServer do
   `message/3` and return its route. Otherwise submit it as the next prompt
   (route `"prompt"`), which clears the question. Option `:from`.
   """
-  def task_message(task_id, text, opts \\ []),
-    do: task_call({:message, task_id, text, opts[:from]}, opts)
+  def task_message(task_id, text, opts \\ []) do
+    input = %{task_id: task_id, text: text, from: opts[:from]}
+    task_call(input, &{:message, &1["task_id"], &1["text"], &1["from"]}, opts)
+  end
 
   @doc "Experimental. Cancel the task's job and mark it stopped. Option `:reason`."
-  def task_stop(task_id, opts \\ []),
-    do: task_call({:stop, task_id, opts[:reason]}, opts)
+  def task_stop(task_id, opts \\ []) do
+    input = %{task_id: task_id, reason: opts[:reason]}
+    task_call(input, &{:stop, &1["task_id"], &1["reason"]}, opts)
+  end
 
   @doc """
   Experimental. Close a task as `"done"` or `"dropped"`: cancel its job, stop its
   agent. A closed task accepts no further changes. Option `:note`.
   """
-  def task_close(task_id, outcome, opts \\ []),
-    do: task_call({:close, task_id, outcome, opts[:note]}, opts)
+  def task_close(task_id, outcome, opts \\ []) do
+    input = %{task_id: task_id, outcome: outcome, note: opts[:note]}
+    task_call(input, &{:close, &1["task_id"], &1["outcome"], &1["note"]}, opts)
+  end
 
   @doc """
   Experimental, admin only. Without `:cursor`, a snapshot of open tasks and the
@@ -630,19 +723,24 @@ defmodule GenAgentServer do
   """
   def task_changes(opts \\ []) do
     if Keyword.get(opts, :role, :admin) == :admin,
-      do: task_call({:changes, task_attrs(opts, [:cursor, :owner, :tag, :limit])}, opts),
+      do: task_call(task_input(opts, [:cursor, :owner, :tag, :limit]), &{:changes, &1}, opts),
       else: {:error, :invalid_role}
   end
 
-  defp task_attrs(opts, keys), do: opts |> Keyword.take(keys) |> Map.new() |> stringify()
+  defp task_input(opts, keys), do: opts |> Keyword.take(keys) |> Map.new()
 
   defp task_role(:runner), do: :runner
   defp task_role(_), do: :admin
 
-  defp task_call(message, opts) do
+  # `message` is built from the input once it is known to be plain data.
+  defp task_call(input, message, opts) do
     case Process.whereis(Module.concat(instance(opts), Tasks)) do
-      nil -> {:error, :tasks_disabled}
-      pid -> GenServer.call(pid, message, 60_000)
+      nil ->
+        {:error, :tasks_disabled}
+
+      pid ->
+        with {:ok, attrs} <- GenAgentServer.Tasks.input(input),
+             do: GenServer.call(pid, message.(attrs), 60_000)
     end
   end
 

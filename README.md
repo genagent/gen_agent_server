@@ -723,6 +723,17 @@ job completing. A job that does not complete stops the task and puts the error
 code in `last_report`; otherwise `last_report` is the worker's report or, if it
 made none during that job, the start of the result (4 KiB at most).
 
+The record and its `idempotency_key` are saved before the agent starts. If the
+server dies in between, the next boot takes over the job accepted for the task.
+If none was, the task is `stopped` with `last_report` "start interrupted", and
+a repeated `task_start` returns it without starting anything. The prompt is not
+kept: `task_message` it if the agent exists, otherwise close the task and start
+another with a new key.
+
+A task belongs to the agent launch it created. A later agent with the same name
+gives no access to the task, takes no `task_message` and is not stopped by
+`task_close`.
+
 | Tool | Access | What it does |
 | --- | --- | --- |
 | `task_start` | admin | Record a task, start the agent `task-<id>` from `persona`, submit `prompt`. With `idempotency_key`, a repeat returns the same task. |
@@ -735,7 +746,10 @@ made none during that job, the start of the result (4 KiB at most).
 | `task_changes` | admin | Events after a `cursor`; without one, a snapshot of open tasks and a cursor. |
 
 Runner clients see and update only tasks whose agent has `runner_access: true`,
-and do not get reports, questions, options or outputs back. A worker that calls
+and do not get reports, questions, options or outputs back, nor the `parent_id`
+of a task they cannot reach. The jobs of a task agent follow the task: while a
+runner cannot reach it (also once it is closed), `job_list`, `job_get`,
+`job_wait`, `job_cancel` and `usage` leave them out. A worker that calls
 `task_update` with the runner token therefore needs its task started with
 `runner_access: true`, and a persona that gives it this server's MCP tools. The
 first prompt ends with a line naming the task id.

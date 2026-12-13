@@ -19,6 +19,8 @@ defmodule GenAgentServer.TaskStore do
   @callback init(keyword()) :: {:ok, term()} | {:error, term()}
   @doc "Upsert the record and append the events, all or nothing."
   @callback commit(term(), map(), [map()]) :: :ok | {:error, term()}
+  @doc "Remove a record that has no events: a start that was refused."
+  @callback delete(term(), String.t()) :: :ok | {:error, term()}
   @callback get(term(), String.t()) :: {:ok, map() | nil} | {:error, term()}
   @doc "Matching records, newest `updated_at` first."
   @callback list(term(), filters()) :: {:ok, [map()]} | {:error, term()}
@@ -53,6 +55,9 @@ defmodule GenAgentServer.TaskStore.Memory do
       end)
     end)
   end
+
+  @impl true
+  def delete(ref, id), do: Agent.update(ref, &%{&1 | tasks: Map.delete(&1.tasks, id)})
 
   @impl true
   def get(ref, id), do: {:ok, Agent.get(ref, & &1.tasks[id])}
