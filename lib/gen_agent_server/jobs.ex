@@ -94,6 +94,7 @@ defmodule GenAgentServer.Jobs do
       incarnation: record["incarnation"],
       target_ephemeral: record["target_ephemeral"],
       task: record["task"] == true,
+      task_id: record["task_id"],
       last_event: nil,
       submitted: nil,
       dispatched: nil
@@ -192,6 +193,7 @@ defmodule GenAgentServer.Jobs do
           incarnation: target.incarnation,
           target_ephemeral: target.ephemeral,
           task: target[:task] == true,
+          task_id: meta[:task_id],
           revision: target[:revision],
           ref: nil,
           pid: nil,

@@ -915,7 +915,8 @@ if Code.ensure_loaded?(Snodo.Server) do
       :runner_backend_override,
       :invalid_event,
       :tasks_disabled,
-      :task_closed
+      :task_closed,
+      :server_unavailable
     ]
 
     # Default deny: the runner formatter renders only `{:runner_safe, code,

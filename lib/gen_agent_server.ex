@@ -230,7 +230,8 @@ defmodule GenAgentServer do
 
   @doc false
   # A job of a task agent exists for runners only while they can reach the
-  # agent it ran on, like the task itself.
+  # agent it ran on, like the task itself. A job that cannot be read (evicted
+  # since it was listed) is hidden.
   def job_hidden_from_runners?(job_id, opts \\ []),
     do: reject_hidden([%{"id" => job_id}], opts) == []
 
@@ -238,31 +239,45 @@ defmodule GenAgentServer do
     table = GenAgentServer.Jobs.table(jobs(opts))
 
     # Selected, not looked up: a row can be large and these reads are polled.
-    task_jobs =
+    launches =
       for %{"id" => id} <- list,
           is_binary(id),
-          launch <- :ets.select(table, task_launch(id)),
+          launch <- :ets.select(table, launch(id)),
           into: %{},
           do: {id, launch}
 
-    if task_jobs == %{} do
-      list
-    else
-      reachable = runner_incarnations(opts)
+    reachable =
+      if Enum.any?(launches, &match?({_, {true, _, _}}, &1)),
+        do: reachable_incarnations(opts),
+        else: %{}
 
-      Enum.reject(list, fn %{"id" => id} ->
-        case task_jobs[id] do
-          {agent, incarnation} -> reachable[agent] != incarnation
-          nil -> false
-        end
-      end)
-    end
+    Enum.filter(list, fn %{"id" => id} ->
+      case launches[id] do
+        {false, _, _} -> true
+        {true, agent, inc} -> is_binary(inc) and reachable[agent] == inc
+        nil -> false
+      end
+    end)
   end
 
-  # The agent launch of a task's job, and nothing for any other job.
-  defp task_launch(id) do
+  # Whether a task owns the job's agent, and the agent launch it ran on.
+  # The first matching clause wins: a task job without an incarnation still
+  # reads as a task job.
+  defp launch(id) do
     head = {id, %{"agent" => :"$1"}, %{task: true, incarnation: :"$2"}}
-    [{head, [], [{{:"$1", :"$2"}}]}]
+
+    [
+      {head, [], [{{true, :"$1", :"$2"}}]},
+      {{id, :_, %{task: true}}, [], [{{true, nil, nil}}]},
+      {{id, :_, :_}, [], [{{false, nil, nil}}]}
+    ]
+  end
+
+  # For runner reads: no answer means nothing of a task agent is shown.
+  defp reachable_incarnations(opts) do
+    runner_incarnations(opts)
+  catch
+    :exit, _ -> %{}
   end
 
   @doc false
@@ -309,6 +324,9 @@ defmodule GenAgentServer do
   `{:error, {:delivery_failed, name, kind}}` means live delivery failed and
   no other route was tried.
   """
+  # Internal `:incarnation`: deliver only to that agent launch. It is checked
+  # just before each route, but delivery is by name, so an agent replaced
+  # between the two still receives the text.
   def message(name, text, opts \\ []) do
     role = if opts[:actor] == :runner, do: :runner, else: :admin
 
@@ -325,20 +343,36 @@ defmodule GenAgentServer do
   # itself, so the status is never read ahead of the delivery.
   defp deliver_live(name, text, from, role, opts) do
     if GenAgentServer.Hooks.live?(hooks_server(opts), name, role) do
-      case deliver(name, text, from, :join) do
-        {:ok, _} -> {:ok, %{"route" => "live"}}
-        {:error, :idle} -> deliver_context(name, text, from)
-        error -> delivery_error(name, error)
+      with :ok <- same_launch(name, opts) do
+        case deliver(name, text, from, :join) do
+          {:ok, _} -> {:ok, %{"route" => "live"}}
+          {:error, :idle} -> deliver_context(name, text, from, opts)
+          error -> delivery_error(name, error)
+        end
       end
     else
       :fallback
     end
   end
 
-  defp deliver_context(name, text, from) do
-    case deliver(name, text, from, :context) do
-      {:ok, _} -> {:ok, %{"route" => "context"}}
-      error -> delivery_error(name, error)
+  defp deliver_context(name, text, from, opts) do
+    with :ok <- same_launch(name, opts) do
+      case deliver(name, text, from, :context) do
+        {:ok, _} -> {:ok, %{"route" => "context"}}
+        error -> delivery_error(name, error)
+      end
+    end
+  end
+
+  defp same_launch(name, opts) do
+    case opts[:incarnation] do
+      nil ->
+        :ok
+
+      inc ->
+        if agent_incarnation(name, opts) == inc,
+          do: :ok,
+          else: {:error, {:unknown_agent, name}}
     end
   end
 
@@ -367,11 +401,13 @@ defmodule GenAgentServer do
   # `live?`: the agent takes live delivery but has no session yet, so without
   # hooks the error says that instead of naming hooks.
   defp queue_for_hooks(name, text, from, role, opts, live?) do
-    case GenAgentServer.Hooks.message(hooks_server(opts), name, text, from, role) do
-      {:ok, pending} -> {:ok, %{"route" => "hook", "pending" => pending}}
-      {:error, :not_enabled} when live? -> {:error, {:delivery_failed, name, :no_session}}
-      {:error, :not_enabled} -> not_enabled(name, role, opts)
-      other -> other
+    with :ok <- same_launch(name, opts) do
+      case GenAgentServer.Hooks.message(hooks_server(opts), name, text, from, role) do
+        {:ok, pending} -> {:ok, %{"route" => "hook", "pending" => pending}}
+        {:error, :not_enabled} when live? -> {:error, {:delivery_failed, name, :no_session}}
+        {:error, :not_enabled} -> not_enabled(name, role, opts)
+        other -> other
+      end
     end
   end
 
@@ -409,7 +445,7 @@ defmodule GenAgentServer do
   """
   def submit(agent, prompt, opts \\ []) when is_binary(prompt) do
     with {:ok, label} <- normalize_label(opts[:label]) do
-      meta = Map.new(Keyword.take(opts, [:ephemeral, :actor, :incarnation]))
+      meta = Map.new(Keyword.take(opts, [:ephemeral, :actor, :incarnation, :task_id]))
       submit_job(agent, prompt, Map.put(meta, :label, label), opts)
     end
   end
@@ -625,13 +661,18 @@ defmodule GenAgentServer do
   apply together to every breakdown and the overall total.
   """
   def usage(opts \\ []) do
-    # A runner's totals leave out task agents it cannot reach.
-    opts =
-      if opts[:actor] == :runner,
-        do: Keyword.put(opts, :reachable, runner_incarnations(opts)),
-        else: Keyword.delete(opts, :reachable)
+    opts = Keyword.delete(opts, :reachable)
 
-    GenAgentServer.Usage.snapshot(usage_server(opts), opts)
+    # A runner's totals leave out task agents it cannot reach. The manager is
+    # asked only when there is usage of a task agent.
+    case GenAgentServer.Usage.snapshot(usage_server(opts), opts) do
+      :task_usage ->
+        opts = Keyword.put(opts, :reachable, reachable_incarnations(opts))
+        GenAgentServer.Usage.snapshot(usage_server(opts), opts)
+
+      totals ->
+        totals
+    end
   end
 
   # ---------------------------------------------------------------- tasks

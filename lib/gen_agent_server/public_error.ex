@@ -87,6 +87,10 @@ defmodule GenAgentServer.PublicError do
       "tasks are not enabled: start the server with a task store (--task-state PATH or GEN_AGENT_SERVER_TASK_STATE)"
 
   def describe({:unknown_task, id}), do: "unknown task #{inspect(label(id))}"
+
+  def describe(:server_unavailable),
+    do: "the server did not answer in time; the outcome is unknown, so check before retrying"
+
   def describe(:task_closed), do: "the task is closed and accepts no further changes"
   def describe({:invalid_task, message}) when is_binary(message), do: message
 

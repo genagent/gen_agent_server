@@ -48,24 +48,32 @@ defmodule GenAgentServer.Usage do
   def handle_call({:snapshot, opts}, _from, table) do
     pattern = {opts[:agent] || :_, opts[:persona] || :_, opts[:backend] || :_, :_}
 
-    totals =
-      :ets.match_object(table, {pattern, :_})
-      |> Enum.filter(&shown?(&1, opts[:reachable]))
-      |> Enum.reduce(
-        %{"agents" => %{}, "personas" => %{}, "backends" => %{}, "total" => @empty},
-        fn {{agent, persona, backend, _task}, counts}, acc ->
-          acc
-          |> update_group("agents", agent, counts)
-          |> update_group("personas", persona, counts)
-          |> update_group("backends", backend, counts)
-          |> Map.update!("total", &add(&1, counts))
-        end
-      )
+    rows = :ets.match_object(table, {pattern, :_})
 
-    {:reply, totals, table}
+    # The caller looks up what a runner reaches, only if it matters.
+    if opts[:actor] == :runner and is_nil(opts[:reachable]) and Enum.any?(rows, &task_row?/1),
+      do: {:reply, :task_usage, table},
+      else: {:reply, totals(rows, opts[:reachable]), table}
   end
 
-  # `reachable` is given for runners only.
+  defp totals(rows, reachable) do
+    rows
+    |> Enum.filter(&shown?(&1, reachable))
+    |> Enum.reduce(
+      %{"agents" => %{}, "personas" => %{}, "backends" => %{}, "total" => @empty},
+      fn {{agent, persona, backend, _task}, counts}, acc ->
+        acc
+        |> update_group("agents", agent, counts)
+        |> update_group("personas", persona, counts)
+        |> update_group("backends", backend, counts)
+        |> Map.update!("total", &add(&1, counts))
+      end
+    )
+  end
+
+  defp task_row?({{_, _, _, task}, _}), do: task != nil
+
+  # `reachable` is given for runners only, when there are task rows.
   defp shown?(_row, nil), do: true
   defp shown?({{_, _, _, nil}, _}, _reachable), do: true
   defp shown?({{agent, _, _, task}, _}, reachable), do: reachable[agent] == task

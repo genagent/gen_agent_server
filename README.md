@@ -724,15 +724,21 @@ code in `last_report`; otherwise `last_report` is the worker's report or, if it
 made none during that job, the start of the result (4 KiB at most).
 
 The record and its `idempotency_key` are saved before the agent starts. If the
-server dies in between, the next boot takes over the job accepted for the task.
-If none was, the task is `stopped` with `last_report` "start interrupted", and
-a repeated `task_start` returns it without starting anything. The prompt is not
-kept: `task_message` it if the agent exists, otherwise close the task and start
-another with a new key.
+server dies in between, the next boot takes over the job `task_start` itself
+submitted. If there is none, if the accepted job cannot be saved (it is then
+cancelled, but the backend may already have run it) or if the server does not
+answer during the start, the task is `stopped` with `last_report` "start
+interrupted", and a repeated `task_start` returns it without starting anything.
+The prompt is not kept: `task_message` it if the agent exists, otherwise close
+the task and start another with a new key. A job the server accepted but did not
+answer for may still run; `task_close` stops the agent.
 
 A task belongs to the agent launch it created. A later agent with the same name
 gives no access to the task, takes no `task_message` and is not stopped by
-`task_close`.
+`task_close`. One limit: a live, context or hook `task_message` is delivered by
+agent name. The launch is checked just before, but if the task agent is deleted
+and another is created under its name between the check and the delivery, the
+new agent receives the text.
 
 | Tool | Access | What it does |
 | --- | --- | --- |

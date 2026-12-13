@@ -307,9 +307,22 @@ defmodule GenAgentServer.CrashingTaskStore do
 
   # :before_events - the write that reports the task as started never happens.
   # :first_write - the first write happens and nothing after it.
+  # {:inject, fun} - as :before_events, running `fun` with the record first.
+  # :fail_events - the first write with events returns an error.
+  # :fail_after_first - every write but the first returns an error.
   @impl true
   def commit({db, trip, at}, record, events) do
     cond do
+      match?({:inject, _}, at) and events != [] and once?(trip) ->
+        elem(at, 1).(record)
+        raise "crash"
+
+      at == :fail_events and events != [] and once?(trip) ->
+        {:error, :disk}
+
+      at == :fail_after_first and not once?(trip) ->
+        {:error, :disk}
+
       at == :before_events and events != [] and once?(trip) ->
         raise "crash"
 
@@ -439,5 +452,239 @@ defmodule GenAgentServer.TasksCrashTest do
     assert {:ok, %{"route" => "prompt"}} = Server.task_message(task["id"], "again")
     assert {:ok, _} = Server.task_close(task["id"], "done")
     assert Server.list_agents() == []
+  end
+end
+
+# A job record of a task agent that lost its incarnation.
+defmodule GenAgentServer.UnidentifiedJobStore do
+  @behaviour GenAgentServer.JobStore
+
+  @impl true
+  def init(_), do: {:ok, nil}
+
+  @impl true
+  def load(_) do
+    job = %{
+      "id" => "job_old",
+      "agent" => "task-old",
+      "status" => "completed",
+      "submitted_at" => "2026-01-01T00:00:00Z",
+      "finished_at" => DateTime.to_iso8601(DateTime.utc_now())
+    }
+
+    {:ok, [%{"job" => job, "task" => true}]}
+  end
+
+  @impl true
+  def put(_, _), do: :ok
+  @impl true
+  def delete(_, _), do: :ok
+end
+
+defmodule GenAgentServer.TasksIdentityTest do
+  use ExUnit.Case, async: false
+
+  import GenAgentServer.TasksReview
+
+  alias GenAgentServer, as: Server
+  alias GenAgentServer.TaskStore.SQLite
+
+  @moduletag :tmp_dir
+  @moduletag :capture_log
+
+  setup do
+    stop_all()
+    on_exit(&stop_all/0)
+    :ok
+  end
+
+  defp boot(extra), do: start_supervised!({Server, opts(extra)})
+
+  defp flaky(dir, at) do
+    store =
+      {GenAgentServer.CrashingTaskStore,
+       path: Path.join(dir, "tasks.db"), trip: :atomics.new(1, []), at: at}
+
+    boot(task_store: store)
+  end
+
+  # Waits for the restarted task process.
+  defp restarted do
+    case Server.task_list() do
+      {:error, :tasks_disabled} ->
+        Process.sleep(5)
+        restarted()
+
+      {:ok, tasks} ->
+        tasks
+    end
+  end
+
+  defp suspend_manager do
+    manager = Process.whereis(Module.concat(Server, Manager))
+    :ok = :sys.suspend(manager)
+    on_exit(fn -> Process.alive?(manager) && :sys.resume(manager) end)
+    manager
+  end
+
+  defp processing(job) do
+    case Server.get_agent("w") do
+      {:ok, %{"state" => "processing"}} ->
+        :ok
+
+      _ ->
+        Process.sleep(5)
+        processing(job)
+    end
+  end
+
+  # Finding 1
+  test "a record without an incarnation is not reachable", %{tmp_dir: dir} do
+    path = Path.join(dir, "tasks.db")
+    {:ok, db} = SQLite.init(path: path)
+    at = "2026-01-01T00:00:00.000000Z"
+
+    record = %{
+      "id" => "task_old",
+      "agent" => "task-old",
+      "state" => "ready_for_review",
+      "title" => "t",
+      "owner" => "main",
+      "tags" => [],
+      "priority" => "normal",
+      "parent_id" => nil,
+      "job_id" => nil,
+      "settled_job" => nil,
+      "options" => [],
+      "outputs" => [],
+      "question" => nil,
+      "last_report" => nil,
+      "report_job" => nil,
+      "outcome" => nil,
+      "close_note" => nil,
+      "closed_at" => nil,
+      "created_at" => at,
+      "updated_at" => at
+    }
+
+    :ok = SQLite.commit(db, record, [])
+    SQLite.close(db)
+    boot(task_store: {SQLite, path: path})
+
+    assert {:ok, []} = Server.task_list(role: :runner)
+    assert {:error, {:unknown_task, _}} = Server.task_get("task_old", role: :runner)
+    assert {:error, {:unknown_agent, _}} = Server.task_message("task_old", "hi")
+
+    {:ok, _} = Server.start_agent("task-old", persona: "worker")
+    assert {:ok, %{"state" => "done"}} = Server.task_close("task_old", "done")
+    assert {:ok, _} = Server.get_agent("task-old")
+  end
+
+  # Finding 1
+  test "a task job without an incarnation is hidden from runners" do
+    boot(job_store: {GenAgentServer.UnidentifiedJobStore, []})
+
+    assert [_] = Server.list_jobs()
+    assert Server.list_jobs(actor: :runner) == []
+  end
+
+  # Finding 2
+  test "a failed save after acceptance keeps the record and its key", %{tmp_dir: dir} do
+    flaky(dir, :fail_events)
+    opts = [persona: "worker", idempotency_key: "k"]
+
+    assert {:error, {:task_store_failed, _}} = Server.task_start("A title", "p", opts)
+    assert {:ok, task} = Server.task_start("A title", "p", opts)
+
+    assert task["state"] == "stopped"
+    assert task["last_report"] == "start interrupted"
+    assert [_] = Server.list_jobs()
+    assert [_] = Server.list_agents()
+    assert {:ok, [%{"state" => "stopped"}]} = Server.task_list()
+  end
+
+  # Finding 2: the store stays down.
+  test "a start that could not be saved is shown as stopped", %{tmp_dir: dir} do
+    flaky(dir, :fail_after_first)
+    opts = [persona: "worker", idempotency_key: "k"]
+
+    assert {:error, {:task_store_failed, _}} = Server.task_start("A title", "p", opts)
+    assert {:ok, %{"state" => "stopped"} = task} = Server.task_start("A title", "p", opts)
+    assert {:ok, %{"state" => "stopped"}} = Server.task_get(task["id"])
+    assert [_] = Server.list_jobs()
+  end
+
+  # Finding 3
+  test "a job evicted while being listed stays hidden from runners" do
+    boot(job_ttl_ms: 0)
+    task = start!("x")
+    {:ok, _} = Server.await(task["job_id"], 5_000)
+    send(Module.concat(Server, Jobs), :sweep)
+    Server.capacity()
+
+    assert Server.job_hidden_from_runners?(task["job_id"])
+  end
+
+  # Finding 4
+  test "recovery does not adopt a runner's job with the task's label", %{tmp_dir: dir} do
+    test = self()
+
+    inject = fn record ->
+      opts = [label: record["id"], actor: :runner]
+      {:ok, id} = Server.submit(record["agent"], "slow:3000", opts)
+      send(test, {:injected, id})
+    end
+
+    flaky(dir, {:inject, inject})
+
+    catch_exit(Server.task_start("A title", "slow:2000", persona: "worker", runner_access: true))
+
+    assert [%{"id" => id}] = restarted()
+    assert_received {:injected, injected}
+    assert {:ok, task} = Server.task_get(id)
+    assert task["job_id"] != injected
+    assert task["job"]["id"] == task["job_id"]
+  end
+
+  # Finding 5
+  test "a message bound to an agent launch does not reach a later one" do
+    Process.register(self(), :live_sink)
+    boot(backends: %{"fake" => %{module: GenAgentServer.FakeLiveBackend}})
+
+    {:ok, _} = Server.start_agent("w", persona: "worker", incarnation: "one")
+    :ok = Server.delete_agent("w")
+    {:ok, _} = Server.start_agent("w", persona: "worker", incarnation: "two")
+    {:ok, job} = Server.submit("w", "slow:2000")
+    processing(job)
+
+    assert {:error, {:unknown_agent, "w"}} =
+             Server.message("w", "secret", incarnation: "one")
+
+    refute_received {:deliver, _, _, _}
+    assert {:ok, %{"route" => "live"}} = Server.message("w", "hi", incarnation: "two")
+  end
+
+  # Finding 6
+  test "a manager that does not answer crashes neither tasks nor usage" do
+    boot([])
+    task = finish!(start!("x"))
+    manager = suspend_manager()
+
+    assert {:error, :server_unavailable} = Server.task_message(task["id"], "again")
+    assert %{"agents" => agents} = Server.usage(actor: :runner)
+    assert agents == %{}
+
+    :ok = :sys.resume(manager)
+    assert {:ok, [_]} = Server.task_list()
+  end
+
+  # Finding 6
+  test "runner usage without a task store does not ask the manager" do
+    boot(task_store: nil)
+    {:ok, _} = Server.start_agent("w", persona: "worker")
+    {:ok, _} = Server.ask("w", "x")
+    suspend_manager()
+
+    assert %{"total" => %{"jobs" => %{"completed" => 1}}} = Server.usage(actor: :runner)
   end
 end
