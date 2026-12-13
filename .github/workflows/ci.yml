@@ -40,3 +40,5 @@ jobs:
       - run: mix test
       - name: Test the job watcher against loopback HTTP
         run: python3 -I test/gas_watch_test.py
+      - name: Test the provider hook command against loopback HTTP
+        run: python3 -I test/gas_hook_test.py

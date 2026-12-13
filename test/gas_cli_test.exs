@@ -169,6 +169,53 @@ defmodule GasCliTest do
     refute out =~ "secret-content"
   end
 
+  test "hook sends only the event and tool name, and always exits 0", %{tmp_dir: dir, url: url} do
+    token = write!(dir, "runner-token", "TOKEN-VALUE\n")
+
+    event =
+      write!(
+        dir,
+        "event.json",
+        JSON.encode!(%{
+          "hook_event_name" => "PostToolUse",
+          "tool_name" => "Bash",
+          "tool_input" => %{"command" => "secret-content"}
+        })
+      )
+
+    hook = fn args, stdin ->
+      System.cmd("sh", ["-c", ~s(python3 -I "$0" hook "$@" 2>&1 < "$GAS_IN"), @gas | args],
+        # Hook wiring comes from flags only: these variables point elsewhere.
+        env: [
+          {"GAS_IN", stdin},
+          {"GEN_AGENT_SERVER_AGENT", "other"},
+          {"GEN_AGENT_SERVER_URL", "http://127.0.0.1:1/mcp"},
+          {"GEN_AGENT_SERVER_TOKEN_FILE", "/nonexistent/token"}
+        ]
+      )
+    end
+
+    args = ["--agent", "w", "--generation", "g1", "--url", url, "--token-file=" <> token]
+
+    # The fake server replies without output: nothing is printed.
+    assert {"", 0} = hook.(args, event)
+
+    assert sent_args() == %{
+             "agent" => "w",
+             "generation" => "g1",
+             "event" => %{"hook_event_name" => "PostToolUse", "tool_name" => "Bash"}
+           }
+
+    # Missing flags: one line on stderr (merged here), still exit 0, even
+    # though the environment names a server.
+    assert {"gas hook: hook arguments are missing (--agent, --generation, --url, --token-file)\n",
+            0} = hook.([], event)
+
+    {out, 0} = hook.(args, write!(dir, "bad.json", "secret-content"))
+    assert out == "gas hook: invalid hook event on stdin\n"
+    refute_receive {:request, _}, 200
+  end
+
   test "help documents the options", %{url: url} do
     {out, 0} = gas(["--help"], url)
     assert out =~ "--file KEY=PATH"

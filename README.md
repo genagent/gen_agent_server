@@ -350,7 +350,8 @@ never runs on the new definition.
   a persona for runners. The top-level `backend` override is refused.
 - may set only option keys that exist in that backend's schema and are
   neither `sensitive`, `internal` nor `secret`. `env` and the server's
-  `watchdog_ms` are always refused, even when a backend describes them.
+  `watchdog_ms` and `hooks` are always refused, even when a backend
+  describes them.
   Unknown keys, and any key set to `null`, are checked the same way. For a
   backend without a schema every override is refused. The check runs in the
   same manager operation that resolves the persona and launches the agent,
@@ -524,6 +525,74 @@ Use `--file KEY=PATH` for individual strings. The client reads UTF-8 locally
 and preserves line endings and shell characters. You can repeat `--file`
 with different keys and use stdin once. A JSON string like `"@notes"`
 stays literal. A key supplied both in JSON and with `--file` is an error.
+
+### Hooks (experimental)
+
+`submit` and `agent_notify` start a new turn, after the current one ends.
+With hooks, a message reaches an agent that is busy with a turn at its next
+tool call:
+
+```sh
+bin/gas agent_message '{"agent":"worker","from":"lead","text":"Use the v2 API."}'
+```
+
+The model sees the message as context added after the tool result. The text
+says it is a message from another agent, not from the user. A message queued
+while the agent is idle arrives with its next prompt.
+
+Set up:
+
+- The server must serve HTTP with a runner token file
+  (`--http --runner-token-file PATH`).
+- An admin sets the server option `"hooks": true` on a persona or agent.
+- The agent needs `runner_access: true`. Because of that, `run` with a hooks
+  persona works only from a runner client.
+- Only the `claude` backend is supported. The agent cannot set its own
+  `settings` or `bare: true` (Claude skips hooks in bare mode), neither as
+  options nor as `--settings` or `--bare` in `extra_args`.
+
+The server then launches Claude with command hooks (`SessionStart`,
+`UserPromptSubmit`, `PostToolUse`, `Stop`, `SubagentStart`, `SubagentStop`)
+that run
+`bin/gas hook --agent NAME --generation G --url URL --token-file PATH`. The
+wiring is in the command, not the environment: Claude Code applies the `env`
+block of the user's `~/.claude/settings.json` to hook commands, so
+`bin/gas hook` ignores the `GEN_AGENT_SERVER_*` variables. It also ignores
+proxy settings and does not follow redirects, so the token goes only to
+`URL`, which must be plain `http://` (the server writes it from the
+listener's address, so `--host 127.1` gives `127.0.0.1`). `bin/gas hook` sends the server only the event name and tool name. The
+server keeps per-agent counters (events, last event and tool, time, pending
+and dispatched messages) and shows them under `hooks` in `agent_get`. It
+never stores tool input, output or prompts.
+
+`G` identifies one launch of the agent; every launch gets a new one. A hook
+from an earlier launch, or from an agent that is not running or whose
+manager has exited, gets no output and takes nothing from the inbox.
+
+Each agent's inbox holds up to 20 messages of up to 4 KiB each. It lives in
+memory and is cleared when the agent stops or the server's manager restarts.
+Messages to an agent whose process is not running (crashed or exited) are
+refused; ones already queued wait for its next launch. `from` is a label the
+sender picks; the server does not verify it.
+
+Delivery is at most once. The server hands each message to a hook once and
+counts it as dispatched. If the hook then times out or fails before Claude
+reads its output, the message is lost.
+
+Limitations:
+
+- **Hooks fail open.** `bin/gas hook` has one 3 s deadline for reading the
+  event, calling the server and writing its output. If the server is down,
+  slow or rejects the call, it prints nothing, writes one line to stderr and
+  exits 0. If stdout or stderr is closed or blocks, it exits 0 silently. The
+  agent continues either way.
+- **Hooks are not a security boundary.** The runner token file's path is in
+  the hook command line, and the agent's own processes, including its tool
+  calls, can read that file and act as a runner client.
+- **Runner clients share one principal.** Any client with the runner token can
+  queue messages for, and drain the inbox of, every hooks agent. Scoped access
+  is tracked in #153.
+- **Only Claude is supported so far.**
 
 ## Claude Code and Codex plugins
 

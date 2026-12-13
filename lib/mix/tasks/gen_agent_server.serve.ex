@@ -159,7 +159,14 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
           "--port must be a fixed port in 1..65535 (0 is not supported: Host is pinned to it)"
         )
 
-    start_runner(opts, state)
+    # Agents with `hooks: true` call back here with the runner token: they
+    # get the URL and the token file's path, never the token.
+    hooks = [
+      url: hook_url(ip, port),
+      token_file: runner_path && Path.expand(runner_path)
+    ]
+
+    start_runner(opts, state, hooks)
 
     {mod, args} =
       GenAgentServer.MCP.http_child_spec(
@@ -180,7 +187,7 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
     Process.sleep(:infinity)
   end
 
-  defp start_runner(opts, state_path) do
+  defp start_runner(opts, state_path, hooks \\ []) do
     config = load_config(opts[:config] || env("GEN_AGENT_SERVER_CONFIG"))
     workdir = Path.expand(opts[:workdir] || env("GEN_AGENT_SERVER_WORKDIR") || File.cwd!())
 
@@ -202,7 +209,8 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
         base: base,
         personas: config["personas"] || %{},
         agents: config["agents"] || %{},
-        scrub_env: scrub_env(opts)
+        scrub_env: scrub_env(opts),
+        hooks: hooks
       )
   end
 
@@ -280,6 +288,16 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
   defp parse_ip(host) do
     {:ok, ip} = :inet.parse_address(String.to_charlist(host))
     ip
+  end
+
+  @doc false
+  # The hook callback URL, from the parsed listener address: the Host header
+  # urllib derives from it must match the bound address literally enough for
+  # the request gate (`--host 127.1` binds 127.0.0.1, so the URL says that).
+  def hook_url(ip, port) do
+    host = List.to_string(:inet.ntoa(ip))
+    host = if tuple_size(ip) == 8, do: "[#{host}]", else: host
+    "http://#{host}:#{port}/mcp"
   end
 
   defp loopback?({127, _, _, _}), do: true

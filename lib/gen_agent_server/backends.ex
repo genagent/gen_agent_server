@@ -21,7 +21,9 @@ defmodule GenAgentServer.Backends do
   """
 
   @builtin %{
-    "claude" => %{module: GenAgent.Backends.Claude},
+    # `hooks: :claude`: the server can wire provider hooks (`hooks: true`)
+    # through this backend's `settings` and `env` options.
+    "claude" => %{module: GenAgent.Backends.Claude, hooks: :claude},
     "codex" => %{module: GenAgent.Backends.Codex}
   }
 
@@ -312,14 +314,15 @@ defmodule GenAgentServer.Backends do
   def redact_options(_spec, options, _role), do: options
 
   # Never settable with runner access, whatever the backend's schema says:
-  # `env` can carry credentials, and the manager takes `watchdog_ms` as the
-  # server's own per-turn deadline before the backend sees the options.
-  @never_runner_settable ~w(env watchdog_ms)
+  # `env` can carry credentials, and the manager takes `watchdog_ms` (the
+  # server's own per-turn deadline) and `hooks` (provider hook wiring) before
+  # the backend sees the options.
+  @never_runner_settable ~w(env watchdog_ms hooks)
 
   @doc """
   Checks the raw override keys of a runner client against the backend: each
   must exist in the schema and be neither sensitive, internal nor secret;
-  `env` and `watchdog_ms` are always refused. Without a schema every override
+  `env`, `watchdog_ms` and `hooks` are always refused. Without a schema every override
   is refused. Values are never part of the error.
   """
   def check_runner_overrides(_spec, overrides) when overrides == %{}, do: :ok

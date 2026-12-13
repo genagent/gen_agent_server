@@ -39,9 +39,9 @@ defmodule GenAgentServer.MCPTest do
     names = Enum.map(tools, & &1["name"]) |> Enum.sort()
 
     assert names ==
-             ~w(agent_delete agent_get agent_list agent_notify agent_start agent_stop agent_update backends_list
-                       job_cancel job_changes job_get job_list job_wait monitor options_reference persona_delete persona_get
-                       persona_list persona_put run submit usage)
+             ~w(agent_delete agent_get agent_list agent_message agent_notify agent_start agent_stop agent_update
+                       backends_list hook_event job_cancel job_changes job_get job_list job_wait monitor options_reference
+                       persona_delete persona_get persona_list persona_put run submit usage)
   end
 
   test "options_reference is built from the backend schema", %{c: c} do
