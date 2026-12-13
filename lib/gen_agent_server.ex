@@ -445,10 +445,15 @@ defmodule GenAgentServer do
   """
   def submit(agent, prompt, opts \\ []) when is_binary(prompt) do
     with {:ok, label} <- normalize_label(opts[:label]) do
-      meta = Map.new(Keyword.take(opts, [:ephemeral, :actor, :incarnation, :task_id]))
+      meta = Map.new(Keyword.take(opts, submit_meta_keys(opts[:actor])))
       submit_job(agent, prompt, Map.put(meta, :label, label), opts)
     end
   end
+
+  # `:task_id` and `:incarnation` mark a job as a task's own. Only the Tasks
+  # process sets them, and it never submits as a runner.
+  defp submit_meta_keys(:runner), do: [:ephemeral, :actor]
+  defp submit_meta_keys(_actor), do: [:ephemeral, :actor, :incarnation, :task_id]
 
   defp normalize_label(nil), do: {:ok, nil}
 

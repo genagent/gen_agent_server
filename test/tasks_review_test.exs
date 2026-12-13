@@ -630,7 +630,9 @@ defmodule GenAgentServer.TasksIdentityTest do
     test = self()
 
     inject = fn record ->
-      opts = [label: record["id"], actor: :runner]
+      # A runner cannot set the private markers either: they are dropped.
+      forged = [task_id: record["id"], incarnation: record["incarnation"]]
+      opts = [label: record["id"], actor: :runner] ++ forged
       {:ok, id} = Server.submit(record["agent"], "slow:3000", opts)
       send(test, {:injected, id})
     end
