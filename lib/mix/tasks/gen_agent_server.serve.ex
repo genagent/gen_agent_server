@@ -16,6 +16,8 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
     * `--state PATH` — persist personas/agents to a JSON file. Default for
       `--http`: `~/.local/share/gen_agent_server/state.json`; stdio is in-memory
       unless given.
+    * `--job-state PATH` — retain job outcomes in a separate JSON lines file
+      (or set `GEN_AGENT_SERVER_JOB_STATE`). Disabled by default.
     * `--config PATH` — JSON with `base`, `personas`, `agents` (defaults to the
       bundled `priv/default_config.json`).
     * `--workdir PATH` — base working directory for agents (default
@@ -53,7 +55,7 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
 
   Environment fallbacks: `GEN_AGENT_SERVER_URL` (as --connect, used only when
   neither --connect, --http nor --stdio is given),
-  `GEN_AGENT_SERVER_STATE`, `GEN_AGENT_SERVER_CONFIG`, `GEN_AGENT_SERVER_TOKEN_FILE`,
+  `GEN_AGENT_SERVER_STATE`, `GEN_AGENT_SERVER_JOB_STATE`, `GEN_AGENT_SERVER_CONFIG`, `GEN_AGENT_SERVER_TOKEN_FILE`,
   `GEN_AGENT_SERVER_WORKDIR`.
   """
   use Mix.Task
@@ -64,6 +66,7 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
     port: :integer,
     host: :string,
     state: :string,
+    job_state: :string,
     config: :string,
     workdir: :string,
     token_file: :string,
@@ -203,14 +206,24 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
         do: {GenAgentServer.Store.File, path: state_path},
         else: {GenAgentServer.Store.Memory, []}
 
+    job_path = opts[:job_state] || env("GEN_AGENT_SERVER_JOB_STATE")
+
+    if job_path && state_path && Path.expand(job_path) == Path.expand(state_path),
+      do: Mix.raise("--job-state and --state must use separate files")
+
+    jobs = if job_path, do: [job_store: {GenAgentServer.JobStore.File, path: job_path}], else: []
+
     {:ok, _} =
       GenAgentServer.start_link(
-        store: store,
-        base: base,
-        personas: config["personas"] || %{},
-        agents: config["agents"] || %{},
-        scrub_env: scrub_env(opts),
-        hooks: hooks
+        jobs ++
+          [
+            store: store,
+            base: base,
+            personas: config["personas"] || %{},
+            agents: config["agents"] || %{},
+            scrub_env: scrub_env(opts),
+            hooks: hooks
+          ]
       )
   end
 

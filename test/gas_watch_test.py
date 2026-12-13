@@ -84,6 +84,13 @@ class GasWatchTest(unittest.TestCase):
             }}) for job_id in ids],
         )
 
+    def test_lost_is_terminal_like_failed(self):
+        self.replies = [summary("abandoned", "lost")]
+        result = self.watch("abandoned")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout), {"id": "abandoned", "status": "lost"})
+        self.assert_polled("abandoned")
+
     def test_changes_only_and_settled_jobs_are_not_polled(self):
         self.replies = [
             summary("active", "running", progress={"events": 0, "tool_calls": False}),

@@ -8,7 +8,7 @@ defmodule GenAgentServer.ServeTest do
 
   @env_vars ~w(GEN_AGENT_SERVER_URL GEN_AGENT_SERVER_TOKEN GEN_AGENT_SERVER_TOKEN_FILE
                GEN_AGENT_SERVER_RUNNER_TOKEN GEN_AGENT_SERVER_RUNNER_TOKEN_FILE
-               GEN_AGENT_SERVER_STATE GEN_AGENT_SERVER_CONFIG GEN_AGENT_SERVER_WORKDIR
+               GEN_AGENT_SERVER_STATE GEN_AGENT_SERVER_JOB_STATE GEN_AGENT_SERVER_CONFIG GEN_AGENT_SERVER_WORKDIR
                GEN_AGENT_SERVER_SCRUB_ENV)
 
   # The shell may export these (the plugin docs say to); the tests must not
@@ -20,6 +20,25 @@ defmodule GenAgentServer.ServeTest do
     on_exit(fn ->
       for {k, v} <- saved, do: if(v, do: System.put_env(k, v), else: System.delete_env(k))
     end)
+  end
+
+  @tag :tmp_dir
+  test "--job-state takes precedence over the environment", %{tmp_dir: dir} do
+    path = Path.join(dir, "jobs")
+    other = Path.join(dir, "unused")
+    System.put_env("GEN_AGENT_SERVER_JOB_STATE", other)
+    serve(dir, dir, ["--no-token", "--job-state", path])
+    assert File.regular?(path)
+    refute File.exists?(other)
+    assert GenAgentServer.monitor()["job_store"]["kind"] == "file"
+  end
+
+  @tag :tmp_dir
+  test "GEN_AGENT_SERVER_JOB_STATE enables retention", %{tmp_dir: dir} do
+    path = Path.join(dir, "jobs")
+    System.put_env("GEN_AGENT_SERVER_JOB_STATE", path)
+    serve(dir, dir, ["--no-token"])
+    assert File.regular?(path)
   end
 
   @tag :tmp_dir

@@ -137,7 +137,7 @@ def rpc(method, params, id=1, timeout=700):
     return json.loads(raw)
 
 
-TERMINAL = ("completed", "failed", "cancelled", "interrupted")
+TERMINAL = ("completed", "failed", "cancelled", "interrupted", "lost")
 
 
 class WatchParser(argparse.ArgumentParser):
@@ -196,7 +196,8 @@ def watch(argv):
         description="Poll up to 20 job IDs with read-only job_get summaries. "
                     "Print one JSON line on the first observation and each status or "
                     "counter change. Lines contain id, status, and any integer events "
-                    "and tool_calls counts.",
+                    "and tool_calls counts. A lost job may have changed files before restart. "
+                    "Inspect before resubmitting.",
         epilog="Exit 0 when all jobs are terminal, 1 on watch errors, "
                "2 on invalid arguments, 124 on timeout, or 130 on Ctrl-C.",
     )

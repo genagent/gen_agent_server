@@ -143,6 +143,59 @@ if Code.ensure_loaded?(Snodo.Server) do
 
     @impl true
     def read(_params, _context), do: {:ok, @schema}
+    def schema, do: @schema
+  end
+
+  defmodule GenAgentServer.MCP.Schemas.MonitorV2 do
+    @moduledoc false
+    use Snodo.Resource.Simple,
+      uri: "gen-agent-server://schemas/monitor/v2",
+      name: "monitor_output_schema_v2",
+      title: "monitor output schema (v2)",
+      description: "Monitor responses including lost jobs and admin job store health.",
+      mime_type: "application/json"
+
+    @impl true
+    def read(_params, _context), do: {:ok, schema()}
+
+    defp schema do
+      schema = GenAgentServer.MCP.Schemas.MonitorV1.schema()
+      count = %{"type" => "integer", "minimum" => 0}
+
+      health = %{
+        "type" => "object",
+        "additionalProperties" => false,
+        "required" => ~w(kind ok failures last_error_at queue),
+        "properties" => %{
+          "kind" => %{"enum" => ~w(memory file custom)},
+          "ok" => %{"type" => "boolean"},
+          "failures" => count,
+          "queue" => count,
+          "last_error_at" => %{"type" => ["string", "null"]}
+        }
+      }
+
+      [admin, runner] =
+        Enum.map(schema["oneOf"], fn scope ->
+          update_in(
+            scope,
+            ["properties", "retained_terminal"],
+            &require_property(&1, "lost", count)
+          )
+        end)
+
+      %{
+        schema
+        | "$id" => definition().uri,
+          "oneOf" => [require_property(admin, "job_store", health), runner]
+      }
+    end
+
+    defp require_property(object, key, value) do
+      object
+      |> put_in(["properties", key], value)
+      |> update_in(["required"], &[key | &1])
+    end
   end
 
   defmodule GenAgentServer.MCP.Schemas.Index do
@@ -156,13 +209,15 @@ if Code.ensure_loaded?(Snodo.Server) do
 
     @impl true
     def read(_params, _context) do
-      %{uri: uri, mime_type: mime_type} = GenAgentServer.MCP.Schemas.MonitorV1.definition()
+      alias GenAgentServer.MCP.Schemas.{MonitorV1, MonitorV2}
 
       {:ok,
        %{
-         "schemas" => [
-           %{"tool" => "monitor", "version" => 1, "uri" => uri, "mimeType" => mime_type}
-         ]
+         "schemas" =>
+           for {module, version} <- [{MonitorV1, 1}, {MonitorV2, 2}] do
+             %{uri: uri, mime_type: mime_type} = module.definition()
+             %{"tool" => "monitor", "version" => version, "uri" => uri, "mimeType" => mime_type}
+           end
        }}
     end
   end

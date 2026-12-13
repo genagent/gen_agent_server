@@ -29,7 +29,13 @@ defmodule GenAgentServer.Monitor do
       "retained_terminal" => Map.take(counts, terminal)
     }
 
-    if role == :admin, do: Map.put(result, "capacity", capacity(s, loads)), else: result
+    if role == :admin do
+      result
+      |> Map.put("capacity", capacity(s, loads))
+      |> Map.put("job_store", GenAgentServer.JobStore.Writer.health(s.writer))
+    else
+      result
+    end
   end
 
   defp match_spec(role) do

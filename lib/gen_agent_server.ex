@@ -8,7 +8,7 @@ defmodule GenAgentServer do
     * **Agents** — long-lived, named, built from a persona plus overrides.
       Persisted with their backend session id; resumed after a crash or restart.
     * **Jobs** — every prompt is a job with a string id and an explicit
-      lifecycle (`queued → running → completed | failed | cancelled | interrupted`).
+      lifecycle (`queued → running → completed | failed | cancelled | interrupted | lost`).
       Reads never consume results; jobs expire after a TTL; jobs can be awaited
       with a timeout or cancelled.
     * **`run/2`** — the subagent primitive: start a throwaway agent from a
@@ -43,6 +43,7 @@ defmodule GenAgentServer do
       `server:` to address a non-default instance.
     * `:store` — `{module, opts}` implementing `GenAgentServer.Store`
       (default `GenAgentServer.Store.Memory`).
+    * `:job_store` — `{module, opts}` for outcomes, see `GenAgentServer.JobStore`.
     * `:base` — base layer under every persona: `"backend"` (default backend),
       `"options"` (backend-neutral, e.g. `working_dir`) and `"backends"`
       (per-backend defaults, e.g. `%{"claude" => %{"model" => "haiku"}}`).
@@ -83,6 +84,8 @@ defmodule GenAgentServer do
   def init(opts) do
     name = Keyword.fetch!(opts, :name)
     manager = manager(name)
+    {module, _} = store = Keyword.get(opts, :job_store, {GenAgentServer.JobStore.Memory, []})
+    writer = if module != GenAgentServer.JobStore.Memory, do: Module.concat(name, JobStore.Writer)
 
     children = [
       {GenAgentServer.Usage, name: usage_server(name)},
@@ -90,16 +93,19 @@ defmodule GenAgentServer do
       {GenAgentServer.Hooks, name: hooks_server(name)},
       {GenAgentServer.Manager,
        opts |> Keyword.put(:name, manager) |> Keyword.put(:hooks_server, hooks_server(name))},
+      {GenAgentServer.JobStore.Writer, name: writer, store: store},
       {GenAgentServer.Jobs,
        Keyword.merge(
          Keyword.take(opts, [
            :job_ttl_ms,
+           :vm_stopping?,
            :max_jobs,
            :max_pending,
            :max_concurrent,
            :max_concurrent_per_backend
          ]),
          name: jobs(name),
+         writer: writer,
          manager: manager,
          usage: usage_server(name)
        )}
@@ -247,10 +253,30 @@ defmodule GenAgentServer do
 
   # ----------------------------------------------------------------- jobs
 
-  @doc "Queue a prompt on an agent. Returns a job id immediately."
+  @doc """
+  Queue a prompt on an agent. Returns a job id immediately.
+  A non-nil `:label` must be a UTF-8 binary, atom or number. Atoms and
+  numbers become strings. Other values return `{:error, :invalid_label}`
+  before admission.
+  """
   def submit(agent, prompt, opts \\ []) when is_binary(prompt) do
-    meta = Map.new(Keyword.take(opts, [:label, :ephemeral, :actor]))
+    with {:ok, label} <- normalize_label(opts[:label]) do
+      meta = Map.new(Keyword.take(opts, [:ephemeral, :actor]))
+      submit_job(agent, prompt, Map.put(meta, :label, label), opts)
+    end
+  end
 
+  defp normalize_label(nil), do: {:ok, nil}
+
+  defp normalize_label(value) when is_atom(value) or is_number(value), do: {:ok, to_string(value)}
+
+  defp normalize_label(value) when is_binary(value) do
+    if String.valid?(value), do: {:ok, value}, else: {:error, :invalid_label}
+  end
+
+  defp normalize_label(_), do: {:error, :invalid_label}
+
+  defp submit_job(agent, prompt, meta, opts) do
     # Jobs never waits on the manager: for an agent it has not heard of yet, we
     # look it up and resubmit with what we found.
     case GenServer.call(jobs(opts), {:submit, agent, prompt, meta}, @call) do

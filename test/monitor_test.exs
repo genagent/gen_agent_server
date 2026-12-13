@@ -126,7 +126,8 @@ defmodule GenAgentServer.MonitorTest do
     assert byte_size(encoded) < 5_000
 
     for private <-
-          ~w(prompt private-label session_id sess- last_activity tool_calls path result error) do
+          ~w(prompt private-label session_id sess- last_activity tool_calls path result) ++
+            ["\"error\""] do
       refute encoded =~ private
     end
   end
