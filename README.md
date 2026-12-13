@@ -24,9 +24,7 @@ to delegate work and reviews from either client.
 # mix.exs
 {:gen_agent_server, github: "genagent/gen_agent_server"},
 {:gen_agent_claude, "~> 0.9.0"},   # whichever backends you use
-{:gen_agent_codex, "~> 0.11.0"},
-# Only with Codex: its 0.11 releases do not yet allow gen_agent 0.15.
-{:gen_agent, "~> 0.15.0", override: true}
+{:gen_agent_codex, "~> 0.11.1"}
 
 # supervision tree
 {GenAgentServer,

@@ -103,6 +103,11 @@ defmodule GenAgentServer.PublicError do
 
   defp delivery_failure(:invalid_text), do: "the backend rejected the text; it was not sent"
   defp delivery_failure(:invalid_from), do: "the backend rejected from; it was not sent"
+
+  defp delivery_failure(:no_session) do
+    "the agent has no session yet (it starts with its first prompt); it was not sent, so use submit"
+  end
+
   defp delivery_failure(:halted), do: "the agent is halted; it was not sent"
   defp delivery_failure(:not_found), do: "the agent stopped; it was not sent"
 

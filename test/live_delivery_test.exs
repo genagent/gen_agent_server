@@ -104,11 +104,21 @@ defmodule GenAgentServer.LiveDeliveryTest do
     test "without hooks the fallback is the error naming the alternatives" do
       start("w")
 
-      for text <- ["unsupported", "no-session"] do
-        assert {:error, {:hooks_not_enabled, "w"} = reason} = GenAgentServer.message("w", text)
-        assert PublicError.describe(reason) =~ "submit"
-        assert PublicError.describe(reason) =~ "agent_notify"
-      end
+      assert {:error, {:hooks_not_enabled, "w"} = reason} =
+               GenAgentServer.message("w", "unsupported")
+
+      assert PublicError.describe(reason) =~ "submit"
+      assert PublicError.describe(reason) =~ "agent_notify"
+    end
+
+    test "without hooks, no session yet is its own error" do
+      start("w")
+
+      assert {:error, {:delivery_failed, "w", :no_session} = reason} =
+               GenAgentServer.message("w", "no-session")
+
+      assert PublicError.describe(reason) =~ "no session yet"
+      assert PublicError.describe(reason) =~ "not sent"
     end
 
     test "other delivery errors are returned and never fall back" do

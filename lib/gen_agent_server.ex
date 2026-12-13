@@ -233,7 +233,8 @@ defmodule GenAgentServer do
 
     with {:ok, from} <- GenAgentServer.Hooks.validate(text, opts[:from]) do
       case deliver_live(name, text, from, role, opts) do
-        :fallback -> queue_for_hooks(name, text, from, role, opts)
+        :fallback -> queue_for_hooks(name, text, from, role, opts, false)
+        :no_session -> queue_for_hooks(name, text, from, role, opts, true)
         result -> result
       end
     end
@@ -267,9 +268,8 @@ defmodule GenAgentServer do
     :exit, _ -> {:error, :deliver_failed}
   end
 
-  defp delivery_error(_name, {:error, reason})
-       when reason in [:unsupported, :no_active_session],
-       do: :fallback
+  defp delivery_error(_name, {:error, :unsupported}), do: :fallback
+  defp delivery_error(_name, {:error, :no_active_session}), do: :no_session
 
   defp delivery_error(_name, {:error, {:unsupported, _}}), do: :fallback
 
@@ -283,9 +283,12 @@ defmodule GenAgentServer do
   defp delivery_kind({:invalid_from, _}), do: :invalid_from
   defp delivery_kind(_reason), do: :deliver_failed
 
-  defp queue_for_hooks(name, text, from, role, opts) do
+  # `live?`: the agent takes live delivery but has no session yet, so without
+  # hooks the error says that instead of naming hooks.
+  defp queue_for_hooks(name, text, from, role, opts, live?) do
     case GenAgentServer.Hooks.message(hooks_server(opts), name, text, from, role) do
       {:ok, pending} -> {:ok, %{"route" => "hook", "pending" => pending}}
+      {:error, :not_enabled} when live? -> {:error, {:delivery_failed, name, :no_session}}
       {:error, :not_enabled} -> not_enabled(name, role, opts)
       other -> other
     end

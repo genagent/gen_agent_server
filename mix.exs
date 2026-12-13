@@ -28,13 +28,11 @@ defmodule GenAgentServer.MixProject do
 
   defp deps do
     [
-      # override: gen_agent_codex 0.11 declares gen_agent only up to 0.14.
-      # Drop it once a Codex adapter release allows 0.15.
-      gen_agent_dep(:gen_agent, "~> 0.15.0", "", override: true),
+      gen_agent_dep(:gen_agent, "~> 0.15.0", "", []),
       {:telemetry, "~> 1.0"},
       # Backends are optional: install the ones you use.
       gen_agent_dep(:gen_agent_claude, "~> 0.9.0", "integrations/claude", optional: true),
-      gen_agent_dep(:gen_agent_codex, "~> 0.11.0", "integrations/codex", optional: true),
+      gen_agent_dep(:gen_agent_codex, "~> 0.11.1", "integrations/codex", optional: true),
       # MCP interface (stdio + HTTP) is optional.
       {:snodo, "~> 0.5.0", optional: true},
       # Process-group kill for Claude CLI turns (interrupt, watchdog, stop).
