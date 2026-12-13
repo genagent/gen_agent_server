@@ -81,6 +81,24 @@ defmodule GenAgentServer.PublicError do
 
   def describe(:invalid_event), do: "event must be an object"
 
+  # Tasks (experimental): messages the server wrote, never values from callers.
+  def describe(:tasks_disabled),
+    do:
+      "tasks are not enabled: start the server with a task store (--task-state PATH or GEN_AGENT_SERVER_TASK_STATE)"
+
+  def describe({:unknown_task, id}), do: "unknown task #{inspect(label(id))}"
+
+  def describe(:server_unavailable),
+    do: "the server did not answer in time; the outcome is unknown, so check before retrying"
+
+  def describe(:task_closed), do: "the task is closed and accepts no further changes"
+  def describe({:invalid_task, message}) when is_binary(message), do: message
+
+  def describe(:idempotency_conflict),
+    do: "idempotency_key was already used with a different request"
+
+  def describe({:task_store_failed, _}), do: "the task store failed; the change was not saved"
+
   def describe(reason) when is_atom(reason) or is_binary(reason), do: label(reason)
 
   def describe({:interrupt, {kind, reason}}) when is_atom(kind) and is_atom(reason),

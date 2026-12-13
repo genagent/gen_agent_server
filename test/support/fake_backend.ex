@@ -65,6 +65,10 @@ defmodule GenAgentServer.FakeBackend do
 
     :ets.insert(table(), {sid, history ++ [prompt]})
 
+    # The server follows a task's first prompt with its id; commands ignore it.
+    echo = prompt
+    [prompt | _] = String.split(prompt, "\n\n[This work is task ", parts: 2)
+
     stream =
       Stream.resource(
         fn -> :start end,
@@ -95,7 +99,7 @@ defmodule GenAgentServer.FakeBackend do
             tag = session.opts[:persona_tag] || "none"
 
             text =
-              "[#{tag}] #{prompt} | history=#{length(history)} | first=#{List.first(history) || "-"}"
+              "[#{tag}] #{echo} | history=#{length(history)} | first=#{List.first(history) || "-"}"
 
             text =
               if prompt == "env", do: text <> " | env=#{inspect(session.opts[:env])}", else: text
