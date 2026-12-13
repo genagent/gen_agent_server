@@ -36,7 +36,7 @@ defmodule GenAgentServer.PublicError do
 
   def describe(:hooks_with_settings),
     do:
-      "the hooks option cannot be combined with the settings option yet: the server provides settings for hooks"
+      "the hooks option cannot be combined with the settings option or --settings in extra_args yet: the server provides settings for hooks"
 
   def describe({:hooks_unavailable, :no_http}),
     do:
@@ -47,7 +47,8 @@ defmodule GenAgentServer.PublicError do
       "the hooks option needs a runner token file (--runner-token-file): hooks authenticate with the runner token"
 
   def describe(:hooks_with_bare),
-    do: "the hooks option cannot be combined with bare: true: Claude skips hooks in bare mode"
+    do:
+      "the hooks option cannot be combined with bare: true or --bare in extra_args: Claude skips hooks in bare mode"
 
   def describe({:message_agent_not_running, agent}),
     do:

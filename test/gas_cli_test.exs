@@ -195,20 +195,21 @@ defmodule GasCliTest do
       )
     end
 
-    args = ["--agent", "w", "--url", url, "--token-file=" <> token]
+    args = ["--agent", "w", "--generation", "g1", "--url", url, "--token-file=" <> token]
 
     # The fake server replies without output: nothing is printed.
     assert {"", 0} = hook.(args, event)
 
     assert sent_args() == %{
              "agent" => "w",
+             "generation" => "g1",
              "event" => %{"hook_event_name" => "PostToolUse", "tool_name" => "Bash"}
            }
 
     # Missing flags: one line on stderr (merged here), still exit 0, even
     # though the environment names a server.
-    assert {"gas hook: hook arguments are missing (--agent, --url, --token-file)\n", 0} =
-             hook.([], event)
+    assert {"gas hook: hook arguments are missing (--agent, --generation, --url, --token-file)\n",
+            0} = hook.([], event)
 
     {out, 0} = hook.(args, write!(dir, "bad.json", "secret-content"))
     assert out == "gas hook: invalid hook event on stdin\n"

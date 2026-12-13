@@ -5,7 +5,7 @@
   gas tools                             list tools
   gas watch JOB_ID [JOB_ID ...] [--interval SECONDS] [--timeout SECONDS]
                                         follow job summaries (see gas watch --help)
-  gas hook --agent NAME --url URL --token-file PATH
+  gas hook --agent NAME --generation G --url URL --token-file PATH
                                         provider hook command (experimental; set up by
                                         the server for agents with hooks: true). Reads
                                         one hook event on stdin, prints hook output or
@@ -268,22 +268,39 @@ def watch(argv):
     return 1 if expired else 0
 
 
+# One deadline for all of `gas hook`: stdin, the request and the output. The
+# work gets HOOK_WORK seconds; the rest of HOOK_TIMEOUT is for reporting a
+# timeout on stderr, best effort. Then the process exits 0 regardless.
 HOOK_TIMEOUT = 3.0
+HOOK_WORK = 2.8
 # Only these event fields go to the server: never tool input, output or prompts.
 HOOK_FIELDS = ("hook_event_name", "tool_name")
-
-
-HOOK_FLAGS = ("--agent", "--url", "--token-file")
+# Events whose output can carry additionalContext.
+HOOK_CONTEXT_EVENTS = ("PostToolUse", "UserPromptSubmit")
+HOOK_FLAGS = ("--agent", "--generation", "--url", "--token-file")
 
 
 class HookError(Exception):
     pass
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect would carry the runner token to another origin: refuse it."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+# No proxies (an inherited http_proxy would receive the runner token) and no
+# redirects.
+hook_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+
 def hook_args(argv):
-    """Parse --agent, --url and --token-file (each once, nonempty; "--flag value" or
-    "--flag=value"). The GEN_AGENT_SERVER_* variables are ignored on purpose: Claude Code
-    applies the env of the user's settings to hook commands, which can name another server."""
+    """Parse --agent, --generation, --url and --token-file (each once, nonempty;
+    "--flag value" or "--flag=value"). The GEN_AGENT_SERVER_* variables are ignored on
+    purpose: Claude Code applies the env of the user's settings to hook commands, which can
+    name another server."""
     values = {}
     i = 0
     while i < len(argv):
@@ -298,68 +315,134 @@ def hook_args(argv):
         values[flag] = value
         i += 1
     if any(not values.get(flag) for flag in HOOK_FLAGS):
-        raise HookError("hook arguments are missing (--agent, --url, --token-file)")
-    return values["--agent"], values["--url"], values["--token-file"]
+        raise HookError("hook arguments are missing (" + ", ".join(HOOK_FLAGS) + ")")
+    return tuple(values[flag] for flag in HOOK_FLAGS)
 
 
-def hook_call(argv, replies):
-    """Read the event from stdin, call hook_event, and put the output (or an error) on replies."""
+def write_all(fd, data):
+    """Write to a raw descriptor; any failure (closed, broken pipe) is ignored."""
     try:
-        agent, hook_url, hook_token_file = hook_args(argv)
-        try:
-            event = json.loads(sys.stdin.buffer.read().decode("utf-8"))
-        except (ValueError, RecursionError, UnicodeDecodeError):
-            raise HookError("invalid hook event on stdin")
-        if not isinstance(event, dict):
-            raise HookError("invalid hook event on stdin")
-        event = {k: event[k] for k in HOOK_FIELDS if isinstance(event.get(k), str)}
-        try:
-            with open(os.path.expanduser(hook_token_file)) as f:
-                token = f.read().strip()
-        except OSError:
-            raise HookError("cannot read the token file")
-        payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                   "params": {"name": "hook_event", "arguments": {"agent": agent, "event": event}}}
-        hook_headers = dict(headers, authorization="Bearer " + token)
-        req = urllib.request.Request(hook_url, json.dumps(payload).encode(), hook_headers)
-        try:
-            with urllib.request.urlopen(req, timeout=HOOK_TIMEOUT) as r:
-                raw = r.read().decode()
-        except (OSError, http.client.HTTPException):
-            raise HookError("server request failed")
-        try:
-            if raw.startswith("event:") or raw.startswith("data:"):
-                raw = [l[5:].strip() for l in raw.splitlines() if l.startswith("data:")][-1]
-            result = json.loads(raw)["result"]
-        except (ValueError, KeyError, IndexError, TypeError, RecursionError):
-            raise HookError("invalid server reply")
-        if not isinstance(result, dict) or result.get("isError"):
-            raise HookError("hook_event failed")
-        content = result.get("structuredContent")
-        output = content.get("output") if isinstance(content, dict) else None
-        replies.put(output if isinstance(output, dict) else None)
-    except HookError as exc:
-        replies.put(exc)
+        while data:
+            data = data[os.write(fd, data):]
     except Exception:
-        replies.put(HookError("hook failed"))
+        pass
+
+
+def reserve_std_fds():
+    """Put /dev/null on closed standard descriptors, so a socket or file opened later
+    cannot take fd 1 or 2 and receive hook output."""
+    for fd in (0, 1, 2):
+        try:
+            os.fstat(fd)
+        except OSError:
+            try:
+                os.open(os.devnull, os.O_RDWR)
+            except OSError:
+                pass
+
+
+def read_stdin():
+    chunks = []
+    while True:
+        chunk = os.read(0, 65536)
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+
+
+def hook_output(raw, event_name):
+    """The hook output from a hook_event reply, rebuilt from the expected fields only."""
+    try:
+        if raw.startswith("event:") or raw.startswith("data:"):
+            raw = [l[5:].strip() for l in raw.splitlines() if l.startswith("data:")][-1]
+        reply = json.loads(raw)
+        result = reply["result"]
+    except (ValueError, KeyError, IndexError, TypeError, RecursionError):
+        raise HookError("invalid server reply")
+    if not isinstance(result, dict):
+        raise HookError("invalid server reply")
+    if result.get("isError"):
+        raise HookError("hook_event failed")
+    content = result.get("structuredContent")
+    if not isinstance(content, dict) or content.get("ok") is not True:
+        raise HookError("invalid server reply")
+    output = content.get("output")
+    if output is None:
+        return None
+    specific = output.get("hookSpecificOutput") if isinstance(output, dict) else None
+    if (not isinstance(specific, dict) or set(output) != {"hookSpecificOutput"}
+            or event_name not in HOOK_CONTEXT_EVENTS
+            or specific.get("hookEventName") != event_name
+            or not isinstance(specific.get("additionalContext"), str)):
+        raise HookError("invalid server reply")
+    return {"hookSpecificOutput": {"hookEventName": event_name,
+                                   "additionalContext": specific["additionalContext"]}}
+
+
+def hook_call(argv, deadline):
+    """Read the event from stdin and call hook_event. Returns the output or None."""
+    agent, generation, hook_url, hook_token_file = hook_args(argv)
+    try:
+        event = json.loads(read_stdin().decode("utf-8"))
+    except (OSError, ValueError, RecursionError, UnicodeDecodeError):
+        raise HookError("invalid hook event on stdin")
+    if not isinstance(event, dict):
+        raise HookError("invalid hook event on stdin")
+    event = {k: event[k] for k in HOOK_FIELDS if isinstance(event.get(k), str)}
+    try:
+        with open(os.path.expanduser(hook_token_file)) as f:
+            token = f.read().strip()
+    except (OSError, ValueError):
+        raise HookError("cannot read the token file")
+    payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "hook_event", "arguments": {
+                   "agent": agent, "generation": generation, "event": event}}}
+    hook_headers = dict(headers, authorization="Bearer " + token)
+    try:
+        req = urllib.request.Request(hook_url, json.dumps(payload).encode(), hook_headers)
+        # Past the deadline on purpose: the main thread reports the timeout.
+        timeout = max(0.05, deadline - time.monotonic()) + 1.0
+        with hook_opener.open(req, timeout=timeout) as r:
+            raw = r.read().decode()
+    except TimeoutError:
+        raise HookError("timed out")
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise HookError("timed out")
+        raise HookError("server request failed")
+    except (OSError, ValueError, UnicodeDecodeError, http.client.HTTPException):
+        raise HookError("server request failed")
+    return hook_output(raw, event.get("hook_event_name"))
+
+
+def hook_run(argv, deadline, done):
+    try:
+        output = hook_call(argv, deadline)
+        if output is not None:
+            write_all(1, (json.dumps(output, separators=(",", ":")) + "\n").encode())
+    except HookError as exc:
+        write_all(2, ("gas hook: %s\n" % exc).encode())
+    except BaseException:
+        write_all(2, b"gas hook: hook failed\n")
+    finally:
+        done.set()
 
 
 def hook(argv):
-    """Provider hook entry point. Always exits 0: hooks fail open and never block the agent."""
-    replies = queue.Queue()
-    threading.Thread(target=hook_call, args=(argv, replies), daemon=True).start()
+    """Provider hook entry point. Always exits 0 within HOOK_TIMEOUT, silently when
+    stdout or stderr is unavailable or blocks: hooks fail open and never block the agent."""
     try:
-        reply = replies.get(timeout=HOOK_TIMEOUT)
-    except queue.Empty:
-        reply = HookError("timed out")
-    except KeyboardInterrupt:
-        reply = HookError("interrupted")
-    try:
-        if isinstance(reply, HookError):
-            print("gas hook: " + str(reply), file=sys.stderr)
-        elif reply is not None:
-            print(json.dumps(reply, separators=(",", ":")), flush=True)
-    except (OSError, ValueError):
+        start = time.monotonic()
+        reserve_std_fds()
+        done = threading.Event()
+        threading.Thread(target=hook_run, args=(argv, start + HOOK_WORK, done),
+                         daemon=True).start()
+        if not done.wait(max(0.0, start + HOOK_WORK - time.monotonic())):
+            reporter = threading.Thread(target=write_all, args=(2, b"gas hook: timed out\n"),
+                                        daemon=True)
+            reporter.start()
+            reporter.join(max(0.0, start + HOOK_TIMEOUT - time.monotonic()))
+    except BaseException:
         pass
     return 0
 
@@ -367,13 +450,11 @@ def hook(argv):
 if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
     print(__doc__); sys.exit(0)
 if sys.argv[1] == "hook":
-    # Exit without flushing a broken stdout or waiting on the request thread.
-    code = hook(sys.argv[2:])
+    # Exit without flushing streams or waiting on threads that may be blocked.
     try:
-        sys.stdout.flush()
-    except OSError:
-        pass
-    os._exit(code)
+        hook(sys.argv[2:])
+    finally:
+        os._exit(0)
 if sys.argv[1] == "watch":
     sys.exit(watch(sys.argv[2:]))
 load_token()

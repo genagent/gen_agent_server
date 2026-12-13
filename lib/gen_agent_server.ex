@@ -223,11 +223,14 @@ defmodule GenAgentServer do
 
   @doc false
   # Called by `bin/gas hook` through the hook_event tool. Returns
-  # `{:ok, output | nil}`: output is the hook's JSON reply, if any.
+  # `{:ok, output | nil}`: output is the hook's JSON reply, if any. Option
+  # `:generation` is the launch generation from the hook command; a missing
+  # or stale one gets no output and drains nothing.
   def hook_event(name, event, opts \\ []) do
     role = if opts[:actor] == :runner, do: :runner, else: :admin
+    server = hooks_server(opts)
 
-    case GenAgentServer.Hooks.event(hooks_server(opts), name, event, role) do
+    case GenAgentServer.Hooks.event(server, name, event, opts[:generation], role) do
       {:error, :not_enabled} -> not_enabled(name, role, opts)
       other -> other
     end

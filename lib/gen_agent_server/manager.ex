@@ -71,6 +71,11 @@ defmodule GenAgentServer.Manager do
       seq: 0
     }
 
+    # Hooks outlives a manager crash (rest_for_one): forget the previous
+    # manager's agents before any launch registers new ones, so no inbox
+    # stays reachable for an agent this manager does not know.
+    if state.hooks_server, do: GenAgentServer.Hooks.reset(state.hooks_server)
+
     {:ok, state, {:continue, {:boot, definitions}}}
   end
 
@@ -476,8 +481,6 @@ defmodule GenAgentServer.Manager do
 
   def handle_info({:DOWN, mon, :process, _pid, reason}, s) do
     {n, monitors} = Map.pop(s.monitors, mon)
-    # Messages are refused until a restart (launch) enables hooks again.
-    if n, do: stopped_hooks(s, n)
 
     s = %{
       s
@@ -702,22 +705,26 @@ defmodule GenAgentServer.Manager do
     Persona.resolve(s.base, persona, spec)
   end
 
-  # Checked before an update halts the running agent.
-  defp resolve_opts(s, spec, n) do
+  # Checked before an update halts the running agent (no generation: the hook
+  # wiring is checked, not produced). A launch passes its generation, which
+  # goes into the hook command.
+  defp resolve_opts(s, spec, n, generation \\ nil) do
+    target = if generation, do: {n, generation}
+
     with {:ok, persona} <- Persona.effective(s.personas, spec["persona"]),
-         {:ok, {_, _, _, _, hooks?}} = ok <- validate(s, persona, spec, n),
+         {:ok, {_, _, _, _, hooks?}} = ok <- validate(s, persona, spec, target),
          :ok <- hooks_access(hooks?, spec),
          do: ok
   end
 
   # Server options are split off before the backend sees the rest:
   # `watchdog_ms` configures the GenAgent process, `hooks` makes the server
-  # add provider hook settings and env (see GenAgentServer.Hooks).
+  # add provider hook settings (see GenAgentServer.Hooks).
   @runner_keys ["watchdog_ms", "hooks"]
 
-  # `name` is the agent being launched; nil when validating a persona, which
-  # checks the hook wiring without producing it.
-  defp validate(s, persona, agent, name \\ nil) do
+  # `target` is `{name, generation}` of the launch; nil when only validating,
+  # which checks the hook wiring without producing it.
+  defp validate(s, persona, agent, target \\ nil) do
     {backend, options} = Persona.resolve(s.base, persona, agent)
     {runner, options} = Map.split(options, @runner_keys)
     {hooks, runner} = Map.pop(runner, "hooks")
@@ -726,7 +733,7 @@ defmodule GenAgentServer.Manager do
       {:ok, spec} ->
         with {:ok, runner} <- runner_opts(runner),
              {:ok, hooks?} <- hooks_flag(hooks),
-             {:ok, options} <- with_hooks(s, hooks?, spec, backend, options, name),
+             {:ok, options} <- with_hooks(s, hooks?, spec, backend, options, target),
              {:ok, opts} <- Backends.validate(spec, options, s.scrub_env),
              do: {:ok, {backend, spec.module, opts, runner, hooks?}}
 
@@ -739,10 +746,10 @@ defmodule GenAgentServer.Manager do
   defp hooks_flag(nil), do: {:ok, false}
   defp hooks_flag(v), do: {:error, {:invalid_option, "hooks", v}}
 
-  defp with_hooks(_s, false, _spec, _backend, options, _name), do: {:ok, options}
+  defp with_hooks(_s, false, _spec, _backend, options, _target), do: {:ok, options}
 
-  defp with_hooks(s, true, spec, backend, options, name),
-    do: GenAgentServer.Hooks.wire(spec, backend, options, s.hooks, name)
+  defp with_hooks(s, true, spec, backend, options, target),
+    do: GenAgentServer.Hooks.wire(spec, backend, options, s.hooks, target)
 
   # The hook calls back with the runner token, so it can reach only agents
   # runners may reach.
@@ -752,15 +759,14 @@ defmodule GenAgentServer.Manager do
 
   defp hooks_access(false, _spec), do: :ok
 
-  defp enable_hooks(%{hooks_server: nil}, _n, _hooks?, _spec), do: :ok
+  # Each launch registers its generation and pid; Hooks monitors the pid, so
+  # a stopped or crashed agent refuses messages and its callbacks.
+  defp register_hooks(%{hooks_server: nil}, _n, _hooks?, _spec, _gen, _pid), do: :ok
 
-  defp enable_hooks(s, n, true, spec),
-    do: GenAgentServer.Hooks.enable(s.hooks_server, n, runner_access?(spec))
+  defp register_hooks(s, n, true, spec, generation, pid),
+    do: GenAgentServer.Hooks.launched(s.hooks_server, n, generation, pid, runner_access?(spec))
 
-  defp enable_hooks(s, n, false, _spec), do: disable_hooks(s, n)
-
-  defp stopped_hooks(%{hooks_server: nil}, _n), do: :ok
-  defp stopped_hooks(s, n), do: GenAgentServer.Hooks.stopped(s.hooks_server, n)
+  defp register_hooks(s, n, false, _spec, _gen, _pid), do: disable_hooks(s, n)
 
   defp disable_hooks(%{hooks_server: nil}, _n), do: :ok
   defp disable_hooks(s, n), do: GenAgentServer.Hooks.disable(s.hooks_server, n)
@@ -926,10 +932,12 @@ defmodule GenAgentServer.Manager do
   # Returns the spec as launched, which the caller must store and save: its
   # session id is cleared when the stored one was invalid or unusable.
   defp launch(n, spec, s) do
-    with {:ok, {backend, mod, opts, runner, hooks?}} <- resolve_opts(s, spec, n) do
+    # Unique per launch: session reports from a superseded launch are ignored,
+    # and so are hook callbacks (it is the hook command's generation).
+    launch_ref = random_id(8)
+
+    with {:ok, {backend, mod, opts, runner, hooks?}} <- resolve_opts(s, spec, n, launch_ref) do
       spec = spec |> bind_session(backend) |> clean_session(n)
-      # Unique per launch: session reports from a superseded launch are ignored.
-      launch_ref = random_id(8)
 
       agent_opts =
         runner ++
@@ -946,7 +954,7 @@ defmodule GenAgentServer.Manager do
       case start_resumed(n, agent_opts, spec["session_id"]) do
         {:ok, pid, started_with} ->
           mon = Process.monitor(pid)
-          enable_hooks(s, n, hooks?, spec)
+          register_hooks(s, n, hooks?, spec, launch_ref, pid)
 
           {:ok,
            %{
@@ -979,7 +987,6 @@ defmodule GenAgentServer.Manager do
         if mon, do: Process.demonitor(mon, [:flush])
         GenAgent.stop(n)
         wait_unregistered(n, pid)
-        stopped_hooks(s, n)
 
         %{
           s

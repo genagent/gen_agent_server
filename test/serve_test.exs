@@ -136,7 +136,9 @@ defmodule GenAgentServer.ServeTest do
     [%{"hooks" => [%{"command" => command}]}] =
       JSON.decode!(opts[:settings])["hooks"]["PostToolUse"]
 
-    assert command =~ " hook --agent 'hooked' --url '#{url}' --token-file '#{runner}'"
+    assert command =~
+             ~r/ hook --agent 'hooked' --generation '[0-9a-f]{16}' --url '#{Regex.escape(url)}' --token-file '#{Regex.escape(runner)}'\z/
+
     refute inspect(opts) =~ File.read!(runner)
     :ok = GenAgentServer.stop_agent("hooked")
   end

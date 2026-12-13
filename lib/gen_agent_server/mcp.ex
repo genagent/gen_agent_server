@@ -394,11 +394,17 @@ if Code.ensure_loaded?(Snodo.Server) do
         required: true
       )
 
+      argument("generation", :string,
+        required: true,
+        description: "The launch generation from the hook command."
+      )
+
       @impl true
-      def call(%{"agent" => n, "event" => event}, ctx),
+      def call(%{"agent" => n, "event" => event} = a, ctx),
         do:
           GenAgentServer.MCP.Helpers.reply(
             GenAgentServer.hook_event(n, event,
+              generation: a["generation"],
               actor: GenAgentServer.MCP.Helpers.actor(ctx),
               server: GenAgentServer.MCP.instance()
             ),
