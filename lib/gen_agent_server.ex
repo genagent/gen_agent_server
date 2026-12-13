@@ -255,8 +255,9 @@ defmodule GenAgentServer do
 
   @doc """
   Queue a prompt on an agent. Returns a job id immediately.
-  A non-nil `:label` must convert to a UTF-8 string, otherwise returns
-  `{:error, :invalid_label}` before admission.
+  A non-nil `:label` must be a UTF-8 binary, atom or number. Atoms and
+  numbers become strings. Other values return `{:error, :invalid_label}`
+  before admission.
   """
   def submit(agent, prompt, opts \\ []) when is_binary(prompt) do
     with {:ok, label} <- normalize_label(opts[:label]) do
@@ -267,12 +268,13 @@ defmodule GenAgentServer do
 
   defp normalize_label(nil), do: {:ok, nil}
 
-  defp normalize_label(value) do
-    label = to_string(value)
-    if String.valid?(label), do: {:ok, label}, else: {:error, :invalid_label}
-  rescue
-    _ -> {:error, :invalid_label}
+  defp normalize_label(value) when is_atom(value) or is_number(value), do: {:ok, to_string(value)}
+
+  defp normalize_label(value) when is_binary(value) do
+    if String.valid?(value), do: {:ok, value}, else: {:error, :invalid_label}
   end
+
+  defp normalize_label(_), do: {:error, :invalid_label}
 
   defp submit_job(agent, prompt, meta, opts) do
     # Jobs never waits on the manager: for an agent it has not heard of yet, we

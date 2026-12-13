@@ -12,14 +12,10 @@ defmodule GenAgentServer.JobStore.Writer do
     if opts[:name], do: GenServer.start_link(__MODULE__, opts, name: opts[:name]), else: :ignore
   end
 
-  def load(name, timeout \\ 10_000)
-  def load(nil, _timeout), do: JobStore.Memory.load(nil)
-
-  def load(name, timeout) do
-    GenServer.call(name, :load, timeout)
-  catch
-    :exit, {:timeout, _} -> {:error, {:writer_load_timeout, timeout}}
-  end
+  # A timed-out call leaves its load in the mailbox. Retrying behind it can
+  # keep Jobs restarting indefinitely even when every load succeeds.
+  def load(nil), do: JobStore.Memory.load(nil)
+  def load(name), do: GenServer.call(name, :load, :infinity)
 
   @healthy %{"kind" => "memory", "ok" => true, "failures" => 0, "last_error_at" => nil}
   def health(nil), do: Map.put(@healthy, "queue", 0)

@@ -205,8 +205,8 @@ The server never replays the prompt. It tries to interrupt
 surviving turns on persistent agents and disposes of orphaned one-off
 agents. Lost jobs have no usage or cost. Recovery never adds to usage totals.
 
-The mode 0600 JSON lines log stores the admin job view at acceptance and
-settlement. Jobs that wait in the scheduler also get an update at dispatch.
+The mode 0600 JSON lines log stores the admin job view at acceptance,
+dispatch and settlement.
 The log includes ID, agent, persona, backend, ephemeral flag, label,
 status, timestamps, prompt preview (up to 200 bytes plus an ellipsis),
 progress summary, result including session ID, public error and error info,
@@ -230,10 +230,14 @@ can leave history missing or stale. In that case neither an unknown ID
 nor a missing start time rules out execution. Admin `monitor` reports
 `job_store.kind`, `ok`, `failures`, `last_error_at` and `queue`. The queue
 is the current writer mailbox length. It can grow even while `ok` is true.
-The writer has 30 seconds to shut down. Recovery fails if loading the log
-takes more than 10 seconds, including time waiting behind writes. A successful
-write restores `ok` without repairing earlier gaps. Each streak of failures
-logs one warning.
+A successful write restores `ok` without repairing earlier gaps. Each
+streak of failures logs one warning.
+
+Recovery waits for earlier writes and the load to finish without a timeout.
+During an orderly shutdown under an application supervision tree, the
+writer has up to 30 seconds to drain its queue. `mix gen_agent_server.serve`
+starts the server outside that tree, so stopping the VM can drop queued
+writes and leave the same gaps in history.
 
 ### Usage and telemetry
 
@@ -310,9 +314,9 @@ Use MCP `resources/list` to discover the schema resources. Read
 `gen-agent-server://schemas` with `resources/read` for a small index of
 tools with published schemas. Fetch just the version you need.
 
-The current contract, `gen-agent-server://schemas/monitor/v3`, adds the
-writer queue length to admin store health. The v1 and v2 resources remain
-available for older responses. Each version describes the
+The current contract, `gen-agent-server://schemas/monitor/v2`, adds lost
+job counts and admin store health, including the writer queue length.
+The v1 resource remains available for older responses. Each version describes the
 `structuredContent` of successful `monitor` calls using JSON Schema
 2020-12. Check `isError` before validating a result. The schema describes
 both admin and runner responses. It contains no job data and reading it

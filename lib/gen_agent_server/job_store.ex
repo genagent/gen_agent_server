@@ -11,10 +11,10 @@ defmodule GenAgentServer.JobStore do
   No separate full prompt, stream events, pids, refs or monitors are stored.
   A short prompt fits in the preview and a result can quote its input.
 
-  Jobs queues a write before dispatching to the agent. Only the cast
-  precedes dispatch, so a failed save or shutdown before the disk write
-  completes can leave a gap. Jobs waiting for a scheduler slot also get
-  an initial queued record with no started_at. Admin monitor reports
+  Jobs queues an acceptance record with no started_at before attempting
+  dispatch, then a running record before sending the request to the agent.
+  Only the casts precede dispatch, so a failed save or shutdown before
+  the disk writes complete can leave a gap. Admin monitor reports
   failures and the writer mailbox length without job content.
 
   On VM shutdown, agents can stop before Jobs. Their shutdown can settle

@@ -197,12 +197,13 @@ defmodule GenAgentServer.Jobs do
           cost_usd: nil
         }
 
+        # Dispatch can fail immediately during shutdown, when we deliberately
+        # skip saving the failure. Always enqueue acceptance first.
+        Writer.put(s.writer, job, priv)
         :ets.insert(s.table, {id, job, priv})
         emit(:submitted, job, %{system_time: System.system_time()})
         s = record_change(s, id, "queued")
         s = dispatch_pending(%{s | pending: s.pending ++ [id]})
-        # Immediate dispatch already queued the acceptance write with started_at.
-        if s.writer && id in s.pending, do: Writer.put(s.writer, job, priv)
         {:reply, {:ok, id}, s}
     end
   end

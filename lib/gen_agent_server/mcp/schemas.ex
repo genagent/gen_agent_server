@@ -158,18 +158,19 @@ if Code.ensure_loaded?(Snodo.Server) do
     @impl true
     def read(_params, _context), do: {:ok, schema()}
 
-    def schema do
+    defp schema do
       schema = GenAgentServer.MCP.Schemas.MonitorV1.schema()
       count = %{"type" => "integer", "minimum" => 0}
 
       health = %{
         "type" => "object",
         "additionalProperties" => false,
-        "required" => ~w(kind ok failures last_error_at),
+        "required" => ~w(kind ok failures last_error_at queue),
         "properties" => %{
           "kind" => %{"enum" => ~w(memory file custom)},
           "ok" => %{"type" => "boolean"},
           "failures" => count,
+          "queue" => count,
           "last_error_at" => %{"type" => ["string", "null"]}
         }
       }
@@ -197,31 +198,6 @@ if Code.ensure_loaded?(Snodo.Server) do
     end
   end
 
-  defmodule GenAgentServer.MCP.Schemas.MonitorV3 do
-    @moduledoc false
-    use Snodo.Resource.Simple,
-      uri: "gen-agent-server://schemas/monitor/v3",
-      name: "monitor_output_schema_v3",
-      title: "monitor output schema (v3)",
-      description: "Monitor responses including the admin job store writer queue.",
-      mime_type: "application/json"
-
-    @impl true
-    def read(_params, _context) do
-      schema = GenAgentServer.MCP.Schemas.MonitorV2.schema()
-      [admin, runner] = schema["oneOf"]
-
-      admin =
-        update_in(admin, ["properties", "job_store"], fn health ->
-          health
-          |> put_in(["properties", "queue"], %{"type" => "integer", "minimum" => 0})
-          |> update_in(["required"], &["queue" | &1])
-        end)
-
-      {:ok, %{schema | "$id" => definition().uri, "oneOf" => [admin, runner]}}
-    end
-  end
-
   defmodule GenAgentServer.MCP.Schemas.Index do
     @moduledoc false
     use Snodo.Resource.Simple,
@@ -233,12 +209,12 @@ if Code.ensure_loaded?(Snodo.Server) do
 
     @impl true
     def read(_params, _context) do
-      alias GenAgentServer.MCP.Schemas.{MonitorV1, MonitorV2, MonitorV3}
+      alias GenAgentServer.MCP.Schemas.{MonitorV1, MonitorV2}
 
       {:ok,
        %{
          "schemas" =>
-           for {module, version} <- [{MonitorV1, 1}, {MonitorV2, 2}, {MonitorV3, 3}] do
+           for {module, version} <- [{MonitorV1, 1}, {MonitorV2, 2}] do
              %{uri: uri, mime_type: mime_type} = module.definition()
              %{"tool" => "monitor", "version" => version, "uri" => uri, "mimeType" => mime_type}
            end

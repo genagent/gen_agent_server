@@ -105,6 +105,16 @@ defmodule GenAgentServer.JobStoreTest do
     refute File.exists?(path)
   end
 
+  test "shutdown retains acceptance even when dispatch fails immediately", %{opts: opts} do
+    boot([vm_stopping?: fn -> true end] ++ opts)
+    target = GenServer.call(Server.Manager, {:job_target, @agent})
+    send(Server.Jobs, {:agent_target, @agent, %{target | pid: nil, seq: target.seq + 1}})
+    assert {:ok, id} = Server.submit(@agent, "never sent")
+    assert {:ok, %{"status" => "failed", "started_at" => nil}} = Server.get_job(id)
+    crash_jobs()
+    assert {:ok, %{"status" => "lost", "started_at" => nil}} = Server.get_job(id)
+  end
+
   test "shutdown keeps completed work and recovers running and waiting jobs as lost", %{
     opts: opts
   } do
@@ -143,17 +153,30 @@ defmodule GenAgentServer.JobStoreTest do
     assert Server.monitor(role: :runner)["retained_terminal"]["completed"] == 1
   end
 
-  test "normalizes labels before acceptance and rejects unencodable labels", %{opts: opts} do
+  test "only UTF-8 binaries, atoms and numbers are accepted as labels", %{opts: opts} do
     boot(opts)
 
-    for label <- [{:pr, 1}, <<255>>, [0x110000]] do
+    for label <- [{:pr, 1}, %{}, <<255>>, [], [97, 98], ["ab", "cd"], [0x110000]] do
       assert {:error, :invalid_label} = Server.submit(@agent, "invalid", label: label)
     end
 
+    assert {:ok, %{"isError" => true}} =
+             Snodo.Client.call_tool(client(:admin), "submit", %{
+               "agent" => @agent,
+               "prompt" => "invalid",
+               "label" => ["x", "y"]
+             })
+
     assert [] = Server.list_jobs()
-    assert {:ok, %{"label" => "review"} = job} = Server.ask(@agent, "hi", label: :review)
+
+    jobs =
+      for {label, expected} <- [{"hi", "hi"}, {:review, "review"}, {42, "42"}, {1.5, "1.5"}] do
+        assert {:ok, %{"label" => ^expected} = job} = Server.ask(@agent, "hi", label: label)
+        job
+      end
+
     crash_jobs()
-    assert {:ok, ^job} = Server.get_job(job["id"])
+    for job <- jobs, do: assert({:ok, ^job} = Server.get_job(job["id"]))
     assert Server.monitor()["job_store"]["failures"] == 0
   end
 
@@ -240,7 +263,7 @@ defmodule GenAgentServer.JobStoreTest do
     assert Enum.at(projected, 1)["error"] == "backend_error"
     {:ok, abandoned} = Server.submit(@agent, "slow:15000")
     drain()
-    assert Enum.count(File.stream!(path)) == 9
+    assert Enum.count(File.stream!(path)) == 13
     assert Bitwise.band(File.stat!(path).mode, 0o777) == 0o600
     refute File.read!(path) =~ "sk-TEST-SECRET"
 
@@ -295,7 +318,10 @@ defmodule GenAgentServer.JobStoreTest do
     cursor = Server.job_changes()["cursor"]
     drain()
     log = File.read!(path)
-    assert Enum.count(File.stream!(path)) == 2
+
+    assert Enum.map(File.stream!(path), &JSON.decode!(&1)["put"]["job"]["status"]) ==
+             ~w(queued running queued)
+
     refute log =~ "hidden-prompt"
     refute log =~ "private-event"
     crash_jobs()
@@ -380,18 +406,21 @@ defmodule GenAgentServer.JobStoreTest do
         assert_receive {:saving, writer}, 2000
         assert {:ok, %{"status" => "completed"}} = Server.await(id, 2000)
         assert Server.monitor()["job_store"]["queue"] >= 1
-        assert {:error, {:writer_load_timeout, 0}} = Writer.load(Writer, 0)
         assert Writer.child_spec([]).shutdown == 30_000
         send(writer, :release)
-        assert_receive {:saving, ^writer}, 2000
-        send(writer, :release)
+
+        for _ <- 1..2 do
+          assert_receive {:saving, ^writer}, 2000
+          send(writer, :release)
+        end
+
         sweep()
       end)
 
     assert length(String.split(log, "job store write failed")) == 2
     refute log =~ "sensitive detail"
 
-    assert %{"kind" => "custom", "ok" => false, "failures" => 3, "last_error_at" => timestamp} =
+    assert %{"kind" => "custom", "ok" => false, "failures" => 4, "last_error_at" => timestamp} =
              Server.monitor()["job_store"]
 
     assert {:ok, _, _} = DateTime.from_iso8601(timestamp)
@@ -399,17 +428,17 @@ defmodule GenAgentServer.JobStoreTest do
 
     {:ok, _} = Server.ask(@agent, "saved")
 
-    for _ <- 1..2 do
+    for _ <- 1..3 do
       assert_receive {:saving, writer}, 2000
       send(writer, :success)
     end
 
     drain()
 
-    assert %{"ok" => true, "failures" => 3, "last_error_at" => ^timestamp} =
+    assert %{"ok" => true, "failures" => 4, "last_error_at" => ^timestamp} =
              Server.monitor()["job_store"]
 
     assert capture_log(fn -> sweep() end) =~ "job store write failed"
-    assert %{"ok" => false, "failures" => 4} = Server.monitor()["job_store"]
+    assert %{"ok" => false, "failures" => 5} = Server.monitor()["job_store"]
   end
 end
