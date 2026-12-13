@@ -144,6 +144,43 @@ defmodule GenAgentServer.ServeTest do
   end
 
   @tag :tmp_dir
+  test "the hook URL names the parsed listener address, which the request gate accepts", %{
+    tmp_dir: dir
+  } do
+    admin = Path.join(dir, "admin")
+    runner = Path.join(dir, "runner")
+    url = serve(dir, admin, ["--host", "127.1", "--runner-token-file", runner])
+
+    assert {:ok, "hooked"} =
+             GenAgentServer.start_agent("hooked",
+               backend: "claude",
+               runner_access: true,
+               options: %{"hooks" => true}
+             )
+
+    %GenAgent.Backends.Claude{opts: opts} =
+      :gen_statem.call(GenAgent.whereis("hooked"), :get_backend_session)
+
+    [%{"hooks" => [%{"command" => command}]}] =
+      JSON.decode!(opts[:settings])["hooks"]["PostToolUse"]
+
+    [_, hook_url] = Regex.run(~r/ --url '([^']+)'/, command)
+    assert url =~ ~r{\Ahttp://127\.0\.0\.1:\d+/mcp\z}
+    assert hook_url == url
+
+    assert {:ok, 200, _, _} =
+             initialize(hook_url, [{"authorization", "Bearer " <> File.read!(runner)}])
+
+    :ok = GenAgentServer.stop_agent("hooked")
+  end
+
+  test "hook_url renders the address canonically, with brackets for IPv6" do
+    assert Serve.hook_url({127, 0, 0, 1}, 4790) == "http://127.0.0.1:4790/mcp"
+    assert Serve.hook_url({0, 0, 0, 0, 0, 0, 0, 1}, 4790) == "http://[::1]:4790/mcp"
+    assert Serve.hook_url({0xFD00, 0, 0, 0, 0, 0, 0, 0x10}, 80) == "http://[fd00::10]:80/mcp"
+  end
+
+  @tag :tmp_dir
   test "--allowed-origin is repeatable and wired to the listener", %{tmp_dir: dir} do
     url =
       serve(dir, dir, [

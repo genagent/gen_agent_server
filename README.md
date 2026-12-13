@@ -559,14 +559,15 @@ wiring is in the command, not the environment: Claude Code applies the `env`
 block of the user's `~/.claude/settings.json` to hook commands, so
 `bin/gas hook` ignores the `GEN_AGENT_SERVER_*` variables. It also ignores
 proxy settings and does not follow redirects, so the token goes only to
-`URL`. `bin/gas hook` sends the server only the event name and tool name. The
+`URL`, which must be plain `http://` (the server writes it from the
+listener's address, so `--host 127.1` gives `127.0.0.1`). `bin/gas hook` sends the server only the event name and tool name. The
 server keeps per-agent counters (events, last event and tool, time, pending
 and dispatched messages) and shows them under `hooks` in `agent_get`. It
 never stores tool input, output or prompts.
 
 `G` identifies one launch of the agent; every launch gets a new one. A hook
-from an earlier launch, or from an agent that is not running, gets no
-output and takes nothing from the inbox.
+from an earlier launch, or from an agent that is not running or whose
+manager has exited, gets no output and takes nothing from the inbox.
 
 Each agent's inbox holds up to 20 messages of up to 4 KiB each. It lives in
 memory and is cleared when the agent stops or the server's manager restarts.

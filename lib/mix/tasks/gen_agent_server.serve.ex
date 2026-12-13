@@ -161,11 +161,8 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
 
     # Agents with `hooks: true` call back here with the runner token: they
     # get the URL and the token file's path, never the token.
-    host = opts[:host] || "127.0.0.1"
-    url_host = if String.contains?(host, ":"), do: "[#{host}]", else: host
-
     hooks = [
-      url: "http://#{url_host}:#{port}/mcp",
+      url: hook_url(ip, port),
       token_file: runner_path && Path.expand(runner_path)
     ]
 
@@ -291,6 +288,16 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
   defp parse_ip(host) do
     {:ok, ip} = :inet.parse_address(String.to_charlist(host))
     ip
+  end
+
+  @doc false
+  # The hook callback URL, from the parsed listener address: the Host header
+  # urllib derives from it must match the bound address literally enough for
+  # the request gate (`--host 127.1` binds 127.0.0.1, so the URL says that).
+  def hook_url(ip, port) do
+    host = List.to_string(:inet.ntoa(ip))
+    host = if tuple_size(ip) == 8, do: "[#{host}]", else: host
+    "http://#{host}:#{port}/mcp"
   end
 
   defp loopback?({127, _, _, _}), do: true

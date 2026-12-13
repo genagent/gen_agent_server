@@ -9,8 +9,10 @@ defmodule GenAgentServer.Hooks do
   #   * A process holding, per hooks-enabled agent, a bounded in-memory inbox
   #     and content-free counters. The manager resets it when it starts and
   #     registers every launch here with a fresh generation and the agent's
-  #     pid, which this process monitors. Hook calls and messages never wait
-  #     on the manager.
+  #     pid. This process monitors both the agent and the registering manager:
+  #     when either goes down the entry stops being deliverable at once,
+  #     before a new manager's reset arrives. Hook calls and messages never
+  #     wait on the manager.
   #
   # Delivery is at most once: a context event takes the queued messages and
   # hands them to the hook in its reply. If the hook fails after that, they
@@ -145,11 +147,12 @@ defmodule GenAgentServer.Hooks do
 
   @doc """
   Register a launch of `name`: its generation (also in its hook command) and
-  pid, which is monitored. Keeps an existing inbox and counters, so messages
-  queued before a restart wait for the new process.
+  pid. The agent and the calling process (the manager that owns the entry)
+  are monitored. Keeps an existing inbox and counters, so messages queued
+  before a restart wait for the new process.
   """
   def launched(server, name, generation, pid, runner_access?),
-    do: GenServer.call(server, {:launched, name, generation, pid, runner_access? == true})
+    do: GenServer.call(server, {:launched, name, generation, pid, self(), runner_access? == true})
 
   @doc "Forget `name`: its inbox and counters are dropped."
   def disable(server, name), do: GenServer.call(server, {:disable, name})
@@ -227,34 +230,31 @@ defmodule GenAgentServer.Hooks do
 
   @impl true
   def handle_call(:reset, _f, s) do
-    for {_n, %{mon: mon}} <- s, mon, do: Process.demonitor(mon, [:flush])
+    Enum.each(s, fn {_n, entry} -> demonitor(entry) end)
     {:reply, :ok, %{}}
   end
 
-  def handle_call({:launched, n, generation, pid, runner?}, _f, s) do
-    entry = Map.get(s, n, %{inbox: :queue.new(), counters: new_counters(), mon: nil})
-    if entry.mon, do: Process.demonitor(entry.mon, [:flush])
+  def handle_call({:launched, n, generation, pid, owner, runner?}, _f, s) do
+    entry = Map.get(s, n, %{inbox: :queue.new(), counters: new_counters()})
+    demonitor(entry)
 
     entry =
       Map.merge(entry, %{
         runner_access: runner?,
         generation: generation,
         pid: pid,
-        mon: Process.monitor(pid)
+        mon: Process.monitor(pid),
+        owner: owner,
+        owner_mon: Process.monitor(owner)
       })
 
     {:reply, :ok, Map.put(s, n, entry)}
   end
 
   def handle_call({:disable, n}, _f, s) do
-    case Map.pop(s, n) do
-      {%{mon: mon}, s} when is_reference(mon) ->
-        Process.demonitor(mon, [:flush])
-        {:reply, :ok, s}
-
-      {_, s} ->
-        {:reply, :ok, s}
-    end
+    {entry, s} = Map.pop(s, n)
+    if entry, do: demonitor(entry)
+    {:reply, :ok, s}
   end
 
   def handle_call({:counters, n}, _f, s) do
@@ -301,10 +301,16 @@ defmodule GenAgentServer.Hooks do
 
   @impl true
   def handle_info({:DOWN, mon, :process, _pid, _reason}, s) do
+    # The agent or its owning manager is gone: not deliverable until the next
+    # launch registers it again.
     s =
       Map.new(s, fn
-        {n, %{mon: ^mon} = entry} -> {n, %{entry | pid: nil, mon: nil}}
-        other -> other
+        {n, %{mon: m, owner_mon: o} = entry} when mon in [m, o] ->
+          demonitor(entry)
+          {n, %{entry | pid: nil, mon: nil, owner: nil, owner_mon: nil}}
+
+        other ->
+          other
       end)
 
     {:noreply, s}
@@ -334,10 +340,17 @@ defmodule GenAgentServer.Hooks do
     end
   end
 
-  # The pid is checked directly, not only through the monitor, so a message
-  # sent before the DOWN arrives is still refused.
-  defp running?(%{pid: pid}) when is_pid(pid), do: Process.alive?(pid)
+  # The pids are checked directly, not only through the monitors, so a call
+  # handled before a DOWN arrives is still refused.
+  defp running?(%{pid: pid, owner: owner}) when is_pid(pid) and is_pid(owner),
+    do: Process.alive?(pid) and Process.alive?(owner)
+
   defp running?(_entry), do: false
+
+  defp demonitor(entry) do
+    for key <- [:mon, :owner_mon], mon = entry[key], do: Process.demonitor(mon, [:flush])
+    :ok
+  end
 
   # A runner cannot tell an agent it may not reach from one without hooks.
   defp reachable(s, n, role) do

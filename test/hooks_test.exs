@@ -454,6 +454,36 @@ defmodule GenAgentServer.HooksTest do
       assert {true, _} = mcp_event(ctx.runner, "w", "PostToolUse", generation)
     end
 
+    test "a dead manager's entries are closed at once, before the new manager's reset" do
+      start_hooked("w")
+      generation = generation("w")
+      assert {:ok, 1} = GenAgentServer.message("w", "before the crash")
+
+      # Hold the restart window open: the supervisor cannot start a new
+      # manager (and so no reset) while suspended.
+      supervisor = Process.whereis(GenAgentServer)
+      manager = Process.whereis(GenAgentServer.Manager)
+      ref = Process.monitor(manager)
+      :ok = :sys.suspend(supervisor)
+
+      try do
+        Process.exit(manager, :kill)
+        assert_receive {:DOWN, ^ref, _, _, _}, 5_000
+
+        assert {:error, {:message_agent_not_running, "w"}} =
+                 GenAgentServer.message("w", "after the crash")
+
+        assert {:ok, nil} = event("w", "PostToolUse", %{}, generation)
+        assert %{"w" => entry} = hooks_state()
+        assert :queue.len(entry.inbox) == 1
+        assert entry.counters["dispatched"] == 0
+      after
+        :sys.resume(supervisor)
+      end
+
+      wait_until(fn -> (p = Process.whereis(GenAgentServer.Manager)) && p != manager end)
+    end
+
     test "retained values are copies, not references into the request" do
       start_hooked("w")
       # Strings decoded from an MCP request can be sub-binaries of the whole

@@ -195,6 +195,36 @@ class GasHookTest(unittest.TestCase):
         self.assertEqual(len(self.requests), 1)
         self.assertEqual(proxied, [])
 
+    def test_ssl_and_other_environment_settings_do_not_matter(self):
+        # No HTTPS handler is set up for an http:// URL, so SSL settings that would
+        # fail or block its setup are never read.
+        env = {**self.env, "SSLKEYLOGFILE": "/dev/null/nope", "SSL_CERT_FILE": "/proc/self/fd/0",
+               "SSL_CERT_DIR": "/dev/null/nope", "HOME": "", "TMPDIR": "/dev/null/nope"}
+        self.replies.append(ok(OUTPUT))
+        done, elapsed = self.hook(env=env)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertEqual(json.loads(done.stdout), OUTPUT)
+        self.assert_within_budget(elapsed)
+
+        # With stdin blocked as well, the deadline still holds.
+        r, w = os.pipe()
+        self.addCleanup(os.close, w)
+        started = time.monotonic()
+        with open(r, "rb") as stdin:
+            done = subprocess.run(self.command(self.args()), stdin=stdin, env=env,
+                                  capture_output=True, text=True, timeout=10)
+        self.assert_within_budget(time.monotonic() - started)
+        self.assert_failed_open(done, "timed out")
+
+    def test_only_http_urls_are_used(self):
+        for url in ("https://127.0.0.1:1/mcp", "file:///etc/passwd", "ftp://127.0.0.1/x",
+                    "http://[::1/mcp"):
+            with self.subTest(url=url):
+                done, elapsed = self.hook(**{"--url": url})
+                self.assert_failed_open(done, "invalid hook arguments")
+                self.assert_within_budget(elapsed)
+        self.assertEqual(self.requests, [])
+
     def test_refuses_redirects(self):
         elsewhere = []
         other = serve(self, elsewhere, [ok(OUTPUT)])
@@ -344,6 +374,19 @@ class GasHookTest(unittest.TestCase):
              "hook_event failed"),
             ({"error": {"code": -32000, "message": "private-data"}}, "invalid server reply"),
             (b"not json private-data", "invalid server reply"),
+            # A JSON-RPC 2.0 response to this request, with no error ...
+            ({**ok(OUTPUT), "error": {"code": -32000, "message": "x"}}, "invalid server reply"),
+            (json.dumps({"jsonrpc": "2.0", "id": 2, **ok(OUTPUT)}).encode(),
+             "invalid server reply"),
+            (json.dumps({"jsonrpc": "2.0", "id": True, **ok(OUTPUT)}).encode(),
+             "invalid server reply"),
+            (json.dumps({"jsonrpc": "2.0", "id": "1", **ok(OUTPUT)}).encode(),
+             "invalid server reply"),
+            (json.dumps({"id": 1, **ok(OUTPUT)}).encode(), "invalid server reply"),
+            (json.dumps({"jsonrpc": "1.0", "id": 1, **ok(OUTPUT)}).encode(),
+             "invalid server reply"),
+            (json.dumps([{"jsonrpc": "2.0", "id": 1, **ok(OUTPUT)}]).encode(),
+             "invalid server reply"),
             # The envelope must be a successful reply ...
             ({"result": {"structuredContent": {"ok": False, "output": OUTPUT}}},
              "invalid server reply"),
