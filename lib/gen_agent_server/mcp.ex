@@ -349,12 +349,12 @@ if Code.ensure_loaded?(Snodo.Server) do
 
     tool "agent_message",
       description:
-        "Experimental. Queue a message for a running agent with hooks enabled (Claude only). It reaches the model at the agent's next tool call or next prompt, framed as a message from another agent, not from the user. For other agents use submit or agent_notify." do
+        "Experimental. Send information to a running agent without starting a turn, framed as a message from another agent, not from the user. Route \"live\" joins the running turn and \"context\" reaches the next one (Claude with mode duplex); \"hook\" queues it for the next tool call or prompt (agents with hooks enabled). It is not an instruction: use submit for that. For other agents use submit or agent_notify." do
       argument("agent", :string, required: true)
 
       argument("text", :string,
         required: true,
-        description: "Message text, at most 4096 bytes. An agent's inbox holds 20 messages."
+        description: "Message text, at most 4096 bytes. An agent's hook inbox holds 20 messages."
       )
 
       argument("from", :string,
@@ -370,12 +370,7 @@ if Code.ensure_loaded?(Snodo.Server) do
               actor: GenAgentServer.MCP.Helpers.actor(ctx),
               server: GenAgentServer.MCP.instance()
             ),
-            &%{
-              "agent" => n,
-              "queued" => true,
-              "pending" => &1,
-              "delivery" => "at the agent's next tool call or next prompt"
-            },
+            &GenAgentServer.MCP.Helpers.sent(n, &1),
             ctx
           )
     end
@@ -651,6 +646,18 @@ if Code.ensure_loaded?(Snodo.Server) do
     alias GenAgentServer.PublicError
     alias Snodo.Result
 
+    def sent(agent, %{"route" => route} = result) do
+      note =
+        case route do
+          "live" -> "sent to the running turn; whether that turn reads it is not known"
+          "context" -> "context for the agent's next turn"
+          "hook" -> "at the agent's next tool call or next prompt"
+        end
+
+      result = Map.merge(result, %{"agent" => agent, "delivery" => note})
+      if route == "hook", do: Map.put(result, "queued", true), else: result
+    end
+
     def reply(result, shape \\ & &1)
     def reply(:ok, _shape), do: {:ok, %{"ok" => true}}
     def reply({:ok, value}, shape), do: {:ok, Map.put(to_map(shape.(value)), "ok", true)}
@@ -695,6 +702,7 @@ if Code.ensure_loaded?(Snodo.Server) do
       :runner_options_without_schema,
       :queue_full,
       :hooks_not_enabled,
+      :delivery_failed,
       :inbox_full,
       :message_too_large,
       :invalid_message,
@@ -849,7 +857,7 @@ if Code.ensure_loaded?(Snodo.Server) do
     defp describe({:runner_forbidden_options, keys}),
       do:
         "option(s) #{labels(keys)} cannot be set with runner access: only options the backend " <>
-          "describes and does not mark sensitive, internal or secret are allowed, never env, watchdog_ms or hooks " <>
+          "describes and does not mark sensitive, internal or secret are allowed, never env, watchdog_ms, hooks or Claude's mode " <>
           "(see options_reference)"
 
     defp describe({:runner_options_without_schema, keys}),

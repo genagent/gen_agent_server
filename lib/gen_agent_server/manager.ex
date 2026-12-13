@@ -986,6 +986,7 @@ defmodule GenAgentServer.Manager do
         {:ok, pid, started_with} ->
           mon = Process.monitor(pid)
           register_hooks(s, n, hooks?, spec, launch_ref, pid)
+          register_live(s, n, Backends.live?(s.backends[backend], opts), spec, pid)
 
           {:ok,
            %{
@@ -1110,10 +1111,30 @@ defmodule GenAgentServer.Manager do
       })
 
     # Content-free hook counters, for agents launched with hooks enabled.
-    case hooks_counters(s, n) do
-      nil -> description
-      counters -> Map.put(description, "hooks", counters)
+    counters = hooks_counters(s, n)
+    description = Map.put(description, "delivery", delivery(s, n, counters))
+    if counters, do: Map.put(description, "hooks", counters), else: description
+  end
+
+  # How `GenAgentServer.message/3` can reach this agent, as it was launched.
+  defp delivery(s, n, counters) do
+    cond do
+      is_nil(s.pids[n]) -> "none"
+      live?(s, n) -> "live"
+      counters -> "hook"
+      true -> "none"
     end
+  end
+
+  defp live?(%{hooks_server: nil}, _n), do: false
+  defp live?(s, n), do: GenAgentServer.Hooks.live?(s.hooks_server, n, :admin)
+
+  # After register_hooks/6, which drops both entries of an agent without hooks.
+  defp register_live(%{hooks_server: nil}, _n, _live?, _spec, _pid), do: :ok
+
+  defp register_live(s, n, live?, spec, pid) do
+    pid = if live?, do: pid
+    GenAgentServer.Hooks.live_launched(s.hooks_server, n, pid, runner_access?(spec))
   end
 
   defp summary(s, n, spec) do

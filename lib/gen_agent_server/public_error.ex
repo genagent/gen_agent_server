@@ -62,6 +62,11 @@ defmodule GenAgentServer.PublicError do
     do:
       "agent #{inspect(label(agent))} does not have hooks enabled; use submit (a new prompt) or agent_notify (an event) instead"
 
+  def describe({:delivery_failed, agent, kind}) do
+    "live delivery to agent #{inspect(label(agent))} failed: #{delivery_failure(kind)}. " <>
+      "No other route was tried, so the message is never delivered twice"
+  end
+
   def describe({:inbox_full, max}) when is_integer(max),
     do:
       "the agent's message inbox is full (#{max} messages); messages are delivered at its next tool call or prompt"
@@ -92,6 +97,17 @@ defmodule GenAgentServer.PublicError do
   def describe({kind, _, _}) when is_atom(kind), do: label(kind)
   def describe(%{__struct__: module}) when is_atom(module), do: label(module)
   def describe(_reason), do: "operation failed"
+
+  defp delivery_failure(:deliver_busy),
+    do: "too many deliveries are pending; it was not sent, so try again later"
+
+  defp delivery_failure(:invalid_text), do: "the backend rejected the text; it was not sent"
+  defp delivery_failure(:invalid_from), do: "the backend rejected from; it was not sent"
+  defp delivery_failure(:halted), do: "the agent is halted; it was not sent"
+  defp delivery_failure(:not_found), do: "the agent stopped; it was not sent"
+
+  defp delivery_failure(_unknown),
+    do: "the outcome is unknown (it may or may not have arrived), so do not resend blindly"
 
   def label(value) when is_atom(value) or is_binary(value), do: message(to_string(value))
   def label(_value), do: "unknown"

@@ -28,11 +28,13 @@ defmodule GenAgentServer.MixProject do
 
   defp deps do
     [
-      gen_agent_dep(:gen_agent, "~> 0.14.0", ""),
+      # override: gen_agent_codex 0.11 declares gen_agent only up to 0.14.
+      # Drop it once a Codex adapter release allows 0.15.
+      gen_agent_dep(:gen_agent, "~> 0.15.0", "", override: true),
       {:telemetry, "~> 1.0"},
       # Backends are optional: install the ones you use.
-      gen_agent_dep(:gen_agent_claude, "~> 0.7.1", "integrations/claude", optional: true),
-      gen_agent_dep(:gen_agent_codex, "~> 0.10.1", "integrations/codex", optional: true),
+      gen_agent_dep(:gen_agent_claude, "~> 0.9.0", "integrations/claude", optional: true),
+      gen_agent_dep(:gen_agent_codex, "~> 0.11.0", "integrations/codex", optional: true),
       # MCP interface (stdio + HTTP) is optional.
       {:snodo, "~> 0.5.0", optional: true},
       # Process-group kill for Claude CLI turns (interrupt, watchdog, stop).
@@ -43,7 +45,7 @@ defmodule GenAgentServer.MixProject do
 
   # Released packages by default. Set GEN_AGENT_PATH to a gen_agent checkout
   # (for example GEN_AGENT_PATH=../gen_agent) to develop against its sources.
-  defp gen_agent_dep(app, requirement, subdir, opts \\ []) do
+  defp gen_agent_dep(app, requirement, subdir, opts) do
     case System.get_env("GEN_AGENT_PATH") do
       nil -> {app, requirement, opts}
       "" -> {app, requirement, opts}

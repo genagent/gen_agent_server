@@ -23,13 +23,33 @@ defmodule GenAgentServer.Backends do
   @builtin %{
     # `hooks: :claude`: the server can wire provider hooks (`hooks: true`)
     # through this backend's `settings` and `env` options.
-    "claude" => %{module: GenAgent.Backends.Claude, hooks: :claude},
+    # `admin_only`: options that shape the launch, never set with runner access.
+    # `live_option`: `deliver/3` works only with this option value.
+    "claude" => %{
+      module: GenAgent.Backends.Claude,
+      hooks: :claude,
+      admin_only: ["mode"],
+      live_option: {:mode, :duplex}
+    },
     "codex" => %{module: GenAgent.Backends.Codex}
   }
 
   @tag_key :gen_agent_server_tag_errors
 
   @type spec :: %{module: module(), atom_values: [String.t()], reserved: [String.t()]}
+
+  @doc """
+  Whether an agent launched with `opts` can take `GenAgent.deliver/3`: the
+  backend implements it and, where the spec names a `:live_option`, `opts`
+  has that value.
+  """
+  def live?(spec, opts) do
+    GenAgent.Backend.supports?(spec.module, :deliver) and
+      case spec[:live_option] do
+        nil -> true
+        {key, value} -> opts[key] == value
+      end
+  end
 
   @doc "Built-in backends whose modules are available, merged with `extra`."
   @spec registry(map()) :: %{String.t() => spec()}
@@ -322,7 +342,8 @@ defmodule GenAgentServer.Backends do
   @doc """
   Checks the raw override keys of a runner client against the backend: each
   must exist in the schema and be neither sensitive, internal nor secret;
-  `env`, `watchdog_ms` and `hooks` are always refused. Without a schema every override
+  `env`, `watchdog_ms`, `hooks` and the spec's `:admin_only` keys are always
+  refused.Without a schema every override
   is refused. Values are never part of the error.
   """
   def check_runner_overrides(_spec, overrides) when overrides == %{}, do: :ok
@@ -340,7 +361,9 @@ defmodule GenAgentServer.Backends do
               not (m[:sensitive] == true or m[:internal] == true or m[:secret] == true),
               do: Atom.to_string(k)
 
-        case Enum.reject(keys, &(&1 in allowed and &1 not in @never_runner_settable)) do
+        never = @never_runner_settable ++ Map.get(spec, :admin_only, [])
+
+        case Enum.reject(keys, &(&1 in allowed and &1 not in never)) do
           [] -> :ok
           bad -> {:error, {:runner_forbidden_options, bad}}
         end
