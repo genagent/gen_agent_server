@@ -1,0 +1,759 @@
+defmodule GenAgentServer.Tasks do
+  @moduledoc false
+  # Task records beside jobs (experimental). The only writer of the task store,
+  # so every change is serialized and each record is saved with its events.
+  #
+  # A task's latest job drives it: Jobs sends {:task_job_finished, id} and the
+  # outcome is applied once ("settled_job"). It is also applied before any
+  # operation that reads or changes the task, so none acts on a stale state.
+  # A state the worker chose during a job (anything but "working") survives that
+  # job completing; a job that does not complete always stops the task.
+  use GenServer
+  require Logger
+
+  alias GenAgentServer.JobView
+
+  @closed ~w(done dropped)
+  @states ~w(not_started working needs_input ready_for_review stopped) ++ @closed
+  @worker_states ~w(working needs_input ready_for_review stopped)
+  @priorities ~w(normal important can_wait)
+  @terminal ~w(completed failed cancelled interrupted lost)
+
+  @title_bytes 200
+  @label_bytes 64
+  @key_bytes 200
+  @report_bytes 4096
+  @question_bytes 1024
+  @max_options 8
+  @option_bytes 200
+  @max_outputs 20
+  @url_bytes 2048
+  @max_tags 16
+  @snapshot_limit 200
+
+  @private ~w(report_job settled_job idempotency_hash)
+  # Free text a runner does not get back, as with admin job results.
+  @content ~w(last_report question options outputs idempotency_key close_note)
+  @row ~w(id title state owner tags priority updated_at)
+
+  def start_link(opts),
+    do: GenServer.start_link(__MODULE__, opts, name: Keyword.fetch!(opts, :name))
+
+  @impl true
+  def init(opts) do
+    Process.flag(:trap_exit, true)
+    {mod, args} = Keyword.fetch!(opts, :store)
+
+    case mod.init(args) do
+      {:ok, ref} ->
+        s = %{mod: mod, ref: ref, server: Keyword.fetch!(opts, :server)}
+        recover(s)
+        {:ok, s}
+
+      {:error, reason} ->
+        {:stop, {:task_store_init_failed, reason}}
+    end
+  end
+
+  @impl true
+  def terminate(_reason, s), do: s.mod.close(s.ref)
+
+  @impl true
+  def handle_info({:task_job_finished, job_id}, s) do
+    with {:ok, tasks} <- s.mod.list(s.ref, %{job_id: job_id}) do
+      Enum.each(tasks, &settle(s, &1))
+    end
+
+    {:noreply, s}
+  end
+
+  def handle_info(_message, s), do: {:noreply, s}
+
+  @impl true
+  def handle_call({:start, attrs}, _from, s), do: {:reply, start_task(s, attrs), s}
+
+  def handle_call({:get, id, role}, _from, s) do
+    reply =
+      with {:ok, task} <- fetch(s, id, role),
+           {:ok, events} <- s.mod.events(s.ref, id, 10) do
+        {:ok, Map.merge(public(task, role), %{"job" => job_summary(s, task), "events" => events})}
+      end
+
+    {:reply, reply, s}
+  end
+
+  def handle_call({:list, attrs, role}, _from, s), do: {:reply, list_tasks(s, attrs, role), s}
+
+  def handle_call({:update, id, attrs, role}, _from, s) do
+    reply =
+      with {:ok, task} <- fetch(s, id, role),
+           :ok <- open(task),
+           {:ok, new} <- apply_update(s, task, attrs),
+           {:ok, new} <- save(s, task, new) do
+        {:ok, public(new, role)}
+      end
+
+    {:reply, reply, s}
+  end
+
+  def handle_call({:message, id, text, from}, _from, s),
+    do: {:reply, message(s, id, text, from), s}
+
+  def handle_call({:stop, id, reason}, _from, s), do: {:reply, stop(s, id, reason), s}
+
+  def handle_call({:close, id, outcome, note}, _from, s),
+    do: {:reply, close(s, id, outcome, note), s}
+
+  def handle_call({:changes, attrs}, _from, s), do: {:reply, changes(s, attrs), s}
+
+  # ----------------------------------------------------------------- start
+
+  defp start_task(s, attrs) do
+    with {:ok, spec} <- start_spec(attrs),
+         :new <- existing(s, spec),
+         :ok <- parent(s, spec.fields["parent_id"]) do
+      launch(s, spec)
+    else
+      {:existing, task} -> {:ok, public(task, :admin)}
+      error -> error
+    end
+  end
+
+  defp start_spec(attrs) do
+    with {:ok, title} <- text(attrs["title"], "title", @title_bytes),
+         {:ok, prompt} <- prompt(attrs["prompt"]),
+         {:ok, persona} <- text(attrs["persona"], "persona", @label_bytes),
+         {:ok, owner} <- text(attrs["owner"] || "main", "owner", @label_bytes),
+         {:ok, tags} <- tags(attrs["tags"] || []),
+         {:ok, priority} <- one_of(attrs["priority"] || "normal", "priority", @priorities),
+         {:ok, provider} <- optional(attrs["provider"], "provider", @label_bytes),
+         {:ok, role} <- optional(attrs["role"], "role", @label_bytes),
+         {:ok, parent_id} <- optional(attrs["parent_id"], "parent_id", @label_bytes),
+         {:ok, key} <- optional(attrs["idempotency_key"], "idempotency_key", @key_bytes),
+         {:ok, options} <- object(attrs["options"] || %{}),
+         {:ok, runner_access} <- boolean(attrs["runner_access"] || false, "runner_access") do
+      fields = %{
+        "title" => title,
+        "persona" => persona,
+        "owner" => owner,
+        "tags" => tags,
+        "priority" => priority,
+        "provider" => provider,
+        "role" => role,
+        "parent_id" => parent_id,
+        "idempotency_key" => key
+      }
+
+      payload = Map.merge(fields, %{"prompt" => prompt, "options" => options})
+      payload = Map.put(payload, "runner_access", runner_access)
+
+      {:ok,
+       %{
+         fields: Map.put(fields, "idempotency_hash", key && hash(payload)),
+         prompt: prompt,
+         options: options,
+         runner_access: runner_access
+       }}
+    end
+  end
+
+  # Independent of map ordering, so a repeated request hashes the same.
+  defp hash(payload) do
+    :sha256 |> :crypto.hash(JSON.encode!(canonical(payload))) |> Base.encode16(case: :lower)
+  end
+
+  defp canonical(%{} = map),
+    do: map |> Enum.map(fn {k, v} -> [to_string(k), canonical(v)] end) |> Enum.sort()
+
+  defp canonical(list) when is_list(list), do: Enum.map(list, &canonical/1)
+  defp canonical(value), do: value
+
+  defp existing(_s, %{fields: %{"idempotency_key" => nil}}), do: :new
+
+  defp existing(s, %{fields: fields}) do
+    case s.mod.list(s.ref, %{idempotency_key: fields["idempotency_key"]}) do
+      {:ok, []} ->
+        :new
+
+      {:ok, [task]} ->
+        if task["idempotency_hash"] == fields["idempotency_hash"],
+          do: {:existing, task},
+          else: {:error, :idempotency_conflict}
+
+      {:error, reason} ->
+        {:error, {:task_store_failed, reason}}
+    end
+  end
+
+  defp parent(_s, nil), do: :ok
+
+  defp parent(s, id) do
+    with {:ok, _} <- fetch(s, id, :admin), do: :ok
+  end
+
+  # The record is written after the prompt is accepted, so a refused start
+  # leaves nothing behind. Calls from the new worker queue behind this one.
+  defp launch(s, spec) do
+    short = :crypto.strong_rand_bytes(6) |> Base.encode16(case: :lower)
+    id = "task_" <> short
+    agent = "task-" <> short
+
+    with :ok <- start_agent(s, agent, spec) do
+      case submit(s, agent, id, spec.prompt <> worker_note(id)) do
+        {:ok, job_id} ->
+          create(s, spec, id, agent, job_id)
+
+        error ->
+          GenAgentServer.stop_agent(agent, server: s.server)
+          error
+      end
+    end
+  end
+
+  # The worker cannot report on a task whose id it does not know.
+  defp worker_note(id),
+    do:
+      "\n\n[This work is task #{id}. Report questions, blockers and outputs with the task_update tool.]"
+
+  defp start_agent(s, agent, spec) do
+    opts = [
+      persona: spec.fields["persona"],
+      options: spec.options,
+      runner_access: spec.runner_access,
+      server: s.server
+    ]
+
+    case GenAgentServer.start_agent(agent, opts) do
+      {:ok, _} -> :ok
+      {:ok, _, _warning} -> :ok
+      error -> error
+    end
+  end
+
+  defp submit(s, agent, task_id, prompt),
+    do: GenAgentServer.submit(agent, prompt, label: task_id, server: s.server)
+
+  defp create(s, spec, id, agent, job_id) do
+    at = now()
+
+    task =
+      Map.merge(spec.fields, %{
+        "id" => id,
+        "state" => "working",
+        "agent" => agent,
+        "job_id" => job_id,
+        "last_report" => nil,
+        "question" => nil,
+        "options" => [],
+        "outputs" => [],
+        "created_at" => at,
+        "updated_at" => at,
+        "closed_at" => nil,
+        "outcome" => nil,
+        "close_note" => nil,
+        "report_job" => nil,
+        "settled_job" => nil
+      })
+
+    events = [
+      event(%{task | "state" => "not_started"}, "task.created", at),
+      event(task, "task.working", at)
+    ]
+
+    case s.mod.commit(s.ref, task, events) do
+      :ok ->
+        {:ok, public(task, :admin)}
+
+      {:error, reason} ->
+        GenAgentServer.cancel(job_id, server: s.server)
+        GenAgentServer.stop_agent(agent, server: s.server)
+        {:error, {:task_store_failed, reason}}
+    end
+  end
+
+  # ---------------------------------------------------------------- update
+
+  defp apply_update(s, task, attrs) do
+    given = Map.take(attrs, ~w(state report question options outputs))
+    given = Map.reject(given, fn {_, v} -> is_nil(v) end)
+
+    with :ok <- if(given == %{}, do: invalid("nothing to update"), else: :ok),
+         {:ok, changes} <- update_fields(given),
+         :ok <- can_work(s, task, changes["state"]) do
+      new = Map.merge(task, changes)
+
+      # A new state without a question answers or abandons the old one.
+      new =
+        if changes["state"] not in [nil, "needs_input"] and not Map.has_key?(changes, "question"),
+          do: clear_question(new),
+          else: new
+
+      new =
+        if Map.has_key?(changes, "last_report"),
+          do: %{new | "report_job" => task["job_id"]},
+          else: new
+
+      {:ok, new}
+    end
+  end
+
+  defp update_fields(given) do
+    Enum.reduce_while(given, {:ok, %{}}, fn {key, value}, {:ok, acc} ->
+      case update_field(key, value) do
+        {:ok, field, value} -> {:cont, {:ok, Map.put(acc, field, value)}}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp update_field("state", value) do
+    with {:ok, state} <- one_of(value, "state", @worker_states), do: {:ok, "state", state}
+  end
+
+  defp update_field("report", value) do
+    with {:ok, report} <- text(value, "report", @report_bytes), do: {:ok, "last_report", report}
+  end
+
+  defp update_field("question", value) do
+    with {:ok, question} <- text(value, "question", @question_bytes),
+         do: {:ok, "question", question}
+  end
+
+  defp update_field("options", values) do
+    message = "options must be at most #{@max_options} strings of #{@option_bytes} bytes"
+
+    with true <- is_list(values) and length(values) <= @max_options,
+         true <- Enum.all?(values, &text?(&1, @option_bytes)) do
+      {:ok, "options", values}
+    else
+      _ -> invalid(message)
+    end
+  end
+
+  defp update_field("outputs", values) do
+    message =
+      "outputs must be at most #{@max_outputs} objects with a label (#{@title_bytes} bytes) " <>
+        "and a url (#{@url_bytes} bytes)"
+
+    with true <- is_list(values) and length(values) <= @max_outputs,
+         true <- Enum.all?(values, &output?/1) do
+      {:ok, "outputs", values}
+    else
+      _ -> invalid(message)
+    end
+  end
+
+  defp output?(%{"label" => label, "url" => url} = output),
+    do: map_size(output) == 2 and text?(label, @title_bytes) and text?(url, @url_bytes)
+
+  defp output?(_), do: false
+
+  # "working" with nothing running would never be resolved.
+  defp can_work(s, task, "working") do
+    if live?(s, task), do: :ok, else: invalid("state working needs a running job")
+  end
+
+  defp can_work(_s, _task, _state), do: :ok
+
+  # --------------------------------------------------- message, stop, close
+
+  defp message(s, id, text, from) do
+    with {:ok, text} <- prompt(text),
+         {:ok, task} <- fetch(s, id, :admin),
+         :ok <- open(task) do
+      if live?(s, task),
+        do: deliver(s, task, text, from),
+        else: resume(s, task, text)
+    end
+  end
+
+  defp deliver(s, task, text, from) do
+    with {:ok, result} <-
+           GenAgentServer.message(task["agent"], text, from: from, server: s.server),
+         do: {:ok, Map.put(result, "task_id", task["id"])}
+  end
+
+  defp resume(s, task, text) do
+    with {:ok, job_id} <- submit(s, task["agent"], task["id"], text) do
+      new = clear_question(%{task | "state" => "working", "job_id" => job_id})
+
+      case save(s, task, new) do
+        {:ok, _} ->
+          {:ok, %{"route" => "prompt", "task_id" => task["id"], "job_id" => job_id}}
+
+        error ->
+          GenAgentServer.cancel(job_id, server: s.server)
+          error
+      end
+    end
+  end
+
+  defp stop(s, id, reason) do
+    with {:ok, reason} <- optional(reason, "reason", @question_bytes),
+         {:ok, task} <- fetch(s, id, :admin),
+         :ok <- open(task) do
+      report =
+        reason ||
+          if(task["state"] == "stopped", do: task["last_report"], else: "stopped by request")
+
+      new = %{task | "state" => "stopped", "last_report" => report}
+      new = clear_question(%{new | "settled_job" => task["job_id"]})
+
+      with {:ok, new} <- save(s, task, new) do
+        if running?(s, task), do: cancel(s, task["job_id"])
+        {:ok, public(new, :admin)}
+      end
+    end
+  end
+
+  defp close(s, id, outcome, note) do
+    with {:ok, outcome} <- one_of(outcome, "outcome", @closed),
+         {:ok, note} <- optional(note, "note", @question_bytes),
+         {:ok, task} <- fetch(s, id, :admin),
+         :ok <- open(task) do
+      new =
+        clear_question(%{
+          task
+          | "state" => outcome,
+            "outcome" => outcome,
+            "close_note" => note,
+            "closed_at" => now(),
+            "settled_job" => task["job_id"]
+        })
+
+      with {:ok, new} <- save(s, task, new) do
+        if running?(s, task), do: cancel(s, task["job_id"])
+        # Already gone is as good as stopped.
+        GenAgentServer.stop_agent(task["agent"], server: s.server)
+        {:ok, public(new, :admin)}
+      end
+    end
+  end
+
+  # ----------------------------------------------------------------- reads
+
+  defp list_tasks(s, attrs, role) do
+    with {:ok, filters} <- filters(attrs, ~w(state tag owner updated_since)),
+         {:ok, limit} <- limit(attrs["limit"], 50, 200) do
+      # A runner's rows are narrowed after the query, so it cannot be limited.
+      filters = if role == :admin, do: Map.put(filters, :limit, limit), else: filters
+
+      case s.mod.list(s.ref, filters) do
+        {:ok, tasks} ->
+          {:ok, tasks |> visible(s, role) |> Enum.take(limit) |> Enum.map(&Map.take(&1, @row))}
+
+        {:error, reason} ->
+          {:error, {:task_store_failed, reason}}
+      end
+    end
+  end
+
+  defp visible(tasks, _s, :admin), do: tasks
+
+  defp visible(tasks, s, :runner) do
+    agents = GenAgentServer.list_agents(server: s.server, role: :runner)
+    names = MapSet.new(agents, & &1["name"])
+    Enum.filter(tasks, &MapSet.member?(names, &1["agent"]))
+  end
+
+  defp changes(s, attrs) do
+    with {:ok, filters} <- filters(attrs, ~w(tag owner)),
+         {:ok, limit} <- limit(attrs["limit"], 50, 200),
+         {:ok, cursor} <- cursor(attrs["cursor"]) do
+      read_changes(s, cursor, filters, limit)
+    end
+  end
+
+  defp read_changes(s, nil, filters, _limit) do
+    case s.mod.snapshot(s.ref, filters, @snapshot_limit) do
+      {:ok, {tasks, total, last}} ->
+        snapshot = %{
+          "tasks" => Enum.map(tasks, &Map.take(&1, @row)),
+          "omitted_tasks" => total - length(tasks)
+        }
+
+        {:ok, %{"snapshot" => snapshot, "cursor" => Integer.to_string(last)}}
+
+      {:error, reason} ->
+        {:error, {:task_store_failed, reason}}
+    end
+  end
+
+  defp read_changes(s, cursor, filters, limit) do
+    case s.mod.changes(s.ref, cursor, filters, limit + 1) do
+      {:ok, {_, last}} when cursor > last ->
+        invalid("invalid task changes cursor")
+
+      {:ok, {events, last}} ->
+        {page, rest} = Enum.split(events, limit)
+        # With nothing left to match, skip past the events the filters hid.
+        next = if rest == [], do: last, else: List.last(page)["id"]
+
+        {:ok, %{"events" => page, "cursor" => Integer.to_string(next), "has_more" => rest != []}}
+
+      {:error, reason} ->
+        {:error, {:task_store_failed, reason}}
+    end
+  end
+
+  defp cursor(nil), do: {:ok, nil}
+
+  defp cursor(value) when is_binary(value) and byte_size(value) in 1..18 do
+    case Integer.parse(value) do
+      {n, ""} when n >= 0 -> {:ok, n}
+      _ -> invalid("invalid task changes cursor")
+    end
+  end
+
+  defp cursor(_), do: invalid("invalid task changes cursor")
+
+  defp filters(attrs, keys) do
+    keys
+    |> Enum.reject(&is_nil(attrs[&1]))
+    |> Enum.reduce_while({:ok, %{}}, fn key, {:ok, acc} ->
+      case filter(key, attrs[key]) do
+        {:ok, value} -> {:cont, {:ok, Map.put(acc, String.to_existing_atom(key), value)}}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp filter("state", value), do: one_of(value, "state", @states)
+  defp filter("tag", value), do: text(value, "tag", @label_bytes)
+  defp filter("owner", value), do: text(value, "owner", @label_bytes)
+
+  # Stored times are UTC with microseconds, so they compare as strings.
+  defp filter("updated_since", value) do
+    with true <- is_binary(value),
+         {:ok, at, _offset} <- DateTime.from_iso8601(value) do
+      {microsecond, _precision} = at.microsecond
+      {:ok, DateTime.to_iso8601(%{at | microsecond: {microsecond, 6}})}
+    else
+      _ -> invalid("updated_since must be an ISO 8601 time with an offset")
+    end
+  end
+
+  defp limit(nil, default, _max), do: {:ok, default}
+  defp limit(n, _default, max) when is_integer(n) and n >= 1 and n <= max, do: {:ok, n}
+  defp limit(_, _, max), do: invalid("limit must be an integer from 1 to #{max}")
+
+  # ------------------------------------------------------------- job state
+
+  # A runner cannot tell a task whose agent it may not reach from no task.
+  defp fetch(s, id, role) do
+    with true <- is_binary(id),
+         {:ok, %{} = task} <- s.mod.get(s.ref, id),
+         :ok <- reachable(s, task, role) do
+      {:ok, settle(s, task)}
+    else
+      {:error, :unreachable} -> {:error, {:unknown_task, id}}
+      {:error, reason} -> {:error, {:task_store_failed, reason}}
+      _ -> {:error, {:unknown_task, id}}
+    end
+  end
+
+  defp reachable(_s, _task, :admin), do: :ok
+
+  defp reachable(s, task, :runner) do
+    case GenAgentServer.get_agent(task["agent"], server: s.server, role: :runner) do
+      {:ok, _} -> :ok
+      _ -> {:error, :unreachable}
+    end
+  end
+
+  defp open(%{"state" => state}) when state in @closed, do: {:error, :task_closed}
+  defp open(_task), do: :ok
+
+  defp job(_s, nil), do: nil
+
+  defp job(s, id) do
+    case GenAgentServer.get_job(id, server: s.server) do
+      {:ok, job} -> job
+      _ -> nil
+    end
+  end
+
+  defp job_summary(s, task) do
+    if job = job(s, task["job_id"]), do: JobView.summary(job)
+  end
+
+  # The task is still waiting for its job's outcome.
+  defp live?(s, task), do: task["settled_job"] != task["job_id"] and running?(s, task)
+
+  # The job can still be cancelled, whether or not the task waits for it.
+  defp running?(s, task) do
+    job = job(s, task["job_id"])
+    job != nil and job["status"] not in @terminal
+  end
+
+  # A cancel that does not answer in time must not take this process down;
+  # task_stop and task_close can be repeated or the job cancelled directly.
+  defp cancel(s, job_id) do
+    GenAgentServer.cancel(job_id, server: s.server)
+  catch
+    :exit, _ -> {:error, :cancel_timeout}
+  end
+
+  # Applies the outcome of the task's latest job, once.
+  defp settle(_s, %{"state" => state} = task) when state in @closed, do: task
+  defp settle(_s, %{"job_id" => id, "settled_job" => id} = task), do: task
+
+  defp settle(s, task) do
+    case job(s, task["job_id"]) do
+      %{"status" => status} = job when status in @terminal ->
+        case save(s, task, outcome(s, task, job)) do
+          {:ok, new} -> new
+          {:error, _} -> task
+        end
+
+      _ ->
+        task
+    end
+  end
+
+  defp outcome(_s, task, %{"status" => "completed"} = job) do
+    new = %{task | "settled_job" => job["id"]}
+
+    new =
+      if task["report_job"] == job["id"],
+        do: new,
+        else: %{new | "last_report" => bounded(get_in(job, ["result", "text"]), @report_bytes)}
+
+    if task["state"] == "working", do: %{new | "state" => "ready_for_review"}, else: new
+  end
+
+  defp outcome(s, task, %{"status" => status} = job) do
+    kind = GenAgentServer.job_error_code(job["id"], server: s.server) || status
+
+    clear_question(%{
+      task
+      | "state" => "stopped",
+        "last_report" => "job #{status}: #{kind}",
+        "settled_job" => job["id"]
+    })
+  end
+
+  # A task left "working" with no job running cannot move again by itself.
+  # Nothing is resubmitted.
+  defp recover(s) do
+    {:ok, tasks} = s.mod.list(s.ref, %{open: true})
+    Enum.each(tasks, &recover(s, &1, job(s, &1["job_id"])))
+  end
+
+  defp recover(s, task, nil), do: abandon(s, task)
+  defp recover(s, task, %{"status" => "lost"}), do: abandon(s, task)
+  defp recover(s, task, _job), do: settle(s, task)
+
+  # The job did not survive the restart. A task waiting on someone else keeps
+  # its state and question, whether or not the job store remembers the job.
+  defp abandon(s, task) do
+    new = %{task | "settled_job" => task["job_id"]}
+
+    new =
+      if task["state"] == "working",
+        do: %{new | "state" => "stopped", "last_report" => "server restarted"},
+        else: new
+
+    save(s, task, new)
+  end
+
+  # ---------------------------------------------------------------- saving
+
+  # One event per visible change, in the same write as the record.
+  defp save(_s, task, task), do: {:ok, task}
+
+  defp save(s, old, new) do
+    kind =
+      cond do
+        old["state"] != new["state"] -> "task." <> new["state"]
+        Map.take(old, @content) != Map.take(new, @content) -> "task.updated"
+        true -> nil
+      end
+
+    at = now()
+    new = if kind, do: %{new | "updated_at" => at}, else: new
+    events = if kind, do: [event(new, kind, at)], else: []
+
+    case s.mod.commit(s.ref, new, events) do
+      :ok ->
+        {:ok, new}
+
+      {:error, reason} ->
+        Logger.error(
+          "gen_agent_server: task store write failed: #{GenAgentServer.PublicError.describe(reason)}"
+        )
+
+        {:error, {:task_store_failed, reason}}
+    end
+  end
+
+  # Never prompts, reports or questions.
+  defp event(task, kind, at) do
+    %{
+      "task_id" => task["id"],
+      "kind" => kind,
+      "payload" => task |> Map.take(~w(state owner tags title)) |> Map.put("task_id", task["id"]),
+      "at" => at
+    }
+  end
+
+  defp public(task, :admin), do: Map.drop(task, @private)
+  defp public(task, :runner), do: Map.drop(task, @private ++ @content)
+
+  defp clear_question(task), do: %{task | "question" => nil, "options" => []}
+
+  # ------------------------------------------------------------ validation
+
+  defp invalid(message), do: {:error, {:invalid_task, message}}
+
+  defp text?(value, max),
+    do: is_binary(value) and byte_size(value) in 1..max and String.valid?(value)
+
+  defp text(value, field, max) do
+    if text?(value, max),
+      do: {:ok, value},
+      else: invalid("#{field} must be 1 to #{max} bytes of UTF-8")
+  end
+
+  defp optional(nil, _field, _max), do: {:ok, nil}
+  defp optional(value, field, max), do: text(value, field, max)
+
+  defp prompt(value) do
+    if is_binary(value) and value != "" and String.valid?(value),
+      do: {:ok, value},
+      else: invalid("prompt and text must be non-empty UTF-8")
+  end
+
+  defp one_of(value, field, allowed) do
+    value = if is_atom(value) and value != nil, do: Atom.to_string(value), else: value
+
+    if value in allowed,
+      do: {:ok, value},
+      else: invalid("#{field} must be one of #{Enum.join(allowed, ", ")}")
+  end
+
+  defp tags(values) do
+    if is_list(values) and length(values) <= @max_tags and
+         Enum.all?(values, &text?(&1, @label_bytes)),
+       do: {:ok, values |> Enum.uniq() |> Enum.sort()},
+       else: invalid("tags must be at most #{@max_tags} strings of #{@label_bytes} bytes")
+  end
+
+  defp object(%{} = map), do: {:ok, map}
+  defp object(_), do: invalid("options must be an object")
+
+  defp boolean(value, _field) when is_boolean(value), do: {:ok, value}
+  defp boolean(_, field), do: invalid("#{field} must be a boolean")
+
+  defp bounded(nil, _max), do: nil
+
+  defp bounded(value, max) do
+    value = String.replace_invalid(value, "")
+
+    value
+    |> binary_part(0, min(byte_size(value), max))
+    |> String.replace_invalid("")
+  end
+
+  defp now, do: DateTime.utc_now() |> DateTime.to_iso8601()
+end

@@ -1,0 +1,691 @@
+defmodule GenAgentServer.TasksCase do
+  # One suite, run against both stores.
+  defmacro __using__(store: store) do
+    quote do
+      use ExUnit.Case, async: false
+
+      alias GenAgentServer, as: Server
+
+      @store unquote(store)
+      @moduletag :tmp_dir
+
+      setup %{tmp_dir: dir} do
+        for {n, _} <- GenAgent.list(), do: GenAgent.stop(n)
+
+        store =
+          case @store do
+            :memory -> {Server.TaskStore.Memory, []}
+            :sqlite -> {Server.TaskStore.SQLite, path: Path.join(dir, "tasks.db")}
+          end
+
+        opts = [
+          backends: %{
+            "fake" => %{module: GenAgentServer.FakeBackend, atom_values: ["mode"]},
+            "live" => %{module: GenAgentServer.FakeLiveBackend, atom_values: ["mode"]}
+          },
+          base: %{"backend" => "fake", "options" => %{}},
+          personas: %{"worker" => %{"options" => %{}}, "talker" => %{"backend" => "live"}},
+          task_store: store
+        ]
+
+        start_supervised!({Server, opts})
+
+        {:ok, admin} = Snodo.Client.direct(GenAgentServer.MCP.runtime())
+
+        {:ok, runner} =
+          Snodo.Client.direct(GenAgentServer.MCP.runtime(), auth: %{role: :runner, subject: "r"})
+
+        {:ok, admin: admin, runner: runner, opts: opts}
+      end
+
+      defp start!(prompt, opts \\ []) do
+        {:ok, task} =
+          Server.task_start("A title", prompt, Keyword.put_new(opts, :persona, "worker"))
+
+        task
+      end
+
+      defp get!(id) do
+        {:ok, task} = Server.task_get(id)
+        task
+      end
+
+      # Jobs tells the task process before it answers waiters.
+      defp finish!(task) do
+        {:ok, _} = Server.await(task["job_id"], 5_000)
+        get!(task["id"])
+      end
+
+      defp kinds(task), do: Enum.map(task["events"], & &1["kind"])
+
+      defp call(client, tool, args) do
+        {:ok, r} = Snodo.Client.call_tool(client, tool, args, timeout: 30_000)
+        {r["isError"], r["structuredContent"] || hd(r["content"])["text"]}
+      end
+
+      describe "task_start" do
+        test "records the task and runs the prompt on its own agent" do
+          task =
+            start!("do it",
+              owner: "me",
+              tags: ["b", "a", "a"],
+              priority: :important,
+              provider: "claude",
+              role: "review"
+            )
+
+          assert "task_" <> short = task["id"]
+          assert task["agent"] == "task-" <> short
+
+          assert %{
+                   "state" => "working",
+                   "title" => "A title",
+                   "owner" => "me",
+                   "tags" => ["a", "b"],
+                   "priority" => "important",
+                   "provider" => "claude",
+                   "role" => "review",
+                   "persona" => "worker",
+                   "closed_at" => nil
+                 } = task
+
+          refute Map.has_key?(task, "idempotency_hash")
+          assert {:ok, %{"runner_access" => false}} = Server.get_agent(task["agent"])
+          assert {:ok, job} = Server.await(task["job_id"], 5_000)
+          assert job["result"]["text"] =~ "do it"
+          assert job["result"]["text"] =~ "This work is task #{task["id"]}"
+          assert job["label"] == task["id"]
+        end
+
+        test "defaults the owner and priority" do
+          assert %{"owner" => "main", "priority" => "normal", "tags" => []} = start!("x")
+        end
+
+        test "returns the same task for a repeated idempotency key" do
+          opts = [idempotency_key: "k1", tags: ["a", "b"]]
+          task = start!("once", opts)
+          again = start!("once", idempotency_key: "k1", tags: ["b", "a"])
+
+          assert again["id"] == task["id"]
+          assert {:ok, [_]} = Server.task_list()
+          assert [_] = Server.list_jobs()
+
+          assert {:error, :idempotency_conflict} =
+                   Server.task_start("A title", "something else",
+                     persona: "worker",
+                     idempotency_key: "k1"
+                   )
+        end
+
+        test "leaves nothing behind when it is refused" do
+          assert {:error, {:unknown_persona, _}} =
+                   Server.task_start("t", "p", persona: "nobody")
+
+          for {title, prompt, opts} <- [
+                {"", "p", persona: "worker"},
+                {String.duplicate("x", 201), "p", persona: "worker"},
+                {"t", "", persona: "worker"},
+                {"t", "p", []},
+                {"t", "p", persona: "worker", priority: "urgent"},
+                {"t", "p", persona: "worker", tags: [1]}
+              ] do
+            assert {:error, {:invalid_task, _}} = Server.task_start(title, prompt, opts)
+          end
+
+          assert {:error, {:unknown_task, "task_no"}} =
+                   Server.task_start("t", "p", persona: "worker", parent_id: "task_no")
+
+          assert {:ok, []} = Server.task_list()
+          assert Server.list_agents() == []
+        end
+      end
+
+      describe "the job drives the task" do
+        test "completion makes it ready for review with the result as report" do
+          task = finish!(start!("hello"))
+
+          assert task["state"] == "ready_for_review"
+          assert task["last_report"] =~ "hello"
+          assert task["job"]["status"] == "completed"
+          assert kinds(task) == ~w(task.created task.working task.ready_for_review)
+        end
+
+        test "a long result is cut to valid UTF-8 within the report bound" do
+          task = finish!(start!(String.duplicate("é", 4000)))
+
+          assert byte_size(task["last_report"]) <= 4096
+          assert String.valid?(task["last_report"])
+        end
+
+        test "a failed job stops the task with the error kind" do
+          task = finish!(start!("x", options: %{"persona_tag" => "t"}))
+          {:ok, %{"route" => "prompt"}} = Server.task_message(task["id"], "fail")
+          task = finish!(get!(task["id"]))
+
+          assert task["state"] == "stopped"
+          assert task["last_report"] == "job failed: backend_error"
+        end
+
+        test "a cancelled job stops the task" do
+          task = start!("x")
+          {:ok, _} = Server.task_message(finish!(task)["id"], "slow:5000")
+          task = get!(task["id"])
+          {:ok, _} = Server.cancel(task["job_id"])
+          task = finish!(task)
+
+          assert task["state"] == "stopped"
+          assert task["last_report"] =~ "job "
+          assert List.last(kinds(task)) == "task.stopped"
+        end
+
+        test "a state and report the worker set during the job survive completion" do
+          task = start!("x")
+          finish!(task)
+          {:ok, _} = Server.task_message(task["id"], "slow:300")
+
+          {:ok, _} =
+            Server.task_update(task["id"],
+              state: "needs_input",
+              report: "halfway",
+              question: "which?",
+              options: ["a", "b"]
+            )
+
+          task = finish!(get!(task["id"]))
+
+          assert task["state"] == "needs_input"
+          assert task["last_report"] == "halfway"
+          assert task["question"] == "which?"
+          assert task["options"] == ["a", "b"]
+        end
+      end
+
+      describe "task_update" do
+        test "stores bounded fields and lists outputs" do
+          task = finish!(start!("x"))
+          outputs = [%{label: "pr", url: "https://example.test/1"}]
+
+          assert {:ok, updated} =
+                   Server.task_update(task["id"], report: "done it", outputs: outputs)
+
+          assert updated["state"] == "ready_for_review"
+          assert [%{"label" => "pr", "url" => "https://example.test/1"}] = updated["outputs"]
+          assert List.last(kinds(get!(task["id"]))) == "task.updated"
+        end
+
+        test "refuses values over the bounds and states only the server sets" do
+          task = start!("slow:2000")
+
+          for attrs <- [
+                [],
+                [state: "done"],
+                [state: "dropped"],
+                [state: "not_started"],
+                [report: String.duplicate("x", 4097)],
+                [question: String.duplicate("x", 1025)],
+                [options: List.duplicate("a", 9)],
+                [options: [String.duplicate("x", 201)]],
+                [outputs: List.duplicate(%{label: "l", url: "u"}, 21)],
+                [outputs: [%{label: "l"}]],
+                [outputs: [%{label: "l", url: "u", extra: "e"}]]
+              ] do
+            assert {:error, {:invalid_task, _}} = Server.task_update(task["id"], attrs)
+          end
+
+          assert {:ok, _} =
+                   Server.task_update(task["id"],
+                     report: String.duplicate("x", 4096),
+                     question: String.duplicate("x", 1024),
+                     options: List.duplicate(String.duplicate("x", 200), 8),
+                     outputs: List.duplicate(%{label: "l", url: "u"}, 20),
+                     state: "working"
+                   )
+        end
+
+        test "working needs a running job" do
+          task = finish!(start!("x"))
+
+          assert {:error, {:invalid_task, _}} = Server.task_update(task["id"], state: "working")
+        end
+
+        test "a runner reaches only tasks whose agent it may reach", %{runner: runner} do
+          closed = start!("x")
+          open = start!("y", runner_access: true)
+          finish!(closed)
+          finish!(open)
+
+          args = %{"task_id" => open["id"], "report" => "mine"}
+          assert {false, %{"task" => task}} = call(runner, "task_update", args)
+          refute Map.has_key?(task, "last_report")
+          assert get!(open["id"])["last_report"] == "mine"
+
+          for tool <- ["task_update", "task_get"] do
+            args = %{"task_id" => closed["id"], "report" => "no"}
+            assert {true, message} = call(runner, tool, args)
+            assert message =~ "unknown task"
+          end
+
+          assert {false, %{"tasks" => [row]}} = call(runner, "task_list", %{"limit" => 1})
+          assert row["id"] == open["id"]
+
+          assert {false, %{"task" => seen}} = call(runner, "task_get", %{"task_id" => open["id"]})
+
+          for key <- ~w(last_report question options outputs) do
+            refute Map.has_key?(seen, key)
+          end
+        end
+
+        test "the other tools are admin only", %{runner: runner} do
+          task = start!("x", runner_access: true)
+          id = task["id"]
+
+          for {tool, args} <- [
+                {"task_start", %{"title" => "t", "prompt" => "p", "persona" => "worker"}},
+                {"task_message", %{"task_id" => id, "text" => "hi"}},
+                {"task_stop", %{"task_id" => id}},
+                {"task_close", %{"task_id" => id, "outcome" => "done"}},
+                {"task_changes", %{}}
+              ] do
+            assert {true, message} = call(runner, tool, args)
+            assert message =~ "admin token"
+          end
+
+          assert {:error, :invalid_role} = Server.task_changes(role: :runner)
+        end
+      end
+
+      describe "task_message" do
+        test "submits the next prompt to an idle task and clears the question" do
+          task = start!("first")
+          finish!(task)
+          {:ok, _} = Server.task_update(task["id"], state: "needs_input", question: "which?")
+
+          assert {:ok, %{"route" => "prompt", "job_id" => job_id}} =
+                   Server.task_message(task["id"], "the second")
+
+          assert job_id != task["job_id"]
+          assert {:ok, job} = Server.await(job_id, 5_000)
+          assert job["agent"] == task["agent"]
+          assert job["result"]["text"] =~ "history=1"
+
+          task = get!(task["id"])
+          assert task["state"] == "ready_for_review"
+          assert task["question"] == nil
+          assert task["last_report"] =~ "the second"
+          assert "task.working" in kinds(task)
+        end
+
+        test "uses message/3 while the job is unfinished" do
+          Process.register(self(), :live_sink)
+          task = start!("warm up", persona: "talker")
+          finish!(task)
+          {:ok, _} = Server.task_message(task["id"], "slow:500")
+
+          assert {:ok, %{"route" => "live"}} =
+                   Server.task_message(task["id"], "steer", from: "boss")
+
+          assert_receive {:deliver, "steer", :join, "boss"}
+          assert length(Server.list_jobs()) == 2
+        end
+
+        test "reports when the running agent cannot take a message" do
+          task = start!("slow:2000")
+
+          assert {:error, {:hooks_not_enabled, _}} = Server.task_message(task["id"], "hi")
+        end
+      end
+
+      describe "stopping and closing" do
+        test "task_stop cancels the job and records the reason", %{admin: admin} do
+          task = start!("slow:5000")
+
+          assert {false, %{"task" => stopped}} =
+                   call(admin, "task_stop", %{"task_id" => task["id"], "reason" => "enough"})
+
+          assert stopped["state"] == "stopped"
+          assert stopped["last_report"] == "enough"
+          assert {:ok, %{"status" => status}} = Server.await(task["job_id"], 5_000)
+          assert status in ["cancelled", "interrupted"]
+
+          # The job's own end does not replace what task_stop recorded.
+          assert get!(task["id"])["last_report"] == "enough"
+          assert kinds(get!(task["id"])) == ~w(task.created task.working task.stopped)
+        end
+
+        test "task_close stops the agent and the task takes no more changes" do
+          task = start!("slow:5000")
+
+          assert {:ok, closed} = Server.task_close(task["id"], :dropped, note: "not needed")
+          assert closed["state"] == "dropped"
+          assert closed["outcome"] == "dropped"
+          assert closed["close_note"] == "not needed"
+          assert closed["closed_at"]
+          assert Server.list_agents() == []
+          assert {:ok, %{"status" => status}} = Server.await(task["job_id"], 5_000)
+          assert status != "completed"
+
+          for result <- [
+                Server.task_update(task["id"], report: "late"),
+                Server.task_message(task["id"], "late"),
+                Server.task_stop(task["id"]),
+                Server.task_close(task["id"], "done")
+              ] do
+            assert result == {:error, :task_closed}
+          end
+
+          assert get!(task["id"])["state"] == "dropped"
+        end
+
+        test "only done and dropped close a task" do
+          task = start!("x")
+
+          assert {:error, {:invalid_task, _}} = Server.task_close(task["id"], "stopped")
+          assert {:error, {:unknown_task, _}} = Server.task_close("task_nope", "done")
+        end
+      end
+
+      describe "task_list" do
+        test "filters and orders newest first" do
+          a = finish!(start!("a", owner: "ann", tags: ["x"]))
+          b = finish!(start!("b", owner: "bob", tags: ["y"]))
+
+          assert {:ok, [first, second]} = Server.task_list()
+          assert [first["id"], second["id"]] == [b["id"], a["id"]]
+
+          assert Enum.sort(Map.keys(first)) ==
+                   ~w(id owner priority state tags title updated_at)
+
+          assert {:ok, [%{"id" => id}]} = Server.task_list(tag: "x")
+          assert id == a["id"]
+          assert {:ok, [%{"id" => id}]} = Server.task_list(owner: "bob")
+          assert id == b["id"]
+          assert {:ok, []} = Server.task_list(state: "working")
+          assert {:ok, [_, _]} = Server.task_list(state: :ready_for_review)
+          assert {:ok, [_]} = Server.task_list(limit: 1)
+          assert {:ok, [%{"id" => id}]} = Server.task_list(updated_since: b["updated_at"])
+          assert id == b["id"]
+
+          for opts <- [[limit: 0], [limit: 201], [state: "no"], [updated_since: "today"]] do
+            assert {:error, {:invalid_task, _}} = Server.task_list(opts)
+          end
+        end
+      end
+
+      describe "task_changes" do
+        test "a snapshot and its cursor, then pages of events in order" do
+          old = finish!(start!("before"))
+          closed = start!("gone")
+          {:ok, _} = Server.task_close(closed["id"], "done")
+
+          assert {:ok, %{"snapshot" => snapshot, "cursor" => cursor}} = Server.task_changes()
+          assert [%{"id" => id}] = snapshot["tasks"]
+          assert id == old["id"]
+          assert snapshot["omitted_tasks"] == 0
+
+          assert {:ok, %{"events" => [], "cursor" => ^cursor, "has_more" => false}} =
+                   Server.task_changes(cursor: cursor)
+
+          new = finish!(start!("after"))
+
+          assert {:ok, %{"events" => [one, two], "cursor" => next, "has_more" => true}} =
+                   Server.task_changes(cursor: cursor, limit: 2)
+
+          assert {:ok, %{"events" => [three], "has_more" => false}} =
+                   Server.task_changes(cursor: next, limit: 2)
+
+          events = [one, two, three]
+          assert Enum.map(events, & &1["task_id"]) == List.duplicate(new["id"], 3)
+
+          assert Enum.map(events, & &1["kind"]) ==
+                   ~w(task.created task.working task.ready_for_review)
+
+          ids = Enum.map(events, & &1["id"])
+          assert ids == Enum.sort(ids)
+        end
+
+        test "filters by owner and tag and moves past what it skips" do
+          {:ok, %{"cursor" => cursor}} = Server.task_changes()
+          a = finish!(start!("a", owner: "ann", tags: ["x"]))
+          finish!(start!("b", owner: "bob"))
+
+          for filter <- [[owner: "ann"], [tag: "x"]] do
+            assert {:ok, %{"events" => events, "cursor" => next, "has_more" => false}} =
+                     Server.task_changes([cursor: cursor] ++ filter)
+
+            assert Enum.uniq(Enum.map(events, & &1["task_id"])) == [a["id"]]
+
+            assert {:ok, %{"events" => []}} = Server.task_changes([cursor: next] ++ filter)
+            assert {:ok, %{"events" => []}} = Server.task_changes(cursor: next)
+          end
+
+          assert {:ok, %{"snapshot" => %{"tasks" => [_]}}} = Server.task_changes(tag: "x")
+        end
+
+        test "carries no prompts, reports or questions", %{admin: admin} do
+          {false, %{"cursor" => cursor}} = call(admin, "task_changes", %{})
+          task = start!("SECRET-PROMPT")
+          finish!(task)
+
+          {:ok, _} =
+            Server.task_update(task["id"],
+              state: "needs_input",
+              report: "SECRET-REPORT",
+              question: "SECRET-QUESTION",
+              options: ["SECRET-OPTION"]
+            )
+
+          {:ok, _} = Server.task_close(task["id"], "done", note: "SECRET-NOTE")
+
+          {false, page} = call(admin, "task_changes", %{"cursor" => cursor})
+          refute inspect(page) =~ "SECRET"
+
+          for event <- page["events"] do
+            assert Enum.sort(Map.keys(event["payload"])) == ~w(owner state tags task_id title)
+          end
+        end
+
+        test "refuses a cursor it never issued" do
+          for cursor <- ["abc", "-1", "999999", 3] do
+            assert {:error, {:invalid_task, _}} = Server.task_changes(cursor: cursor)
+          end
+        end
+      end
+
+      test "the MCP tools cover a task's life", %{admin: admin} do
+        args = %{"title" => "t", "prompt" => "p", "persona" => "worker", "tags" => ["m"]}
+
+        assert {false, %{"task" => %{"id" => id, "job_id" => job}}} =
+                 call(admin, "task_start", args)
+
+        {:ok, _} = Server.await(job, 5_000)
+
+        assert {false, %{"task" => %{"state" => "ready_for_review"}}} =
+                 call(admin, "task_get", %{"task_id" => id})
+
+        assert {false, %{"tasks" => [%{"id" => ^id}]}} =
+                 call(admin, "task_list", %{"tag" => "m"})
+
+        assert {false, %{"route" => "prompt"}} =
+                 call(admin, "task_message", %{"task_id" => id, "text" => "more"})
+
+        assert {false, %{"task" => %{"state" => "done"}}} =
+                 call(admin, "task_close", %{"task_id" => id, "outcome" => "done"})
+
+        assert {true, message} = call(admin, "task_stop", %{"task_id" => id})
+        assert message =~ "closed"
+      end
+    end
+  end
+end
+
+defmodule GenAgentServer.TasksMemoryTest do
+  use GenAgentServer.TasksCase, store: :memory
+end
+
+defmodule GenAgentServer.TasksSQLiteTest do
+  use GenAgentServer.TasksCase, store: :sqlite
+end
+
+defmodule GenAgentServer.TasksRestartTest do
+  use ExUnit.Case, async: false
+
+  alias GenAgentServer, as: Server
+
+  @moduletag :tmp_dir
+
+  setup %{tmp_dir: dir} do
+    for {n, _} <- GenAgent.list(), do: GenAgent.stop(n)
+
+    opts = [
+      backends: %{"fake" => %{module: GenAgentServer.FakeBackend, atom_values: ["mode"]}},
+      base: %{"backend" => "fake", "options" => %{}},
+      personas: %{"worker" => %{"options" => %{}}},
+      task_store: {Server.TaskStore.SQLite, path: Path.join(dir, "tasks.db")}
+    ]
+
+    {:ok, opts: opts, path: Path.join(dir, "tasks.db")}
+  end
+
+  test "records, events and cursors survive; a working task becomes stopped", %{opts: opts} do
+    start_supervised!({Server, opts})
+
+    {:ok, %{"cursor" => start}} = Server.task_changes()
+    {:ok, done} = Server.task_start("t", "quick", persona: "worker", idempotency_key: "k")
+    {:ok, _} = Server.await(done["job_id"], 5_000)
+    {:ok, busy} = Server.task_start("t", "slow:30000", persona: "worker")
+    {:ok, asking} = Server.task_start("t", "slow:30000", persona: "worker")
+    {:ok, _} = Server.task_update(asking["id"], state: "needs_input", question: "q?")
+    {:ok, %{"cursor" => before}} = Server.task_changes()
+
+    :ok = stop_supervised(Server)
+    start_supervised!({Server, opts})
+
+    {:ok, stopped} = Server.task_get(busy["id"])
+    assert stopped["state"] == "stopped"
+    assert stopped["last_report"] == "server restarted"
+    assert Server.list_jobs() == []
+
+    assert {:ok, %{"state" => "ready_for_review"}} = Server.task_get(done["id"])
+    assert {:ok, %{"state" => "needs_input", "question" => "q?"}} = Server.task_get(asking["id"])
+
+    assert {:ok, %{"events" => [event]}} = Server.task_changes(cursor: before)
+    assert event["kind"] == "task.stopped"
+    assert event["task_id"] == busy["id"]
+    assert {:ok, %{"events" => all}} = Server.task_changes(cursor: start)
+    assert length(all) == 9
+
+    # The key is remembered too.
+    {:ok, again} = Server.task_start("t", "quick", persona: "worker", idempotency_key: "k")
+    assert again["id"] == done["id"]
+
+    # A second restart adds nothing.
+    {:ok, %{"cursor" => settled}} = Server.task_changes()
+    :ok = stop_supervised(Server)
+    start_supervised!({Server, opts})
+    assert {:ok, %{"events" => []}} = Server.task_changes(cursor: settled)
+  end
+
+  test "a task whose job the job store kept as lost says the server restarted", %{
+    opts: opts,
+    tmp_dir: dir
+  } do
+    opts = [job_store: {Server.JobStore.File, path: Path.join(dir, "jobs")}] ++ opts
+    start_supervised!({Server, opts})
+    {:ok, task} = Server.task_start("t", "slow:30000", persona: "worker")
+    :ok = stop_supervised(Server)
+    start_supervised!({Server, opts})
+
+    assert {:ok, %{"state" => "stopped", "last_report" => "server restarted"}} =
+             Server.task_get(task["id"])
+  end
+
+  test "a task waiting for input keeps its question when its job is kept as lost", %{
+    opts: opts,
+    tmp_dir: dir
+  } do
+    opts = [job_store: {Server.JobStore.File, path: Path.join(dir, "jobs")}] ++ opts
+    start_supervised!({Server, opts})
+    {:ok, task} = Server.task_start("t", "slow:30000", persona: "worker")
+    {:ok, _} = Server.task_update(task["id"], state: "needs_input", question: "q?")
+    :ok = stop_supervised(Server)
+    start_supervised!({Server, opts})
+
+    assert [%{"status" => "lost"}] = Server.list_jobs()
+
+    assert {:ok, %{"state" => "needs_input", "question" => "q?"}} =
+             Server.task_get(task["id"])
+  end
+
+  test "the database is private, in WAL mode and versioned", %{opts: opts, path: path} do
+    start_supervised!({Server, opts})
+    assert Bitwise.band(File.stat!(path).mode, 0o777) == 0o600
+    :ok = stop_supervised(Server)
+
+    {:ok, db} = Exqlite.Sqlite3.open(path)
+    assert [["wal"]] = rows(db, "PRAGMA journal_mode")
+    assert [[1]] = rows(db, "PRAGMA user_version")
+    :ok = Exqlite.Sqlite3.execute(db, "PRAGMA user_version = 2")
+    :ok = Exqlite.Sqlite3.close(db)
+
+    assert {:error, {:task_store_schema_too_new, 2}} = Server.TaskStore.SQLite.init(path: path)
+  end
+
+  test "a directory or symlink is refused and keeps its permissions", %{tmp_dir: dir} do
+    target = Path.join(dir, "other")
+    File.write!(target, "")
+    File.chmod!(target, 0o644)
+    link = Path.join(dir, "link")
+    File.ln_s!(target, link)
+    folder = Path.join(dir, "folder")
+    File.mkdir!(folder)
+    File.chmod!(folder, 0o755)
+
+    for path <- [link, folder] do
+      assert {:error, :task_store_path_not_a_regular_file} =
+               Server.TaskStore.SQLite.init(path: path)
+    end
+
+    assert Bitwise.band(File.stat!(target).mode, 0o777) == 0o644
+    assert Bitwise.band(File.stat!(folder).mode, 0o777) == 0o755
+  end
+
+  defp rows(db, sql) do
+    {:ok, statement} = Exqlite.Sqlite3.prepare(db, sql)
+    {:ok, rows} = Exqlite.Sqlite3.fetch_all(db, statement)
+    :ok = Exqlite.Sqlite3.release(db, statement)
+    rows
+  end
+end
+
+defmodule GenAgentServer.TasksDisabledTest do
+  use ExUnit.Case, async: false
+
+  alias GenAgentServer, as: Server
+
+  test "without a task store the tools say so and nothing else changes" do
+    start_supervised!({Server, base: %{"backend" => "claude", "options" => %{}}})
+
+    for result <- [
+          Server.task_start("t", "p", persona: "x"),
+          Server.task_get("task_x"),
+          Server.task_list(),
+          Server.task_update("task_x", report: "r"),
+          Server.task_message("task_x", "hi"),
+          Server.task_stop("task_x"),
+          Server.task_close("task_x", "done"),
+          Server.task_changes()
+        ] do
+      assert result == {:error, :tasks_disabled}
+    end
+
+    for auth <- [nil, %{role: :runner, subject: "r"}] do
+      opts = if auth, do: [auth: auth], else: []
+      {:ok, client} = Snodo.Client.direct(GenAgentServer.MCP.runtime(), opts)
+      {:ok, result} = Snodo.Client.call_tool(client, "task_list", %{})
+      assert result["isError"]
+      assert hd(result["content"])["text"] =~ "tasks are not enabled"
+    end
+
+    assert Process.whereis(Module.concat(Server, Tasks)) == nil
+  end
+end

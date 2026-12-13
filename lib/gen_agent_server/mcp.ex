@@ -625,6 +625,203 @@ if Code.ensure_loaded?(Snodo.Server) do
       end
     end
 
+    # ----------------------------------------------------------------- tasks
+    tool "task_start",
+      description:
+        "Experimental, admin only. Record a task, start its own agent from a persona and give it the prompt. Returns the task; follow it with task_get or task_changes. Needs a server with a task store." do
+      argument("title", :string, required: true, description: "At most 200 bytes.")
+      argument("prompt", :string, required: true, description: "The complete task.")
+      argument("persona", :string, required: true)
+      argument("owner", :string, description: "Free label, default \"main\".")
+      argument("tags", %{"type" => "array", "items" => %{"type" => "string"}})
+      argument("priority", :string, enum: ["normal", "important", "can_wait"])
+      argument("provider", :string, description: "Hint, stored and not enforced.")
+      argument("role", :string, description: "Hint, stored and not enforced.")
+      argument("parent_id", :string, description: "An existing task this one came from.")
+
+      argument("idempotency_key", :string,
+        description: "Repeating the same request returns the task instead of starting another."
+      )
+
+      argument("options", %{
+        "type" => "object",
+        "additionalProperties" => true,
+        "description" => "Agent option overrides."
+      })
+
+      argument("runner_access", :boolean,
+        description:
+          "Let runner clients, including a worker holding the runner token, reach the task agent (default false)."
+      )
+
+      @impl true
+      def call(%{"title" => title, "prompt" => prompt} = a, ctx) do
+        GenAgentServer.MCP.Helpers.admin(ctx, "task_start", fn ->
+          keys =
+            ~w(persona owner tags priority provider role parent_id idempotency_key options
+               runner_access)a
+
+          opts = GenAgentServer.MCP.Helpers.task_opts(a, keys)
+
+          GenAgentServer.MCP.Helpers.reply(
+            GenAgentServer.task_start(title, prompt, opts),
+            &%{"task" => &1}
+          )
+        end)
+      end
+    end
+
+    tool "task_get",
+      description: "Experimental. A task, its latest job's status and its last 10 events." do
+      argument("task_id", :string, required: true)
+      @impl true
+      def call(%{"task_id" => id}, ctx),
+        do:
+          GenAgentServer.MCP.Helpers.reply(
+            GenAgentServer.task_get(id, GenAgentServer.MCP.Helpers.read_opts(ctx)),
+            &%{"task" => &1},
+            ctx
+          )
+    end
+
+    tool "task_list",
+      description: "Experimental. Compact task rows, most recently updated first." do
+      argument("state", :string,
+        enum: ~w(not_started working needs_input ready_for_review stopped done dropped)
+      )
+
+      argument("tag", :string)
+      argument("owner", :string)
+      argument("updated_since", :string, description: "ISO 8601 time with an offset.")
+      argument("limit", :integer, minimum: 1, maximum: 200)
+
+      @impl true
+      def call(a, ctx) do
+        keys = [:state, :tag, :owner, :updated_since, :limit]
+        opts = GenAgentServer.MCP.Helpers.task_opts(a, keys)
+        opts = [role: GenAgentServer.MCP.Helpers.actor(ctx)] ++ opts
+
+        GenAgentServer.MCP.Helpers.reply(
+          GenAgentServer.task_list(opts),
+          &%{"tasks" => &1},
+          ctx
+        )
+      end
+    end
+
+    tool "task_update",
+      description:
+        "Experimental. For the worker of a task: set its state, leave a report, ask a question or list outputs." do
+      argument("task_id", :string, required: true)
+
+      argument("state", :string,
+        enum: ["working", "needs_input", "ready_for_review", "stopped"],
+        description: "stopped means blocked."
+      )
+
+      argument("report", :string, description: "At most 4096 bytes.")
+      argument("question", :string, description: "At most 1024 bytes.")
+
+      argument("options", %{
+        "type" => "array",
+        "items" => %{"type" => "string"},
+        "maxItems" => 8,
+        "description" => "Answers offered for the question, at most 200 bytes each."
+      })
+
+      argument("outputs", %{
+        "type" => "array",
+        "maxItems" => 20,
+        "items" => %{
+          "type" => "object",
+          "properties" => %{"label" => %{"type" => "string"}, "url" => %{"type" => "string"}},
+          "required" => ["label", "url"],
+          "additionalProperties" => false
+        }
+      })
+
+      @impl true
+      def call(%{"task_id" => id} = a, ctx) do
+        keys = [:state, :report, :question, :options, :outputs]
+        opts = GenAgentServer.MCP.Helpers.task_opts(a, keys)
+        opts = [actor: GenAgentServer.MCP.Helpers.actor(ctx)] ++ opts
+
+        GenAgentServer.MCP.Helpers.reply(
+          GenAgentServer.task_update(id, opts),
+          &%{"task" => &1},
+          ctx
+        )
+      end
+    end
+
+    tool "task_message",
+      description:
+        "Experimental, admin only. Answer or steer a task: while its job is unfinished this is agent_message; otherwise the text is its next prompt." do
+      argument("task_id", :string, required: true)
+      argument("text", :string, required: true)
+      argument("from", :string, description: "Sender label for a message to a running turn.")
+      @impl true
+      def call(%{"task_id" => id, "text" => text} = a, ctx),
+        do:
+          GenAgentServer.MCP.Helpers.admin(ctx, "task_message", fn ->
+            opts = GenAgentServer.MCP.Helpers.task_opts(a, [:from])
+            GenAgentServer.MCP.Helpers.reply(GenAgentServer.task_message(id, text, opts))
+          end)
+    end
+
+    tool "task_stop",
+      description: "Experimental, admin only. Cancel a task's job and mark it stopped." do
+      argument("task_id", :string, required: true)
+      argument("reason", :string, description: "At most 1024 bytes.")
+      @impl true
+      def call(%{"task_id" => id} = a, ctx),
+        do:
+          GenAgentServer.MCP.Helpers.admin(ctx, "task_stop", fn ->
+            opts = GenAgentServer.MCP.Helpers.task_opts(a, [:reason])
+
+            GenAgentServer.MCP.Helpers.reply(
+              GenAgentServer.task_stop(id, opts),
+              &%{"task" => &1}
+            )
+          end)
+    end
+
+    tool "task_close",
+      description:
+        "Experimental, admin only. Close a task as done or dropped, stopping its job and agent. Closed tasks do not change." do
+      argument("task_id", :string, required: true)
+      argument("outcome", :string, required: true, enum: ["done", "dropped"])
+      argument("note", :string, description: "At most 1024 bytes.")
+      @impl true
+      def call(%{"task_id" => id, "outcome" => outcome} = a, ctx),
+        do:
+          GenAgentServer.MCP.Helpers.admin(ctx, "task_close", fn ->
+            opts = GenAgentServer.MCP.Helpers.task_opts(a, [:note])
+
+            GenAgentServer.MCP.Helpers.reply(
+              GenAgentServer.task_close(id, outcome, opts),
+              &%{"task" => &1}
+            )
+          end)
+    end
+
+    tool "task_changes",
+      description:
+        "Experimental, admin only. Without a cursor, a snapshot of open tasks and a cursor; with it, the task events after it." do
+      argument("cursor", :string)
+      argument("owner", :string)
+      argument("tag", :string)
+      argument("limit", :integer, minimum: 1, maximum: 200)
+
+      @impl true
+      def call(a, ctx),
+        do:
+          GenAgentServer.MCP.Helpers.admin(ctx, "task_changes", fn ->
+            opts = GenAgentServer.MCP.Helpers.task_opts(a, [:cursor, :owner, :tag, :limit])
+            GenAgentServer.MCP.Helpers.reply(GenAgentServer.task_changes(opts))
+          end)
+    end
+
     tool "job_cancel", description: "Cancel a queued job or interrupt a running one." do
       argument("job_id", :string, required: true)
       @impl true
@@ -706,9 +903,18 @@ if Code.ensure_loaded?(Snodo.Server) do
       :inbox_full,
       :message_too_large,
       :invalid_message,
-      :message_agent_not_running
+      :message_agent_not_running,
+      :unknown_task,
+      :invalid_task,
+      :task_store_failed
     ]
-    @safe_atoms [:runner_persona_required, :runner_backend_override, :invalid_event]
+    @safe_atoms [
+      :runner_persona_required,
+      :runner_backend_override,
+      :invalid_event,
+      :tasks_disabled,
+      :task_closed
+    ]
 
     # Default deny: the runner formatter renders only `{:runner_safe, code,
     # names}`, built by `runner_safe/1` from errors the server itself detected
@@ -806,6 +1012,16 @@ if Code.ensure_loaded?(Snodo.Server) do
 
     @doc false
     def actor(ctx), do: if(runner?(ctx), do: :runner, else: :admin)
+
+    # The arguments given, as keyword options for the server's instance.
+    def task_opts(args, keys) do
+      given =
+        for key <- keys,
+            {:ok, value} <- [Map.fetch(args, Atom.to_string(key))],
+            do: {key, value}
+
+      [server: instance()] ++ given
+    end
 
     @doc false
     def read_opts(ctx),

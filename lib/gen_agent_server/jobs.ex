@@ -55,6 +55,8 @@ defmodule GenAgentServer.Jobs do
       table: table,
       manager: manager,
       usage: Keyword.fetch!(opts, :usage),
+      # The task process, told about finished jobs when tasks are enabled.
+      tasks: opts[:tasks],
       ttl: Keyword.get(opts, :job_ttl_ms, 3_600_000),
       max_jobs: Keyword.get(opts, :max_jobs, 1_000),
       limit: Keyword.get(opts, :max_concurrent, 8),
@@ -601,6 +603,8 @@ defmodule GenAgentServer.Jobs do
       do: GenServer.cast(s.manager, {:settled, self(), id})
 
     if priv.mon, do: Process.demonitor(priv.mon, [:flush])
+    # Before the waiters, so a caller that saw the job end finds its task moved.
+    notify_tasks(s, job)
     {waiters, rest} = Map.pop(s.waiters, id, [])
 
     Enum.each(waiters, fn {from, timer} ->
@@ -626,6 +630,18 @@ defmodule GenAgentServer.Jobs do
         inflight: Map.delete(s.inflight, id),
         busy: busy
     }
+  end
+
+  # Like the job store, not told about the failures a VM shutdown produces.
+  defp notify_tasks(%{tasks: nil}, _job), do: :ok
+
+  defp notify_tasks(s, %{"id" => id, "status" => status}) do
+    pid = Process.whereis(s.tasks)
+
+    if pid && (status == "completed" or not s.vm_stopping?.()),
+      do: send(pid, {:task_job_finished, id})
+
+    :ok
   end
 
   # Walk the queue in FIFO order, dispatching every job whose agent is free

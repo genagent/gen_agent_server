@@ -18,6 +18,9 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
       unless given.
     * `--job-state PATH` — retain job outcomes in a separate JSON lines file
       (or set `GEN_AGENT_SERVER_JOB_STATE`). Disabled by default.
+    * `--task-state PATH` — experimental: enable tasks, kept in a SQLite file
+      (or set `GEN_AGENT_SERVER_TASK_STATE`; needs the optional `:exqlite`
+      dependency). Disabled by default.
     * `--config PATH` — JSON with `base`, `personas`, `agents` (defaults to the
       bundled `priv/default_config.json`).
     * `--workdir PATH` — base working directory for agents (default
@@ -55,8 +58,9 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
 
   Environment fallbacks: `GEN_AGENT_SERVER_URL` (as --connect, used only when
   neither --connect, --http nor --stdio is given),
-  `GEN_AGENT_SERVER_STATE`, `GEN_AGENT_SERVER_JOB_STATE`, `GEN_AGENT_SERVER_CONFIG`, `GEN_AGENT_SERVER_TOKEN_FILE`,
-  `GEN_AGENT_SERVER_WORKDIR`.
+  `GEN_AGENT_SERVER_STATE`, `GEN_AGENT_SERVER_JOB_STATE`,
+  `GEN_AGENT_SERVER_TASK_STATE`, `GEN_AGENT_SERVER_CONFIG`,
+  `GEN_AGENT_SERVER_TOKEN_FILE`, `GEN_AGENT_SERVER_WORKDIR`.
   """
   use Mix.Task
 
@@ -67,6 +71,7 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
     host: :string,
     state: :string,
     job_state: :string,
+    task_state: :string,
     config: :string,
     workdir: :string,
     token_file: :string,
@@ -213,9 +218,15 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
 
     jobs = if job_path, do: [job_store: {GenAgentServer.JobStore.File, path: job_path}], else: []
 
+    task_path = opts[:task_state] || env("GEN_AGENT_SERVER_TASK_STATE")
+
+    tasks =
+      if task_path, do: [task_store: task_store(task_path, [state_path, job_path])], else: []
+
     {:ok, _} =
       GenAgentServer.start_link(
         jobs ++
+          tasks ++
           [
             store: store,
             base: base,
@@ -225,6 +236,16 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
             hooks: hooks
           ]
       )
+  end
+
+  defp task_store(path, others) do
+    if Enum.any?(others, &(&1 && Path.expand(&1) == Path.expand(path))),
+      do: Mix.raise("--task-state must use its own file")
+
+    unless Code.ensure_loaded?(GenAgentServer.TaskStore.SQLite),
+      do: Mix.raise("--task-state needs the optional :exqlite dependency")
+
+    {GenAgentServer.TaskStore.SQLite, path: path}
   end
 
   defp scrub_env(opts) do

@@ -692,6 +692,87 @@ reach only agents with `runner_access: true`. `agent_get` shows `delivery` as
 `live`, `hook` or `none`. `live` means the agent was launched for it; a duplex
 agent has no CLI process before its first turn.
 
+### Tasks (experimental)
+
+A task is a small durable record beside a job, so a coordinator can run work
+and come back to it. Tasks exist only when the server has a task store:
+
+```sh
+mix gen_agent_server.serve --http --state ~/.local/share/gen_agent_server/state.json \
+  --task-state ~/.local/share/gen_agent_server/tasks.db \
+  --runner-token-file ~/.config/gen_agent_server/runner-token
+```
+
+Alternatively set `GEN_AGENT_SERVER_TASK_STATE`, or pass
+`task_store: {GenAgentServer.TaskStore.SQLite, path: path}` to `start_link/1`.
+The SQLite store needs the optional `{:exqlite, "~> 0.33"}` dependency. Without
+a task store the task tools answer "tasks are not enabled". Keep `--state` too,
+so that task agents and their conversations survive a restart.
+
+| State | Meaning | How a task gets there |
+| --- | --- | --- |
+| `not_started` | recorded, no prompt accepted yet | only in the `task.created` event |
+| `working` | a prompt is queued or running | `task_start`, `task_message` to an idle task, the worker |
+| `needs_input` | waiting for an answer | the worker |
+| `ready_for_review` | the work ended | the job completes while `working`, or the worker |
+| `stopped` | blocked, failed or halted | the job fails, is cancelled or lost, `task_stop`, the worker, a restart |
+| `done` / `dropped` | closed for good | only `task_close` |
+
+A `needs_input`, `ready_for_review` or `stopped` set by the worker survives its
+job completing. A job that does not complete stops the task and puts the error
+code in `last_report`; otherwise `last_report` is the worker's report or, if it
+made none during that job, the start of the result (4 KiB at most).
+
+| Tool | Access | What it does |
+| --- | --- | --- |
+| `task_start` | admin | Record a task, start the agent `task-<id>` from `persona`, submit `prompt`. With `idempotency_key`, a repeat returns the same task. |
+| `task_get` | admin, runner | The record, its job's status and its last 10 events. |
+| `task_list` | admin, runner | Compact rows by `state`, `tag`, `owner`, `updated_since`, newest first. |
+| `task_update` | admin, runner | The worker's report: `state`, `report` (4 KiB), `question` (1 KiB), up to 8 `options` of 200 bytes, up to 20 `outputs` of `{label, url}`. |
+| `task_message` | admin | While the job is unfinished, `agent_message`; otherwise the next prompt. |
+| `task_stop` | admin | Cancel the job, state `stopped`. |
+| `task_close` | admin | `done` or `dropped`, with an optional `note`; stops the job and the agent. |
+| `task_changes` | admin | Events after a `cursor`; without one, a snapshot of open tasks and a cursor. |
+
+Runner clients see and update only tasks whose agent has `runner_access: true`,
+and do not get reports, questions, options or outputs back. A worker that calls
+`task_update` with the runner token therefore needs its task started with
+`runner_access: true`, and a persona that gives it this server's MCP tools. The
+first prompt ends with a line naming the task id.
+
+Events (`task.created`, `task.working`, `task.needs_input`,
+`task.ready_for_review`, `task.stopped`, `task.done`, `task.dropped`, and
+`task.updated` for a new report, question or output) carry ids, state, owner,
+tags and title, never prompts, reports or questions. Each is saved in the same
+transaction as its record. After a restart, a `working` task whose job is gone
+becomes `stopped` with `last_report` "server restarted"; nothing is resubmitted.
+The database holds reports and questions and is mode 0600: protect it.
+
+A coordinator takes a cursor, starts a task and follows it, using `bin/gas`:
+
+```sh
+gas task_changes
+# {"snapshot": {"tasks": [], "omitted_tasks": 0}, "cursor": "0", ...}
+gas task_start '{"title": "Fix the flaky test", "persona": "reader",
+  "prompt": "Find why it flakes.", "idempotency_key": "flaky-1", "runner_access": true}'
+# {"task": {"id": "task_4f1c09ab77de", "state": "working", ...}, ...}
+gas task_changes '{"cursor": "0"}'
+# events: task.created, task.working, then task.needs_input if the worker asks
+gas task_get '{"task_id": "task_4f1c09ab77de"}'
+gas task_message '{"task_id": "task_4f1c09ab77de", "text": "Use the fake clock."}'
+gas task_close '{"task_id": "task_4f1c09ab77de", "outcome": "done"}'
+```
+
+The worker asks its question with:
+
+```json
+{"task_id": "task_4f1c09ab77de", "state": "needs_input",
+ "question": "Fake clock or longer timeout?", "options": ["fake clock", "timeout"]}
+```
+
+Task agents are persistent agents, so open tasks count toward `max_agents`
+until closed. Claim and lease, approvals and topics are later slices of #194.
+
 ## Claude Code and Codex plugins
 
 Install `gen-agent-runner` from a trusted checkout with Elixir and Mix on

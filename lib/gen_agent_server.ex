@@ -44,6 +44,9 @@ defmodule GenAgentServer do
     * `:store` — `{module, opts}` implementing `GenAgentServer.Store`
       (default `GenAgentServer.Store.Memory`).
     * `:job_store` — `{module, opts}` for outcomes, see `GenAgentServer.JobStore`.
+    * `:task_store` — experimental: `{module, opts}` enabling tasks, see
+      `GenAgentServer.TaskStore`. Without it the task functions return
+      `{:error, :tasks_disabled}`.
     * `:base` — base layer under every persona: `"backend"` (default backend),
       `"options"` (backend-neutral, e.g. `working_dir`) and `"backends"`
       (per-backend defaults, e.g. `%{"claude" => %{"model" => "haiku"}}`).
@@ -86,6 +89,8 @@ defmodule GenAgentServer do
     manager = manager(name)
     {module, _} = store = Keyword.get(opts, :job_store, {GenAgentServer.JobStore.Memory, []})
     writer = if module != GenAgentServer.JobStore.Memory, do: Module.concat(name, JobStore.Writer)
+    task_store = opts[:task_store]
+    tasks = if task_store, do: Module.concat(name, Tasks)
 
     children = [
       {GenAgentServer.Usage, name: usage_server(name)},
@@ -106,10 +111,17 @@ defmodule GenAgentServer do
          ]),
          name: jobs(name),
          writer: writer,
+         tasks: tasks,
          manager: manager,
          usage: usage_server(name)
        )}
     ]
+
+    # Last: it reads jobs to recover, and nothing else depends on it.
+    children =
+      if task_store,
+        do: children ++ [{GenAgentServer.Tasks, name: tasks, store: task_store, server: name}],
+        else: children
 
     Supervisor.init(children, strategy: :rest_for_one)
   end
@@ -539,6 +551,100 @@ defmodule GenAgentServer do
   apply together to every breakdown and the overall total.
   """
   def usage(opts \\ []), do: GenAgentServer.Usage.snapshot(usage_server(opts), opts)
+
+  # ---------------------------------------------------------------- tasks
+
+  @doc """
+  Experimental. Record a task, start its agent `task-<id>` from `:persona`
+  (required) and submit `prompt` to it, followed by a line naming the task id.
+  Returns `{:ok, task}`.
+
+  Options: `:owner` (`"main"`), `:tags`, `:priority` (`"normal"`, `"important"`
+  or `"can_wait"`), `:provider` and `:role` (stored hints), `:parent_id`,
+  `:idempotency_key` (the same request returns the existing task, a different
+  one is `{:error, :idempotency_conflict}`), `:options` (agent option
+  overrides) and `:runner_access` (false; lets runner clients, and so a worker
+  holding the runner token, reach the task agent).
+  """
+  def task_start(title, prompt, opts \\ []) do
+    keys = ~w(persona owner tags priority provider role parent_id idempotency_key options
+              runner_access)a
+
+    attrs = opts |> task_attrs(keys) |> Map.merge(%{"title" => title, "prompt" => prompt})
+    task_call({:start, attrs}, opts)
+  end
+
+  @doc """
+  Experimental. A task with its latest job's summary (`"job"`) and its last 10
+  events. With `role: :runner`, only tasks whose agent runners may reach, and
+  without their free text.
+  """
+  def task_get(task_id, opts \\ []),
+    do: task_call({:get, task_id, task_role(opts[:role])}, opts)
+
+  @doc """
+  Experimental. Compact task rows, most recently updated first. Filters:
+  `:state`, `:tag`, `:owner`, `:updated_since` (ISO 8601) and `:limit`
+  (1–200, default 50). `role: :runner` as in `task_get/2`.
+  """
+  def task_list(opts \\ []) do
+    attrs = task_attrs(opts, [:state, :tag, :owner, :updated_since, :limit])
+    task_call({:list, attrs, task_role(opts[:role])}, opts)
+  end
+
+  @doc """
+  Experimental. The worker's report on its task: `:state` (`"working"`,
+  `"needs_input"`, `"ready_for_review"` or `"stopped"`), `:report`, `:question`,
+  `:options` (the answers offered) and `:outputs` (`[%{label, url}]`).
+  `actor: :runner` limits this to tasks whose agent runners may reach.
+  """
+  def task_update(task_id, opts) do
+    attrs = task_attrs(opts, [:state, :report, :question, :options, :outputs])
+    task_call({:update, task_id, attrs, task_role(opts[:actor])}, opts)
+  end
+
+  @doc """
+  Experimental. While the task's job is unfinished, send `text` with
+  `message/3` and return its route. Otherwise submit it as the next prompt
+  (route `"prompt"`), which clears the question. Option `:from`.
+  """
+  def task_message(task_id, text, opts \\ []),
+    do: task_call({:message, task_id, text, opts[:from]}, opts)
+
+  @doc "Experimental. Cancel the task's job and mark it stopped. Option `:reason`."
+  def task_stop(task_id, opts \\ []),
+    do: task_call({:stop, task_id, opts[:reason]}, opts)
+
+  @doc """
+  Experimental. Close a task as `"done"` or `"dropped"`: cancel its job, stop its
+  agent. A closed task accepts no further changes. Option `:note`.
+  """
+  def task_close(task_id, outcome, opts \\ []),
+    do: task_call({:close, task_id, outcome, opts[:note]}, opts)
+
+  @doc """
+  Experimental, admin only. Without `:cursor`, a snapshot of open tasks and the
+  cursor taken together. With it, the events after it in order. Filters
+  `:owner` and `:tag`; `:limit` bounds the events (1–200, default 50). The
+  cursor stays valid across restarts when the store is durable.
+  """
+  def task_changes(opts \\ []) do
+    if Keyword.get(opts, :role, :admin) == :admin,
+      do: task_call({:changes, task_attrs(opts, [:cursor, :owner, :tag, :limit])}, opts),
+      else: {:error, :invalid_role}
+  end
+
+  defp task_attrs(opts, keys), do: opts |> Keyword.take(keys) |> Map.new() |> stringify()
+
+  defp task_role(:runner), do: :runner
+  defp task_role(_), do: :admin
+
+  defp task_call(message, opts) do
+    case Process.whereis(Module.concat(instance(opts), Tasks)) do
+      nil -> {:error, :tasks_disabled}
+      pid -> GenServer.call(pid, message, 60_000)
+    end
+  end
 
   # -------------------------------------------------------------- helpers
 

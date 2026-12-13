@@ -8,7 +8,7 @@ defmodule GenAgentServer.ServeTest do
 
   @env_vars ~w(GEN_AGENT_SERVER_URL GEN_AGENT_SERVER_TOKEN GEN_AGENT_SERVER_TOKEN_FILE
                GEN_AGENT_SERVER_RUNNER_TOKEN GEN_AGENT_SERVER_RUNNER_TOKEN_FILE
-               GEN_AGENT_SERVER_STATE GEN_AGENT_SERVER_JOB_STATE GEN_AGENT_SERVER_CONFIG GEN_AGENT_SERVER_WORKDIR
+               GEN_AGENT_SERVER_STATE GEN_AGENT_SERVER_JOB_STATE GEN_AGENT_SERVER_TASK_STATE GEN_AGENT_SERVER_CONFIG GEN_AGENT_SERVER_WORKDIR
                GEN_AGENT_SERVER_SCRUB_ENV)
 
   # The shell may export these (the plugin docs say to); the tests must not
@@ -31,6 +31,38 @@ defmodule GenAgentServer.ServeTest do
     assert File.regular?(path)
     refute File.exists?(other)
     assert GenAgentServer.monitor()["job_store"]["kind"] == "file"
+  end
+
+  @tag :tmp_dir
+  test "--task-state enables tasks in a SQLite file", %{tmp_dir: dir} do
+    path = Path.join(dir, "tasks.db")
+    serve(dir, dir, ["--no-token", "--task-state", path])
+    assert File.regular?(path)
+    assert {:ok, []} = GenAgentServer.task_list()
+  end
+
+  @tag :tmp_dir
+  test "GEN_AGENT_SERVER_TASK_STATE enables tasks", %{tmp_dir: dir} do
+    path = Path.join(dir, "tasks.db")
+    System.put_env("GEN_AGENT_SERVER_TASK_STATE", path)
+    serve(dir, dir, ["--no-token"])
+    assert File.regular?(path)
+    assert {:ok, []} = GenAgentServer.task_list()
+  end
+
+  @tag :tmp_dir
+  test "--task-state refuses the agent state file", %{tmp_dir: dir} do
+    assert_raise Mix.Error, ~r/--task-state must use its own file/, fn ->
+      # HTTP mode: stdio would leave the shell quiet and logs on stderr.
+      Serve.run([
+        "--http",
+        "--no-token",
+        "--state",
+        Path.join(dir, "state"),
+        "--task-state",
+        Path.join(dir, "state")
+      ])
+    end
   end
 
   @tag :tmp_dir
@@ -249,8 +281,18 @@ defmodule GenAgentServer.ServeTest do
         token
       ] ++ extra
 
+    # The server is linked to the task but stops after it: closing a task store
+    # takes long enough that the next test could find the name still taken.
+    on_exit(&await_server_exit/0)
     task = start_supervised!({Task, fn -> Serve.run(args) end})
     listener_url(task, 100)
+  end
+
+  defp await_server_exit do
+    if pid = Process.whereis(GenAgentServer) do
+      ref = Process.monitor(pid)
+      assert_receive {:DOWN, ^ref, :process, ^pid, _}, 30_000
+    end
   end
 
   defp listener_url(task, retries) do

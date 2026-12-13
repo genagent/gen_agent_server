@@ -37,6 +37,8 @@ defmodule GenAgentServer.MixProject do
       {:snodo, "~> 0.5.0", optional: true},
       # Process-group kill for Claude CLI turns (interrupt, watchdog, stop).
       {:forcola, "~> 0.12", optional: true},
+      # SQLite task store (--task-state) is optional.
+      {:exqlite, "~> 0.33", optional: true},
       {:ex_doc, "~> 0.35", only: :dev, runtime: false}
     ]
   end
