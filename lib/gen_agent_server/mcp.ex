@@ -82,6 +82,7 @@ if Code.ensure_loaded?(Snodo.Server) do
     resource(GenAgentServer.MCP.Schemas.Index)
     resource(GenAgentServer.MCP.Schemas.MonitorV1)
     resource(GenAgentServer.MCP.Schemas.MonitorV2)
+    resource(GenAgentServer.MCP.Schemas.MonitorV3)
 
     tool "backends_list",
       description:

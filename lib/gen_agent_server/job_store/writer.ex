@@ -1,6 +1,6 @@
 defmodule GenAgentServer.JobStore.Writer do
   @moduledoc false
-  use GenServer
+  use GenServer, shutdown: 30_000
   require Logger
 
   alias GenAgentServer.JobStore
@@ -12,12 +12,22 @@ defmodule GenAgentServer.JobStore.Writer do
     if opts[:name], do: GenServer.start_link(__MODULE__, opts, name: opts[:name]), else: :ignore
   end
 
-  def load(nil), do: JobStore.Memory.load(nil)
-  def load(name), do: GenServer.call(name, :load, :infinity)
+  def load(name, timeout \\ 10_000)
+  def load(nil, _timeout), do: JobStore.Memory.load(nil)
+
+  def load(name, timeout) do
+    GenServer.call(name, :load, timeout)
+  catch
+    :exit, {:timeout, _} -> {:error, {:writer_load_timeout, timeout}}
+  end
 
   @healthy %{"kind" => "memory", "ok" => true, "failures" => 0, "last_error_at" => nil}
-  def health(nil), do: @healthy
-  def health(name), do: :ets.lookup_element(name, :health, 2)
+  def health(nil), do: Map.put(@healthy, "queue", 0)
+
+  def health(name) do
+    {:message_queue_len, queue} = Process.info(Process.whereis(name), :message_queue_len)
+    Map.put(:ets.lookup_element(name, :health, 2), "queue", queue)
+  end
 
   def put(nil, _, _), do: :ok
 
@@ -80,7 +90,7 @@ defmodule GenAgentServer.JobStore.Writer do
   def handle_cast({op, value}, s) when op in [:put, :delete] do
     case attempt(fn -> apply(s.mod, op, [s.ref, value]) end) do
       :ok ->
-        health = health(s.table)
+        health = :ets.lookup_element(s.table, :health, 2)
         unless health["ok"], do: :ets.insert(s.table, {:health, %{health | "ok" => true}})
         {:noreply, %{s | lines: s.lines + 1}}
 
@@ -96,7 +106,7 @@ defmodule GenAgentServer.JobStore.Writer do
   end
 
   defp failed(s) do
-    health = health(s.table)
+    health = :ets.lookup_element(s.table, :health, 2)
 
     if health["ok"],
       do:

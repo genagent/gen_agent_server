@@ -233,7 +233,7 @@ defmodule GenAgentServer.Manager do
       new = apply_changes(spec, changes, incoming)
       new = if changes["reset_session"] == true, do: %{new | "session_id" => nil}, else: new
 
-      case launch(n, new, put_in(s.incarnations[n], random_id(6))) do
+      case launch(n, new, put_in(s.incarnations[n], s.incarnations[n] || random_id(6))) do
         {:ok, s, new} ->
           s = %{s | quarantined: Map.delete(s.quarantined, n)}
           s = put_in(s.agents[n], new)
@@ -321,7 +321,13 @@ defmodule GenAgentServer.Manager do
         do: Enum.uniq([n | s.deleted_seeds]),
         else: s.deleted_seeds
 
-    s = %{s | quarantined: Map.delete(s.quarantined, n), deleted_seeds: deleted_seeds}
+    s = %{
+      s
+      | quarantined: Map.delete(s.quarantined, n),
+        incarnations: Map.delete(s.incarnations, n),
+        deleted_seeds: deleted_seeds
+    }
+
     {:reply, save(s, :ok), s}
   end
 
@@ -1270,7 +1276,7 @@ defmodule GenAgentServer.Manager do
     # recreating the name still generates a new identity.
     state =
       if s.retain_incarnations do
-        Map.put(state, "agent_incarnations", Map.take(s.incarnations, Map.keys(s.agents)))
+        Map.put(state, "agent_incarnations", Map.take(s.incarnations, Map.keys(agents)))
       else
         state
       end

@@ -90,7 +90,13 @@ defmodule GenAgentServer.JobStoreTest do
   test "default job history is memory-only even with agent persistence", %{opts: opts, path: path} do
     boot(Keyword.delete(opts, :job_store))
 
-    assert %{"kind" => "memory", "ok" => true, "failures" => 0, "last_error_at" => nil} =
+    assert %{
+             "kind" => "memory",
+             "queue" => 0,
+             "ok" => true,
+             "failures" => 0,
+             "last_error_at" => nil
+           } =
              Server.monitor()["job_store"]
 
     assert {:ok, _} = Server.ask(@agent, "private")
@@ -98,6 +104,120 @@ defmodule GenAgentServer.JobStoreTest do
     assert Server.list_jobs() == []
     refute File.exists?(path)
   end
+
+  test "shutdown keeps completed work and recovers running and waiting jobs as lost", %{
+    opts: opts
+  } do
+    boot([vm_stopping?: fn -> true end] ++ opts)
+    {:ok, done} = Server.ask(@agent, "saved")
+    {:ok, first} = Server.submit(@agent, "slow:15000")
+    {:ok, running} = Server.submit(@agent, "slow:15000")
+    {:ok, queued} = Server.submit(@agent, "never sent")
+    # A job promoted from the scheduler queue must update its start time.
+    {:ok, _} = Server.cancel(first)
+    {:ok, %{"status" => "interrupted"}} = Server.await(first, 2000)
+    Server.capacity()
+    assert {:ok, %{"started_at" => started}} = Server.get_job(running)
+    assert is_binary(started)
+    GenAgent.stop(@agent)
+
+    for id <- [running, queued] do
+      assert {:ok, %{"status" => "failed"}} = Server.await(id, 2000)
+    end
+
+    crash_jobs()
+    assert {:ok, ^done} = Server.get_job(done["id"])
+    assert {:ok, %{"status" => "lost", "started_at" => ^started}} = Server.get_job(running)
+    assert {:ok, %{"status" => "lost", "started_at" => nil}} = Server.get_job(queued)
+    assert Server.usage()["total"]["jobs"] == %{"completed" => 1}
+  end
+
+  test "runner monitor counts a restored throwaway job without its agent", %{opts: opts} do
+    boot([personas: %{"reader" => %{"backend" => "fake"}}] ++ opts)
+    {:ok, id} = Server.run("hi", actor: :runner, persona: "reader")
+    assert {:ok, %{"status" => "completed"}} = Server.await(id, 2000)
+    assert Server.monitor(role: :runner)["retained_terminal"]["completed"] == 1
+    stop_supervised!(Server)
+    GenAgent.stop(@agent)
+    start_supervised!({Server, opts})
+    assert Server.monitor(role: :runner)["retained_terminal"]["completed"] == 1
+  end
+
+  test "normalizes labels before acceptance and rejects unencodable labels", %{opts: opts} do
+    boot(opts)
+
+    for label <- [{:pr, 1}, <<255>>, [0x110000]] do
+      assert {:error, :invalid_label} = Server.submit(@agent, "invalid", label: label)
+    end
+
+    assert [] = Server.list_jobs()
+    assert {:ok, %{"label" => "review"} = job} = Server.ask(@agent, "hi", label: :review)
+    crash_jobs()
+    assert {:ok, ^job} = Server.get_job(job["id"])
+    assert Server.monitor()["job_store"]["failures"] == 0
+  end
+
+  test "quarantine across two boots and repair preserve runner counts", %{
+    opts: opts,
+    tmp_dir: dir
+  } do
+    boot(opts)
+    {:ok, _} = Server.ask(@agent, "hi", actor: :runner)
+    drain()
+    stop_supervised!(Server)
+    GenAgent.stop(@agent)
+    path = Path.join(dir, "agents.json")
+    saved = JSON.decode!(File.read!(path))
+    File.write!(path, JSON.encode!(put_in(saved, ["agents", @agent, "backend"], "missing")))
+
+    for n <- 1..2 do
+      start_supervised!({Server, opts})
+      assert {:ok, %{"status" => "invalid"}} = Server.get_agent(@agent)
+      if n == 1, do: stop_supervised!(Server)
+    end
+
+    assert {:ok, _} = Server.update_agent(@agent, %{"backend" => "fake"})
+    assert Server.monitor(role: :runner)["retained_terminal"]["completed"] == 1
+    assert :ok = Server.stop_agent(@agent)
+    assert {:ok, _} = Server.start_agent(@agent, runner_access: true)
+    assert Server.monitor(role: :runner)["retained_terminal"]["completed"] == 0
+  end
+
+  test "compaction cleans only this log's abandoned temp files", %{path: path, opts: opts} do
+    suffix = ".aBcD0123_-456789.tmp"
+    abandoned = path <> suffix
+    others = [path <> ".other.tmp", path <> ".other" <> suffix, path <> suffix <> ".bak"]
+    for file <- [abandoned | others], do: File.write!(file, "sensitive")
+    boot(opts)
+    refute File.exists?(abandoned)
+    for file <- others, do: assert(File.read!(file) == "sensitive")
+    {:ok, job} = Server.ask(@agent, "retain")
+    crash_jobs()
+    assert [%{"put" => %{"job" => ^job}}] = Enum.map(File.stream!(path), &JSON.decode!/1)
+    assert {:ok, ^job} = Server.get_job(job["id"])
+  end
+
+  test "recovery cancels a request still queued behind an unrelated agent turn", %{opts: opts} do
+    boot(opts)
+    {:ok, blocker} = GenAgent.tell(@agent, "slow:15000")
+    {:ok, id} = Server.submit(@agent, "never execute")
+    [{_, _, %{ref: ref}}] = :ets.lookup(Server.Jobs.table(Server.Jobs), id)
+    assert %{queued: 1, current_request: ^blocker} = GenAgent.status(@agent)
+    handler = make_ref()
+
+    :ok =
+      :telemetry.attach(handler, [:gen_agent, :turn, :cancelled], &__MODULE__.cancelled/4, self())
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+    crash_jobs()
+    assert_receive {:cancelled, ^ref}, 2000
+    assert {:error, :cancelled} = GenAgent.poll(@agent, ref)
+    assert %{queued: 0, current_request: ^blocker} = GenAgent.status(@agent)
+    assert {:ok, %{"status" => "lost"}} = Server.get_job(id)
+    assert Server.usage()["total"]["jobs"] == %{}
+  end
+
+  def cancelled(_, _, %{ref: ref}, test), do: send(test, {:cancelled, ref})
 
   test "whole server crash restores each outcome and creator projections", %{
     opts: opts,
@@ -259,6 +379,9 @@ defmodule GenAgentServer.JobStoreTest do
         {:ok, id} = Server.submit(@agent, "private")
         assert_receive {:saving, writer}, 2000
         assert {:ok, %{"status" => "completed"}} = Server.await(id, 2000)
+        assert Server.monitor()["job_store"]["queue"] >= 1
+        assert {:error, {:writer_load_timeout, 0}} = Writer.load(Writer, 0)
+        assert Writer.child_spec([]).shutdown == 30_000
         send(writer, :release)
         assert_receive {:saving, ^writer}, 2000
         send(writer, :release)

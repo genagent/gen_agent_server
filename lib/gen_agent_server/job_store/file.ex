@@ -3,7 +3,23 @@ defmodule GenAgentServer.JobStore.File do
   @behaviour GenAgentServer.JobStore
 
   @impl true
-  def init(opts), do: {:ok, Path.expand(Keyword.fetch!(opts, :path))}
+  def init(opts) do
+    path = Path.expand(Keyword.fetch!(opts, :path))
+    dir = Path.dirname(path)
+    prefix = Path.basename(path) <> "."
+
+    with :ok <- File.mkdir_p(dir),
+         {:ok, names} <- File.ls(dir) do
+      # Match only our basename and the 12-byte URL-safe nonce from rewrite.
+      for name <- names,
+          String.starts_with?(name, prefix),
+          String.match?(String.replace_prefix(name, prefix, ""), ~r/\A[A-Za-z0-9_-]{16}\.tmp\z/) do
+        File.rm!(Path.join(dir, name))
+      end
+
+      {:ok, path}
+    end
+  end
 
   @impl true
   def load(path) do
@@ -106,10 +122,34 @@ defmodule GenAgentServer.JobStore.File do
       try do
         with :ok <- File.chmod(tmp, 0o600),
              :ok <- File.write(tmp, Enum.map(records, &[JSON.encode!(%{"put" => &1}), "\n"])),
-             do: File.rename(tmp, path)
+             :ok <- sync(tmp, []),
+             :ok <- sync(Path.dirname(path), [:directory]),
+             :ok <- File.rename(tmp, path),
+             do: sync(Path.dirname(path), [:directory])
       after
         File.rm(tmp)
       end
+    end
+  end
+
+  # Some filesystems cannot open or sync directory descriptors.
+  defp sync(path, opts) do
+    result =
+      with {:ok, io} <- :file.open(path, [:read, :raw | opts]) do
+        try do
+          :file.sync(io)
+        after
+          :file.close(io)
+        end
+      end
+
+    case result do
+      {:error, reason}
+      when opts == [:directory] and reason in [:eisdir, :enotsup, :einval, :enotsys, :eacces] ->
+        :ok
+
+      other ->
+        other
     end
   end
 end

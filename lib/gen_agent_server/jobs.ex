@@ -25,7 +25,7 @@ defmodule GenAgentServer.Jobs do
   # Jobs live in a protected ETS table: reads never consume results. Terminal
   # jobs expire after :job_ttl_ms. Waiters block until a job finishes or their
   # timeout passes, then get the job as it stands. Stream events update
-  # progress (event count, tool calls, last activity). Only acceptance and settlement persist.
+  # progress (event count, tool calls, last activity). Progress events are never saved individually.
   use GenServer
 
   alias GenAgent.Client
@@ -50,6 +50,8 @@ defmodule GenAgentServer.Jobs do
 
     state = %{
       writer: Keyword.fetch!(opts, :writer),
+      vm_stopping?:
+        Keyword.get(opts, :vm_stopping?, fn -> match?({:stopping, _}, :init.get_status()) end),
       table: table,
       manager: manager,
       usage: Keyword.fetch!(opts, :usage),
@@ -89,6 +91,7 @@ defmodule GenAgentServer.Jobs do
       revision: record["revision"],
       incarnation: record["incarnation"],
       target_ephemeral: record["target_ephemeral"],
+      last_event: nil,
       submitted: nil,
       dispatched: nil
     }
@@ -194,11 +197,12 @@ defmodule GenAgentServer.Jobs do
           cost_usd: nil
         }
 
-        Writer.put(s.writer, job, priv)
         :ets.insert(s.table, {id, job, priv})
         emit(:submitted, job, %{system_time: System.system_time()})
         s = record_change(s, id, "queued")
         s = dispatch_pending(%{s | pending: s.pending ++ [id]})
+        # Immediate dispatch already queued the acceptance write with started_at.
+        if s.writer && id in s.pending, do: Writer.put(s.writer, job, priv)
         {:reply, {:ok, id}, s}
     end
   end
@@ -736,6 +740,9 @@ defmodule GenAgentServer.Jobs do
     [{_, job, priv}] = :ets.lookup(s.table, id)
     mon = Process.monitor(pid)
     dispatched = System.monotonic_time()
+    # Persist the dispatch timestamp even for a job accepted on an earlier turn.
+    job = %{job | "status" => "running", "started_at" => now(), "backend" => backend}
+    Writer.put(s.writer, job, priv)
     {:submitted, ref} = Client.submit_with_completion(pid, priv.prompt, self(), stream_to: self())
 
     if s.writer && !priv.target_ephemeral,
@@ -743,7 +750,6 @@ defmodule GenAgentServer.Jobs do
 
     # The job runs on the backend the agent was launched with, which an update
     # since submission may have changed. The prompt is no longer needed.
-    job = %{job | "status" => "running", "started_at" => now(), "backend" => backend}
     priv = %{priv | ref: ref, pid: pid, mon: mon, prompt: nil, dispatched: dispatched}
     :ets.insert(s.table, {id, job, priv})
     emit(:started, job, %{duration_ms: elapsed_ms(priv.submitted)})
@@ -792,8 +798,13 @@ defmodule GenAgentServer.Jobs do
     measurements = if cost, do: Map.put(measurements, :cost_usd, cost), else: measurements
 
     priv = Map.put(%{priv | prompt: nil}, :error_code, error_code(status, error))
-    Writer.put(s.writer, job, priv)
-    :ok = Usage.record(s.usage, job)
+    # VM shutdown can stop agents before Jobs, producing synthetic failures
+    # for both active and pending work. Leave those records unsettled.
+    unless s.writer && status != "completed" && s.vm_stopping?.() do
+      Writer.put(s.writer, job, priv)
+      :ok = Usage.record(s.usage, job)
+    end
+
     :ets.insert(s.table, {id, job, priv})
     emit(:finished, job, measurements)
     job

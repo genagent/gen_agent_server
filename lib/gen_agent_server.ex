@@ -98,6 +98,7 @@ defmodule GenAgentServer do
        Keyword.merge(
          Keyword.take(opts, [
            :job_ttl_ms,
+           :vm_stopping?,
            :max_jobs,
            :max_pending,
            :max_concurrent,
@@ -252,10 +253,28 @@ defmodule GenAgentServer do
 
   # ----------------------------------------------------------------- jobs
 
-  @doc "Queue a prompt on an agent. Returns a job id immediately."
+  @doc """
+  Queue a prompt on an agent. Returns a job id immediately.
+  A non-nil `:label` must convert to a UTF-8 string, otherwise returns
+  `{:error, :invalid_label}` before admission.
+  """
   def submit(agent, prompt, opts \\ []) when is_binary(prompt) do
-    meta = Map.new(Keyword.take(opts, [:label, :ephemeral, :actor]))
+    with {:ok, label} <- normalize_label(opts[:label]) do
+      meta = Map.new(Keyword.take(opts, [:ephemeral, :actor]))
+      submit_job(agent, prompt, Map.put(meta, :label, label), opts)
+    end
+  end
 
+  defp normalize_label(nil), do: {:ok, nil}
+
+  defp normalize_label(value) do
+    label = to_string(value)
+    if String.valid?(label), do: {:ok, label}, else: {:error, :invalid_label}
+  rescue
+    _ -> {:error, :invalid_label}
+  end
+
+  defp submit_job(agent, prompt, meta, opts) do
     # Jobs never waits on the manager: for an agent it has not heard of yet, we
     # look it up and resubmit with what we found.
     case GenServer.call(jobs(opts), {:submit, agent, prompt, meta}, @call) do

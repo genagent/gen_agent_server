@@ -11,13 +11,21 @@ defmodule GenAgentServer.JobStore do
   No separate full prompt, stream events, pids, refs or monitors are stored.
   A short prompt fits in the preview and a result can quote its input.
 
-  Writes are serialized off the scheduler on acceptance and settlement.
-  A failed save or process shutdown before a write completes can leave
-  a gap. Admin monitor reports failures without job content.
+  Jobs queues a write before dispatching to the agent. Only the cast
+  precedes dispatch, so a failed save or shutdown before the disk write
+  completes can leave a gap. Jobs waiting for a scheduler slot also get
+  an initial queued record with no started_at. Admin monitor reports
+  failures and the writer mailbox length without job content.
+
+  On VM shutdown, agents can stop before Jobs. Their shutdown can settle
+  both active and waiting jobs as failures while Jobs is still alive.
+  During that interval only completed settlements are saved. Other jobs
+  keep their unsettled records so recovery marks them lost.
   Sweeps delete expired and excess outcomes. A load must return one record
   per retained id or fail. Recovery marks unsettled jobs lost without
-  dispatching them or recording usage. Since the acceptance record precedes
-  dispatch, Manager keeps live persistent request refs in memory. When Jobs
+  dispatching them or recording usage.
+
+  Manager keeps live persistent request refs in memory. When Jobs
   resubscribes, Manager asynchronously cancels or interrupts those exact
   orphan requests. This is best effort and old work may briefly overlap new
   permits. Old completions target the dead process and the new scheduler

@@ -6,7 +6,7 @@ defmodule GenAgentServer.MonitorSchemaTest do
 
   @opts [server: __MODULE__]
   @index "gen-agent-server://schemas"
-  @monitor "gen-agent-server://schemas/monitor/v2"
+  @monitor "gen-agent-server://schemas/monitor/v3"
 
   setup do
     previous = Server.MCP.instance()
@@ -54,6 +54,12 @@ defmodule GenAgentServer.MonitorSchemaTest do
                %{
                  "tool" => "monitor",
                  "version" => 2,
+                 "uri" => @index <> "/monitor/v2",
+                 "mimeType" => "application/json"
+               },
+               %{
+                 "tool" => "monitor",
+                 "version" => 3,
                  "uri" => @monitor,
                  "mimeType" => "application/json"
                }
@@ -66,7 +72,7 @@ defmodule GenAgentServer.MonitorSchemaTest do
 
   test "unknown schema URIs are errors", %{admin: admin, runner: runner} do
     for client <- [admin, runner],
-        uri <- [@index <> "/", @index <> "/monitor", @index <> "/monitor/v3"] do
+        uri <- [@index <> "/", @index <> "/monitor", @index <> "/monitor/v4"] do
       assert {:error, %Snodo.Error{}} = Snodo.Client.read_resource(client, uri)
     end
   end
