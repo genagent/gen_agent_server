@@ -12,7 +12,7 @@ to delegate work and reviews from either client.
   overrides, persisted with its backend session id, resumed after a crash or
   a restart, and updatable in place without losing its conversation.
 - **Jobs**: every prompt is a job with a string id and an explicit lifecycle
-  (`queued → running → completed | failed | cancelled | interrupted`). Reads
+  (`queued → running → completed | failed | cancelled | interrupted | lost`). Reads
   never consume a result. You can wait on a job with a timeout or cancel it,
   and finished jobs expire.
 - **`run`**: the subagent primitive. It starts a throwaway agent from a
@@ -174,9 +174,56 @@ A failed repair leaves it invalid and unchanged. `agent_stop` removes it.
 
 `GenAgentServer.Store.File` (JSON file, atomic writes, mode 0600) and
 `GenAgentServer.Store.Memory`. Implement `GenAgentServer.Store` to use
-anything else. Jobs are not persisted. If a mutation succeeds in memory but
+anything else. If a persona or agent mutation succeeds in memory but
 the save fails, the Elixir API returns `{:ok, result, [persisted: false, warning: message]}`.
 MCP returns the successful result with a `"warning"` field.
+
+### Retaining job outcomes
+
+Jobs live in memory by default, even with HTTP or `--state`. To retain them
+across restarts, give one server its own private log, separate from agent state.
+
+```sh
+mix gen_agent_server.serve --http --job-state ~/.local/share/gen_agent_server/jobs.jsonl
+```
+
+Alternatively set `GEN_AGENT_SERVER_JOB_STATE` or pass
+`job_store: {GenAgentServer.JobStore.File, path: path}` to `start_link/1`.
+The default is `GenAgentServer.JobStore.Memory`. Implement
+`GenAgentServer.JobStore` to use another store.
+
+After a restart, use `job_get` or `job_wait` with the original ID. **Lost**
+means the server or job scheduler restarted while the job was queued or
+running. It may or may not have changed files. Inspect the checkout before
+resubmitting. The server never replays the prompt. It tries to interrupt
+surviving turns on persistent agents and disposes of orphaned one-off
+agents. Lost jobs have no usage or cost. Recovery never adds to usage totals.
+
+The mode 0600 JSON lines log stores the admin job view at acceptance and
+settlement. It includes ID, agent, persona, backend, ephemeral flag, label,
+status, timestamps, prompt preview (up to 200 bytes plus an ellipsis),
+progress summary, result including session ID, public error and error info,
+usage and cost. Private metadata is limited to creator role, runner error
+code, agent incarnation, revision and ephemeral ownership. The agent store
+also retains the incarnation so runner monitor counts follow a restored
+definition. Runner redaction still applies. No separate full prompt, event
+stream, PID, reference or monitor is saved. **Protect the file** since short
+prompts fit in the preview and results can quote inputs or contain secrets.
+
+Sweeps remove terminal jobs after `job_ttl_ms` (one hour by default) and
+evict the oldest outcomes over `max_jobs` (1,000 by default). The server
+compacts the log on load and at a sweep with more than twice as many lines
+as live records. A truncated final write is recoverable. A corrupt interior
+line or other load failure stops startup.
+
+With intact durable history, an unknown ID was never accepted or has
+expired or been evicted. Writes run asynchronously so storage failures
+do not block jobs. A failed write or a crash before a write reaches disk
+can leave history missing or stale. In that case an unknown ID does not
+rule out execution. Admin `monitor` reports `job_store.kind`, `ok`,
+`failures` and `last_error_at` for this writer's lifetime. A successful
+write restores `ok` without repairing earlier gaps. Each streak of failures
+logs one warning.
 
 ### Usage and telemetry
 
@@ -253,7 +300,9 @@ Use MCP `resources/list` to discover the schema resources. Read
 `gen-agent-server://schemas` with `resources/read` for a small index of
 tools with published schemas. Fetch just the version you need.
 
-The first contract, `gen-agent-server://schemas/monitor/v1`, describes the
+The current contract, `gen-agent-server://schemas/monitor/v2`, adds lost
+counts and admin store health. The v1 resource remains available for older
+responses. Each version describes the
 `structuredContent` of successful `monitor` calls using JSON Schema
 2020-12. Check `isError` before validating a result. The schema describes
 both admin and runner responses. It contains no job data and reading it
@@ -416,7 +465,7 @@ to inspect the queue without fetching transcripts. The snapshot includes
 running and queued counts, the oldest queue age, an oldest-first sample of
 active jobs and the number omitted. The sample defaults to 10 jobs and
 accepts limits from 1 to 50. Terminal counts cover retained jobs and fall
-as jobs expire. A restart clears these counts.
+as jobs expire. With job retention enabled, these counts include restored outcomes.
 
 For a running job, compare `event_count` and `last_event_age_ms` across
 snapshots. A null age means no stream event has arrived. A quiet interval
@@ -486,7 +535,7 @@ bin/gas job_get '{"job_id":"job_…"}'
 
 Omit `view` or use `"full"` for the usual response. Lists still return brief
 entries. Reading a summary leaves the full result available until job expiry
-or server restart.
+or, with in-memory storage, a server restart.
 
 ### Watching known jobs from the shell
 
@@ -503,7 +552,8 @@ settled jobs. It can miss transitions between polls.
 Press Ctrl-C to detach, then run the command again with the same IDs while
 the server retains them. A timeout or interrupt leaves the jobs alone.
 Exit code 0 means all observed jobs reached terminal states. Check each
-status for success or failure. If a job is unknown or expires, the command
+status for success or failure. Both `lost` and `failed` are terminal and count
+toward exit code 0. Inspect files before retrying lost work. If a job is unknown or expires, the command
 keeps watching the others and exits with 1 when they finish.
 Other watch errors return 1, invalid arguments 2,
 timeouts 124 and interrupts 130. See `bin/gas watch --help` for limits.

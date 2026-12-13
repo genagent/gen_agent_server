@@ -20,20 +20,19 @@ defmodule GenAgentServer.Jobs do
   #
   # Known limits: an agent that dies between the liveness check and the
   # submission fails that job as {:agent_down, _} rather than requeueing it.
-  # If Jobs itself crashes, its table and permits are gone; orphaned run
-  # agents are disposed of on restart, but turns already running on
-  # persistent agents finish unaccounted and briefly exceed the limits.
+  # See JobStore for recovery and best-effort interrupt semantics.
   #
   # Jobs live in a protected ETS table: reads never consume results. Terminal
   # jobs expire after :job_ttl_ms. Waiters block until a job finishes or their
   # timeout passes, then get the job as it stands. Stream events update
-  # progress (event count, tool calls, last activity). Jobs are not persisted.
+  # progress (event count, tool calls, last activity). Only acceptance and settlement persist.
   use GenServer
 
   alias GenAgent.Client
+  alias GenAgentServer.JobStore.Writer
   alias GenAgentServer.{JobChanges, Usage}
 
-  @terminal ~w(completed failed cancelled interrupted)
+  @terminal ~w(completed failed cancelled interrupted lost)
   @sweep_ms 30_000
   @orphan_grace_ms 2_000
 
@@ -49,30 +48,71 @@ defmodule GenAgentServer.Jobs do
     Process.send_after(self(), :sweep, @sweep_ms)
     manager = Keyword.fetch!(opts, :manager)
 
-    {:ok,
-     %{
-       table: table,
-       manager: manager,
-       usage: Keyword.fetch!(opts, :usage),
-       ttl: Keyword.get(opts, :job_ttl_ms, 3_600_000),
-       max_jobs: Keyword.get(opts, :max_jobs, 1_000),
-       limit: Keyword.get(opts, :max_concurrent, 8),
-       backend_limits: Keyword.get(opts, :max_concurrent_per_backend, %{}),
-       max_pending: Keyword.get(opts, :max_pending, 1_000),
-       targets: %{},
-       target_mons: %{},
-       # name => {seq, removed_at_ms} for removed agents, so a late push for a
-       # removed name is not mistaken for news. Pruned by the sweep.
-       tombstones: %{},
-       cancelling: %{},
-       pending: [],
-       inflight: %{},
-       busy: MapSet.new(),
-       refs: %{},
-       monitors: %{},
-       changes: JobChanges.new(),
-       waiters: %{}
-     }, {:continue, :subscribe}}
+    state = %{
+      writer: Keyword.fetch!(opts, :writer),
+      table: table,
+      manager: manager,
+      usage: Keyword.fetch!(opts, :usage),
+      ttl: Keyword.get(opts, :job_ttl_ms, 3_600_000),
+      max_jobs: Keyword.get(opts, :max_jobs, 1_000),
+      limit: Keyword.get(opts, :max_concurrent, 8),
+      backend_limits: Keyword.get(opts, :max_concurrent_per_backend, %{}),
+      max_pending: Keyword.get(opts, :max_pending, 1_000),
+      targets: %{},
+      target_mons: %{},
+      # name => {seq, removed_at_ms} for removed agents, so a late push for a
+      # removed name is not mistaken for news. Pruned by the sweep.
+      tombstones: %{},
+      cancelling: %{},
+      pending: [],
+      inflight: %{},
+      busy: MapSet.new(),
+      refs: %{},
+      monitors: %{},
+      changes: JobChanges.new(),
+      waiters: %{}
+    }
+
+    case Writer.load(state.writer) do
+      {:ok, records} -> {:ok, Enum.reduce(records, state, &recover/2), {:continue, :subscribe}}
+      {:error, reason} -> {:stop, {:job_store_load_failed, reason}}
+    end
+  end
+
+  defp recover(record, s) do
+    job = record["job"]
+    id = job["id"]
+
+    priv = %{
+      created_by: if(record["created_by"] == "runner", do: :runner, else: :admin),
+      error_code: record["error_code"],
+      revision: record["revision"],
+      incarnation: record["incarnation"],
+      target_ephemeral: record["target_ephemeral"],
+      submitted: nil,
+      dispatched: nil
+    }
+
+    if job["status"] in @terminal do
+      :ets.insert(s.table, {id, job, priv})
+      s
+    else
+      lost =
+        Map.merge(job, %{
+          "status" => "lost",
+          "finished_at" => now(),
+          "error" => "lost",
+          "error_info" => nil,
+          "usage" => nil,
+          "cost_usd" => nil,
+          "result" => nil
+        })
+
+      priv = %{priv | error_code: "lost"}
+      :ets.insert(s.table, {id, lost, priv})
+      Writer.put(s.writer, lost, priv)
+      record_change(s, id, "lost")
+    end
   end
 
   # Asynchronous: until the snapshot arrives, submits fall back to the caller's
@@ -154,6 +194,7 @@ defmodule GenAgentServer.Jobs do
           cost_usd: nil
         }
 
+        Writer.put(s.writer, job, priv)
         :ets.insert(s.table, {id, job, priv})
         emit(:submitted, job, %{system_time: System.system_time()})
         s = record_change(s, id, "queued")
@@ -366,7 +407,8 @@ defmodule GenAgentServer.Jobs do
 
   def handle_info({:dispose_orphans, runs}, s) do
     claimed =
-      for {_, %{"agent" => n}, %{incarnation: inc}} <- :ets.tab2list(s.table),
+      for {_, %{"agent" => n, "status" => st}, %{incarnation: inc}} <- :ets.tab2list(s.table),
+          st not in @terminal,
           into: MapSet.new(),
           do: {n, inc}
 
@@ -446,7 +488,9 @@ defmodule GenAgentServer.Jobs do
       |> Enum.take(overflow)
       |> Enum.map(&elem(&1, 0))
 
-    Enum.each(expired ++ oldest, &:ets.delete(s.table, &1))
+    removed = expired ++ oldest
+    Enum.each(removed, &:ets.delete(s.table, &1))
+    Writer.sweep(s.writer, removed, :ets.info(s.table, :size))
     stale = now_ms() - 60_000
     tombstones = Map.reject(s.tombstones, fn {_, {_, at}} -> at < stale end)
 
@@ -547,6 +591,10 @@ defmodule GenAgentServer.Jobs do
     job = finish(s, id, status, result, error)
     s = record_change(s, id, status)
     [{_, _, priv}] = :ets.lookup(s.table, id)
+
+    if s.writer && priv.ref && !priv.target_ephemeral,
+      do: GenServer.cast(s.manager, {:settled, self(), id})
+
     if priv.mon, do: Process.demonitor(priv.mon, [:flush])
     {waiters, rest} = Map.pop(s.waiters, id, [])
 
@@ -690,6 +738,9 @@ defmodule GenAgentServer.Jobs do
     dispatched = System.monotonic_time()
     {:submitted, ref} = Client.submit_with_completion(pid, priv.prompt, self(), stream_to: self())
 
+    if s.writer && !priv.target_ephemeral,
+      do: GenServer.cast(s.manager, {:dispatched, self(), id, pid, ref})
+
     # The job runs on the backend the agent was launched with, which an update
     # since submission may have changed. The prompt is no longer needed.
     job = %{job | "status" => "running", "started_at" => now(), "backend" => backend}
@@ -740,8 +791,9 @@ defmodule GenAgentServer.Jobs do
 
     measurements = if cost, do: Map.put(measurements, :cost_usd, cost), else: measurements
 
-    :ok = Usage.record(s.usage, job)
     priv = Map.put(%{priv | prompt: nil}, :error_code, error_code(status, error))
+    Writer.put(s.writer, job, priv)
+    :ok = Usage.record(s.usage, job)
     :ets.insert(s.table, {id, job, priv})
     emit(:finished, job, measurements)
     job

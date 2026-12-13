@@ -81,6 +81,7 @@ if Code.ensure_loaded?(Snodo.Server) do
     # ------------------------------------------------------------- discovery
     resource(GenAgentServer.MCP.Schemas.Index)
     resource(GenAgentServer.MCP.Schemas.MonitorV1)
+    resource(GenAgentServer.MCP.Schemas.MonitorV2)
 
     tool "backends_list",
       description:
@@ -480,7 +481,7 @@ if Code.ensure_loaded?(Snodo.Server) do
 
     tool "job_wait",
       description:
-        "Wait up to wait_seconds (default 60) for a job to finish; returns it either way. Reading never consumes the result." do
+        "Wait up to wait_seconds (default 60) for a job to finish; returns it either way. Reading never consumes the result. A lost job was unsettled at restart. Inspect files before resubmitting." do
       argument("job_id", :string, required: true)
       argument("wait_seconds", :integer, minimum: 0, maximum: 600)
       argument("view", :string, enum: ["full", "summary"])
@@ -505,7 +506,7 @@ if Code.ensure_loaded?(Snodo.Server) do
 
     tool "job_get",
       description:
-        "Read a job: status, progress (events, tool calls, last activity), result, error." do
+        "Read a job: status, progress (events, tool calls, last activity), result, error. A lost job may have changed files before restart. Inspect before resubmitting." do
       argument("job_id", :string, required: true)
       argument("view", :string, enum: ["full", "summary"])
       @impl true
@@ -528,7 +529,7 @@ if Code.ensure_loaded?(Snodo.Server) do
       argument("agent", :string)
 
       argument("status", :string,
-        enum: ["queued", "running", "completed", "failed", "cancelled", "interrupted"]
+        enum: ["queued", "running", "completed", "failed", "cancelled", "interrupted", "lost"]
       )
 
       argument("limit", :integer, minimum: 1, maximum: 200)
@@ -593,7 +594,7 @@ if Code.ensure_loaded?(Snodo.Server) do
 
     tool "monitor",
       description:
-        "Check queue depth, job activity and retained outcomes in your scope. Samples the oldest active jobs (default 10). Admins also see backend capacity and queue reasons." do
+        "Check queue depth, job activity and retained outcomes in your scope. Samples the oldest active jobs (default 10). Admins also see backend capacity, queue reasons and job store health." do
       argument("limit", :integer, minimum: 1, maximum: 50)
 
       @impl true

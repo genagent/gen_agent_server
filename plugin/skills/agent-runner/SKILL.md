@@ -40,8 +40,11 @@ Save `job.id` from each `run` or `submit` response. Pass it as the
 job. Wait again on the same ID to avoid duplicating work. Check
 `job.status` before using `job.result.text` or any reported
 `job.result.usage`. Verify the relevant changes and tests independently.
-Reading a job never consumes it. Collect results before a server restart,
-which clears the in-memory job history.
+Reading a job never consumes it. Job history survives a restart only if
+the operator enabled retention. A "lost" job was unsettled at restart and
+may have changed files. Inspect the checkout before resubmitting. With
+intact durable history, an unknown ID was never accepted or has expired
+or been evicted. If saves failed, verify the checkout even for unknown IDs.
 
 ## Shared runner access
 

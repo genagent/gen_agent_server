@@ -1,0 +1,292 @@
+defmodule GenAgentServer.JobStoreTest do
+  use ExUnit.Case, async: false
+  import ExUnit.CaptureLog
+  alias GenAgentServer, as: Server
+  alias GenAgentServer.JobStore.Writer
+
+  @moduletag :tmp_dir
+  @agent "durable-test"
+
+  defmodule Broken do
+    @behaviour GenAgentServer.JobStore
+    def init(opts), do: {:ok, opts[:test]}
+    def load(_), do: {:ok, []}
+
+    def put(test, _) do
+      send(test, {:saving, self()})
+
+      receive do
+        :release -> {:error, "sensitive detail"}
+        :success -> :ok
+      end
+    end
+
+    def delete(_, _), do: {:error, :full}
+  end
+
+  setup %{tmp_dir: dir} do
+    path = Path.join(dir, "jobs.jsonl")
+
+    opts = [
+      store: {Server.Store.File, path: Path.join(dir, "agents.json")},
+      job_store: {Server.JobStore.File, path: path},
+      backends: %{"fake" => Server.FakeBackend},
+      base: %{"backend" => "fake"}
+    ]
+
+    on_exit(fn -> GenAgent.stop(@agent) end)
+    %{path: path, opts: opts}
+  end
+
+  defp boot(opts) do
+    sup = start_supervised!({Server, opts}, restart: :temporary)
+    assert {:ok, _} = Server.start_agent(@agent, runner_access: true)
+    sup
+  end
+
+  defp drain do
+    Server.capacity()
+    :sys.get_state(Writer)
+    :ok
+  end
+
+  defp sweep do
+    send(Server.Jobs, :sweep)
+    drain()
+  end
+
+  defp crash_jobs do
+    old = Process.whereis(Server.Jobs)
+    mon = Process.monitor(old)
+    Process.exit(old, :kill)
+    assert_receive {:DOWN, ^mon, :process, ^old, _}, 2000
+    # Synchronize through the supervisor, which starts the replacement
+    # synchronously once it receives the exit signal.
+    await_replacement(old, 1000)
+  end
+
+  defp await_replacement(_, 0), do: flunk("scheduler failed to restart")
+
+  defp await_replacement(old, attempts) do
+    case List.keyfind(Supervisor.which_children(Server), Server.Jobs, 0) do
+      {_, pid, _, _} when is_pid(pid) and pid != old -> :ok
+      _ -> await_replacement(old, attempts - 1)
+    end
+  end
+
+  defp client(role) do
+    {:ok, c} = Snodo.Client.direct(Server.MCP.runtime(), auth: %{role: role})
+    on_exit(fn -> Snodo.Client.close(c) end)
+    c
+  end
+
+  defp call(client, tool, args) do
+    assert {:ok, %{"isError" => false, "structuredContent" => result}} =
+             Snodo.Client.call_tool(client, tool, args)
+
+    result
+  end
+
+  test "default job history is memory-only even with agent persistence", %{opts: opts, path: path} do
+    boot(Keyword.delete(opts, :job_store))
+
+    assert %{"kind" => "memory", "ok" => true, "failures" => 0, "last_error_at" => nil} =
+             Server.monitor()["job_store"]
+
+    assert {:ok, _} = Server.ask(@agent, "private")
+    crash_jobs()
+    assert Server.list_jobs() == []
+    refute File.exists?(path)
+  end
+
+  test "whole server crash restores each outcome and creator projections", %{
+    opts: opts,
+    path: path
+  } do
+    sup = boot(opts)
+    {:ok, completed} = Server.ask(@agent, "priced", label: "private")
+    {:ok, failed} = Server.ask(@agent, "provider-error", actor: :runner)
+    {:ok, running} = Server.submit(@agent, "slow:15000", actor: :runner)
+    {:ok, queued} = Server.submit(@agent, "pending")
+    {:ok, cancelled} = Server.cancel(queued)
+    {:ok, _} = Server.cancel(running)
+    {:ok, interrupted} = Server.await(running, 2000)
+    jobs = [completed, failed, cancelled, interrupted]
+    assert Enum.map(jobs, & &1["status"]) == ~w(completed failed cancelled interrupted)
+    runner = client(:runner)
+    admin = client(:admin)
+    projected = for job <- jobs, do: call(runner, "job_get", %{"job_id" => job["id"]})["job"]
+    refute Map.has_key?(hd(projected), "result")
+    assert Enum.at(projected, 1)["error"] == "backend_error"
+    {:ok, abandoned} = Server.submit(@agent, "slow:15000")
+    drain()
+    assert Enum.count(File.stream!(path)) == 9
+    assert Bitwise.band(File.stat!(path).mode, 0o777) == 0o600
+    refute File.read!(path) =~ "sk-TEST-SECRET"
+
+    monitors =
+      for pid <- [sup | Enum.map(Supervisor.which_children(sup), &elem(&1, 1))],
+          do: Process.monitor(pid)
+
+    Process.exit(sup, :kill)
+    for mon <- monitors, do: assert_receive({:DOWN, ^mon, :process, _, _}, 2000)
+    GenAgent.stop(@agent)
+    start_supervised!({Server, opts})
+    assert {:ok, _} = Server.get_agent(@agent)
+
+    for {job, view} <- Enum.zip(jobs, projected), tool <- ~w(job_wait job_get) do
+      assert Server.get_job(job["id"]) == {:ok, job}
+      assert call(admin, tool, %{"job_id" => job["id"]})["job"] == job
+      assert call(runner, tool, %{"job_id" => job["id"]})["job"] == view
+    end
+
+    assert {:ok, %{"status" => "lost"}} = Server.await(abandoned, 2000)
+    assert Server.usage()["total"]["jobs"] == %{}
+    assert Server.monitor(role: :runner)["retained_terminal"]["failed"] == 1
+  end
+
+  test "Jobs crash interrupts an active turn, loses queued work and never replays or charges", %{
+    opts: opts,
+    path: path
+  } do
+    boot(opts)
+    agent = GenAgent.whereis(@agent)
+    handler = make_ref()
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:gen_agent_server, :job, :first_event],
+        &__MODULE__.event/4,
+        self()
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+    {:ok, id} = Server.submit(@agent, "session-slow:15000", actor: :runner)
+    assert_receive {:started, ^id}, 2000
+    [{_, _, %{ref: ref}}] = :ets.lookup(Server.Jobs.table(Server.Jobs), id)
+
+    send(
+      Server.Jobs,
+      {:gen_agent, :event, @agent, ref, %{kind: :text, data: %{text: "private-event"}}}
+    )
+
+    {:ok, queued} = Server.submit(@agent, String.duplicate("x", 200) <> "hidden-prompt")
+    cursor = Server.job_changes()["cursor"]
+    drain()
+    log = File.read!(path)
+    assert Enum.count(File.stream!(path)) == 2
+    refute log =~ "hidden-prompt"
+    refute log =~ "private-event"
+    crash_jobs()
+
+    assert %{"resync_required" => true, "snapshot" => %{"retained_terminal" => %{"lost" => 2}}} =
+             Server.job_changes(cursor: cursor)
+
+    assert Server.capacity()["running"] == 0
+
+    assert {:ok,
+            %{"status" => "lost", "error" => "lost", "usage" => nil, "cost_usd" => nil} = lost} =
+             Server.await(id, 2000)
+
+    assert Server.job_error_code(id) == "lost"
+    assert {:ok, %{"status" => "lost"}} = Server.cancel(queued)
+    runner = client(:runner)
+    assert call(runner, "job_wait", %{"job_id" => id})["job"]["error"] == "lost"
+    assert length(call(runner, "job_list", %{"status" => "lost"})["jobs"]) == 2
+    send(Server.Jobs, {:gen_agent, :completion, @agent, ref, {:error, :interrupted}})
+    assert {:ok, %{"status" => "completed"}} = Server.ask(@agent, "next", timeout: 2000)
+    assert GenAgent.whereis(@agent) == agent
+    assert Server.usage()["total"]["jobs"] == %{"completed" => 1}
+    crash_jobs()
+    assert {:ok, ^lost} = Server.get_job(id)
+    assert Server.usage()["total"]["jobs"] == %{"completed" => 1}
+  end
+
+  def event(_, _, %{job_id: id}, test), do: send(test, {:started, id})
+
+  test "sweeps remove overflow and expired records and compact the log", %{opts: opts, path: path} do
+    boot([max_jobs: 1] ++ opts)
+    {:ok, _} = Server.ask(@agent, "first")
+    {:ok, _} = Server.ask(@agent, "second")
+    sweep()
+    [kept] = Server.list_jobs()
+    assert Enum.count(File.stream!(path)) == 1
+    crash_jobs()
+    assert Server.list_jobs() == [kept]
+    stop_supervised!(Server)
+    GenAgent.stop(@agent)
+    start_supervised!({Server, [job_ttl_ms: 0, max_concurrent: 0] ++ opts})
+    {:ok, queued} = Server.submit(@agent, "never dispatched")
+    crash_jobs()
+    assert {:ok, %{"status" => "lost"}} = Server.get_job(queued)
+    sweep()
+    assert File.read!(path) == ""
+    crash_jobs()
+    assert Server.list_jobs() == []
+  end
+
+  test "partial tail is discarded, middle corruption fails startup without rewriting", %{
+    opts: opts,
+    path: path
+  } do
+    boot(opts)
+    {:ok, job} = Server.ask(@agent, "hello")
+    drain()
+    File.write!(path, ~s({"put":), [:append])
+    crash_jobs()
+    assert [job] == Server.list_jobs()
+    assert Enum.count(File.stream!(path)) == 1
+    assert Bitwise.band(File.stat!(path).mode, 0o777) == 0o600
+    stop_supervised!(Server)
+    GenAgent.stop(@agent)
+    line = File.read!(path)
+    corrupt = line <> "bad\n" <> line
+    File.write!(path, corrupt)
+    assert {:error, reason} = start_supervised({Server, opts})
+    assert inspect(reason) =~ "job_store_load_failed"
+    assert inspect(reason) =~ "corrupt_job_log"
+    assert File.read!(path) == corrupt
+  end
+
+  test "blocked and failed saves never block a job and report one content-free warning", %{
+    opts: opts
+  } do
+    boot(Keyword.merge(opts, job_ttl_ms: 0, job_store: {Broken, test: self()}))
+
+    log =
+      capture_log(fn ->
+        {:ok, id} = Server.submit(@agent, "private")
+        assert_receive {:saving, writer}, 2000
+        assert {:ok, %{"status" => "completed"}} = Server.await(id, 2000)
+        send(writer, :release)
+        assert_receive {:saving, ^writer}, 2000
+        send(writer, :release)
+        sweep()
+      end)
+
+    assert length(String.split(log, "job store write failed")) == 2
+    refute log =~ "sensitive detail"
+
+    assert %{"kind" => "custom", "ok" => false, "failures" => 3, "last_error_at" => timestamp} =
+             Server.monitor()["job_store"]
+
+    assert {:ok, _, _} = DateTime.from_iso8601(timestamp)
+    refute Map.has_key?(Server.monitor(role: :runner), "job_store")
+
+    {:ok, _} = Server.ask(@agent, "saved")
+
+    for _ <- 1..2 do
+      assert_receive {:saving, writer}, 2000
+      send(writer, :success)
+    end
+
+    drain()
+
+    assert %{"ok" => true, "failures" => 3, "last_error_at" => ^timestamp} =
+             Server.monitor()["job_store"]
+
+    assert capture_log(fn -> sweep() end) =~ "job store write failed"
+    assert %{"ok" => false, "failures" => 4} = Server.monitor()["job_store"]
+  end
+end

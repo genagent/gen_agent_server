@@ -62,8 +62,8 @@ management needs the admin token.
 
 ### Things to know
 
-- Jobs are kept in memory. Restarting the server loses every job result, so
-  save review texts first.
+- Jobs are kept in memory by default. Save reviews before restarting or use
+  `--job-state PATH`. Inspect the checkout before resubmitting lost jobs.
 - A running agent keeps the persona it started with. After a `persona_put`,
   call `agent_update` on agents that should pick it up.
 - gen_agent's default per-turn watchdog is 10 minutes. The implementer

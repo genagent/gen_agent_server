@@ -1,7 +1,7 @@
 defmodule GenAgentServer.Store do
   @moduledoc """
   Persistence for personas and agents (including each agent's backend session
-  id, so conversations resume after a restart). Jobs are not persisted.
+  id, so conversations resume after a restart). Job retention is configured separately via `GenAgentServer.JobStore`.
 
   The state is a JSON-compatible map `%{"personas" => %{}, "agents" => %{}}`.
   Implement this behaviour to back it with something other than a file.

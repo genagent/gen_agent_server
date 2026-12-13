@@ -60,7 +60,10 @@ defmodule GenAgentServer.Manager do
       crashed: MapSet.new(),
       # A fresh id per agent definition: kept across crash restarts and
       # updates, new when a name is stopped and created again.
-      incarnations: %{},
+      incarnations: Map.take(saved["agent_incarnations"] || %{}, Map.keys(definitions)),
+      retain_incarnations:
+        match?({mod, _} when mod != GenAgentServer.JobStore.Memory, opts[:job_store]) or
+          Map.has_key?(saved, "agent_incarnations"),
       # Bumped by every successful agent_update, which replaces the running
       # agent. Queued runner jobs are bound to the revision they were admitted
       # under.
@@ -68,6 +71,7 @@ defmodule GenAgentServer.Manager do
       # The Jobs process, which gets {:agent_target, ...} pushes, and a counter
       # that orders them against lookups.
       listener: nil,
+      requests: %{},
       seq: 0
     }
 
@@ -88,7 +92,11 @@ defmodule GenAgentServer.Manager do
         with {:ok, spec} <- normalize_spec(name, attrs),
              spec = migrate_agent(acc, name, spec),
              {:ok, running, spec} <-
-               launch(name, spec, put_in(acc.incarnations[name], random_id(6))) do
+               launch(
+                 name,
+                 spec,
+                 put_in(acc.incarnations[name], acc.incarnations[name] || random_id(6))
+               ) do
           Logger.info(
             "gen_agent_server: started #{name} (session #{GenAgentServer.PublicError.log_label(spec["session_id"] || "new")})"
           )
@@ -462,8 +470,25 @@ defmodule GenAgentServer.Manager do
     targets =
       for {n, spec} <- Map.merge(s.agents, s.ephemeral), into: %{}, do: {n, target(s, n, spec)}
 
+    # The previous scheduler may have died while its agent was busy, or
+    # queued behind a notify turn. Never interrupt an unrelated request.
+    for {_, {agent, ref}} <- s.requests do
+      spawn(fn ->
+        if GenAgent.Client.cancel_request(agent, ref) == {:error, :current},
+          do: GenAgent.Client.interrupt_request(agent, ref)
+      end)
+    end
+
     send(pid, {:agent_snapshot, targets})
-    {:noreply, %{s | listener: pid}}
+    {:noreply, %{s | listener: pid, requests: %{}}}
+  end
+
+  def handle_cast({:dispatched, owner, id, pid, ref}, %{listener: owner} = s) do
+    {:noreply, put_in(s.requests[id], {pid, ref})}
+  end
+
+  def handle_cast({:settled, owner, id}, %{listener: owner} = s) do
+    {:noreply, %{s | requests: Map.delete(s.requests, id)}}
   end
 
   # --------------------------------------------------------------- messages
@@ -1240,6 +1265,15 @@ defmodule GenAgentServer.Manager do
       end)
 
     state = %{"personas" => s.personas, "agents" => agents}
+
+    # A restored definition keeps its runner monitor grant. Removing and
+    # recreating the name still generates a new identity.
+    state =
+      if s.retain_incarnations do
+        Map.put(state, "agent_incarnations", Map.take(s.incarnations, Map.keys(s.agents)))
+      else
+        state
+      end
 
     state =
       if s.deleted_seeds == [],

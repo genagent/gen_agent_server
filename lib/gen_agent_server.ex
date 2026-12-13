@@ -8,7 +8,7 @@ defmodule GenAgentServer do
     * **Agents** — long-lived, named, built from a persona plus overrides.
       Persisted with their backend session id; resumed after a crash or restart.
     * **Jobs** — every prompt is a job with a string id and an explicit
-      lifecycle (`queued → running → completed | failed | cancelled | interrupted`).
+      lifecycle (`queued → running → completed | failed | cancelled | interrupted | lost`).
       Reads never consume results; jobs expire after a TTL; jobs can be awaited
       with a timeout or cancelled.
     * **`run/2`** — the subagent primitive: start a throwaway agent from a
@@ -43,6 +43,7 @@ defmodule GenAgentServer do
       `server:` to address a non-default instance.
     * `:store` — `{module, opts}` implementing `GenAgentServer.Store`
       (default `GenAgentServer.Store.Memory`).
+    * `:job_store` — `{module, opts}` for outcomes, see `GenAgentServer.JobStore`.
     * `:base` — base layer under every persona: `"backend"` (default backend),
       `"options"` (backend-neutral, e.g. `working_dir`) and `"backends"`
       (per-backend defaults, e.g. `%{"claude" => %{"model" => "haiku"}}`).
@@ -83,6 +84,8 @@ defmodule GenAgentServer do
   def init(opts) do
     name = Keyword.fetch!(opts, :name)
     manager = manager(name)
+    {module, _} = store = Keyword.get(opts, :job_store, {GenAgentServer.JobStore.Memory, []})
+    writer = if module != GenAgentServer.JobStore.Memory, do: Module.concat(name, JobStore.Writer)
 
     children = [
       {GenAgentServer.Usage, name: usage_server(name)},
@@ -90,6 +93,7 @@ defmodule GenAgentServer do
       {GenAgentServer.Hooks, name: hooks_server(name)},
       {GenAgentServer.Manager,
        opts |> Keyword.put(:name, manager) |> Keyword.put(:hooks_server, hooks_server(name))},
+      {GenAgentServer.JobStore.Writer, name: writer, store: store},
       {GenAgentServer.Jobs,
        Keyword.merge(
          Keyword.take(opts, [
@@ -100,6 +104,7 @@ defmodule GenAgentServer do
            :max_concurrent_per_backend
          ]),
          name: jobs(name),
+         writer: writer,
          manager: manager,
          usage: usage_server(name)
        )}
