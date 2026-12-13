@@ -668,6 +668,11 @@ it directly, without hooks. The default is `"per_turn"`. Only an admin sets
 Joined input is information, not an instruction: the model may ignore it. To
 give a new instruction, use `submit`.
 
+The sender label is self-asserted and the text is framed as not from the user,
+but that framing is not a security boundary: in a live test a smaller model
+followed an instruction embedded in a message. Send live messages only to
+agents whose tools you would trust with that sender's input.
+
 Each call takes one route, named in the response:
 
 | `route` | When | What happens |
