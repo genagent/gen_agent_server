@@ -38,6 +38,15 @@ defmodule GenAgentServer.HooksTest do
     {r["isError"] == true, r["structuredContent"] || hd(r["content"])["text"]}
   end
 
+  # These agents have no live delivery: every accepted message takes the hook
+  # route.
+  defp queue(name, text, opts \\ []) do
+    case GenAgentServer.message(name, text, opts) do
+      {:ok, %{"route" => "hook", "pending" => pending}} -> {:ok, pending}
+      {:error, _} = error -> error
+    end
+  end
+
   defp start_hooked(name, opts \\ []) do
     {:ok, ^name} =
       GenAgentServer.start_agent(
@@ -329,34 +338,31 @@ defmodule GenAgentServer.HooksTest do
       start_hooked("w")
       max = Hooks.max_messages()
 
-      for i <- 1..max, do: assert({:ok, ^i} = GenAgentServer.message("w", "m#{i}"))
+      for i <- 1..max, do: assert({:ok, ^i} = queue("w", "m#{i}"))
 
-      assert {:error, {:inbox_full, ^max}} = GenAgentServer.message("w", "one more")
+      assert {:error, {:inbox_full, ^max}} = queue("w", "one more")
 
       # Delivery empties it.
       assert {:ok, %{}} = event("w", "PostToolUse")
-      assert {:ok, 1} = GenAgentServer.message("w", String.duplicate("a", Hooks.max_bytes()))
+      assert {:ok, 1} = queue("w", String.duplicate("a", Hooks.max_bytes()))
 
       assert {:error, {:message_too_large, 4096}} =
                GenAgentServer.message("w", String.duplicate("a", Hooks.max_bytes() + 1))
 
-      assert {:error, {:invalid_message, :text}} = GenAgentServer.message("w", "  ")
-      assert {:error, {:invalid_message, :text}} = GenAgentServer.message("w", <<0xFF>>)
+      assert {:error, {:invalid_message, :text}} = queue("w", "  ")
+      assert {:error, {:invalid_message, :text}} = queue("w", <<0xFF>>)
 
       for from <-
             ["", ~s(a"b), "line\nbreak", String.duplicate("f", 65)] ++
               for(c <- [0x0B, 0x0C, 0x85, 0x2028, 0x2029, 0x202E], do: "a" <> <<c::utf8>> <> "b"),
-          do:
-            assert(
-              {:error, {:invalid_message, :from}} = GenAgentServer.message("w", "x", from: from)
-            )
+          do: assert({:error, {:invalid_message, :from}} = queue("w", "x", from: from))
     end
 
     test "is cleared when the agent stops" do
       start_hooked("w")
-      assert {:ok, 1} = GenAgentServer.message("w", "before stop")
+      assert {:ok, 1} = queue("w", "before stop")
       assert :ok = GenAgentServer.stop_agent("w")
-      assert {:error, {:unknown_agent, "w"}} = GenAgentServer.message("w", "after stop")
+      assert {:error, {:unknown_agent, "w"}} = queue("w", "after stop")
 
       start_hooked("w")
       assert {:ok, nil} = event("w", "PostToolUse")
@@ -366,7 +372,7 @@ defmodule GenAgentServer.HooksTest do
     test "refuses messages and drains nothing while the agent's process is not running", ctx do
       start_hooked("w")
       old = generation("w")
-      assert {:ok, 1} = GenAgentServer.message("w", "queued while running")
+      assert {:ok, 1} = queue("w", "queued while running")
 
       # A normal exit is not restarted: the agent is known but not running.
       pid = GenAgent.whereis("w")
@@ -393,7 +399,7 @@ defmodule GenAgentServer.HooksTest do
 
       # The queued message is kept and delivered once the agent runs again.
       assert {:ok, _} = GenAgentServer.update_agent("w", %{})
-      assert {:ok, 2} = GenAgentServer.message("w", "after restart")
+      assert {:ok, 2} = queue("w", "after restart")
 
       # The old launch's callbacks still drain nothing.
       assert {:ok, nil} = event("w", "PostToolUse", %{}, old)
@@ -408,7 +414,7 @@ defmodule GenAgentServer.HooksTest do
 
     test "stale or missing generations get no output and drain nothing" do
       start_hooked("w")
-      assert {:ok, 1} = GenAgentServer.message("w", "kept")
+      assert {:ok, 1} = queue("w", "kept")
 
       assert {:ok, nil} = event("w", "PostToolUse", %{}, "0000000000000000")
       assert {:ok, nil} = GenAgentServer.hook_event("w", %{"hook_event_name" => "PostToolUse"})
@@ -438,7 +444,7 @@ defmodule GenAgentServer.HooksTest do
     test "a manager crash forgets every inbox; nothing stays reachable", ctx do
       start_hooked("w")
       generation = generation("w")
-      assert {:ok, 1} = GenAgentServer.message("w", "before the crash")
+      assert {:ok, 1} = queue("w", "before the crash")
 
       manager = Process.whereis(GenAgentServer.Manager)
       ref = Process.monitor(manager)
@@ -457,7 +463,7 @@ defmodule GenAgentServer.HooksTest do
     test "a dead manager's entries are closed at once, before the new manager's reset" do
       start_hooked("w")
       generation = generation("w")
-      assert {:ok, 1} = GenAgentServer.message("w", "before the crash")
+      assert {:ok, 1} = queue("w", "before the crash")
 
       # Hold the restart window open: the supervisor cannot start a new
       # manager (and so no reset) while suspended.
@@ -503,7 +509,7 @@ defmodule GenAgentServer.HooksTest do
       for value <- [text_in, tool_in],
           do: assert(:binary.referenced_byte_size(value) > 200_000)
 
-      assert {:ok, 1} = GenAgentServer.message("w", text_in, from: from_in)
+      assert {:ok, 1} = queue("w", text_in, from: from_in)
       assert {:ok, nil} = event("w", "Stop", %{"tool_name" => tool_in})
 
       %{"w" => entry} = hooks_state()
@@ -520,7 +526,7 @@ defmodule GenAgentServer.HooksTest do
 
     test "is kept across an update that keeps hooks, and dropped when hooks are turned off" do
       start_hooked("w")
-      assert {:ok, 1} = GenAgentServer.message("w", "kept")
+      assert {:ok, 1} = queue("w", "kept")
       assert {:ok, _} = GenAgentServer.update_agent("w", %{"options" => %{"model" => "haiku"}})
       assert {:ok, %{"hooks" => %{"pending" => 1}}} = GenAgentServer.get_agent("w")
 
@@ -528,15 +534,15 @@ defmodule GenAgentServer.HooksTest do
                GenAgentServer.update_agent("w", %{"options" => %{"hooks" => false}})
 
       refute Map.has_key?(description, "hooks")
-      assert {:error, {:hooks_not_enabled, "w"}} = GenAgentServer.message("w", "gone")
+      assert {:error, {:hooks_not_enabled, "w"}} = queue("w", "gone")
     end
   end
 
   describe "hook_event" do
     test "PostToolUse and UserPromptSubmit deliver all queued messages as facts, once" do
       start_hooked("w")
-      assert {:ok, 1} = GenAgentServer.message("w", "first\nsecond line", from: "lead")
-      assert {:ok, 2} = GenAgentServer.message("w", "no sender")
+      assert {:ok, 1} = queue("w", "first\nsecond line", from: "lead")
+      assert {:ok, 2} = queue("w", "no sender")
 
       assert {:ok,
               %{
@@ -552,7 +558,7 @@ defmodule GenAgentServer.HooksTest do
 
       assert {:ok, nil} = event("w", "PostToolUse")
 
-      assert {:ok, 1} = GenAgentServer.message("w", "for the prompt")
+      assert {:ok, 1} = queue("w", "for the prompt")
 
       assert {:ok, %{"hookSpecificOutput" => %{"hookEventName" => "UserPromptSubmit"}}} =
                event("w", "UserPromptSubmit")
@@ -560,7 +566,7 @@ defmodule GenAgentServer.HooksTest do
 
     test "other and unknown events return no output and keep the inbox" do
       start_hooked("w")
-      assert {:ok, 1} = GenAgentServer.message("w", "waiting")
+      assert {:ok, 1} = queue("w", "waiting")
 
       for name <- ~w(SessionStart Stop SubagentStart SubagentStop Nonsense),
           do: assert({:ok, nil} = event("w", name))
@@ -579,7 +585,7 @@ defmodule GenAgentServer.HooksTest do
       assert {:ok, %{"hooks" => %{"events" => 0, "last_event" => nil}}} =
                GenAgentServer.get_agent("w")
 
-      assert {:ok, 1} = GenAgentServer.message("w", "hi")
+      assert {:ok, 1} = queue("w", "hi")
 
       private = %{
         "tool_name" => "Bash",

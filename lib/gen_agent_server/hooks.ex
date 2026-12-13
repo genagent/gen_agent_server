@@ -167,9 +167,24 @@ defmodule GenAgentServer.Hooks do
   for a runner, agents it may not reach).
   """
   def message(server, name, text, from, role) do
-    with :ok <- valid_text(text),
-         {:ok, from} <- valid_from(from),
+    with {:ok, from} <- validate(text, from),
          do: GenServer.call(server, {:message, name, text, from, role})
+  end
+
+  @doc """
+  Register (`pid`) or forget (`nil`) a launch that can take live delivery,
+  with or without hooks. Kept here so messages never wait on the manager; the
+  calling process is its owner, as in `launched/5`.
+  """
+  def live_launched(server, name, pid, runner_access?),
+    do: GenServer.call(server, {:live_launched, name, pid, self(), runner_access? == true})
+
+  @doc "Whether `role` may deliver live to `name` now."
+  def live?(server, name, role), do: GenServer.call(server, {:live?, name, role})
+
+  @doc "The server's limits on a message, whatever its route. Returns the sender label."
+  def validate(text, from) do
+    with :ok <- valid_text(text), do: valid_from(from)
   end
 
   @doc """
@@ -254,7 +269,27 @@ defmodule GenAgentServer.Hooks do
   def handle_call({:disable, n}, _f, s) do
     {entry, s} = Map.pop(s, n)
     if entry, do: demonitor(entry)
-    {:reply, :ok, s}
+    {:reply, :ok, Map.delete(s, {:live, n})}
+  end
+
+  # Live targets sit beside the inboxes under `{:live, name}`. They are not
+  # monitored: `running?/1` checks both pids on every use.
+  def handle_call({:live_launched, n, nil, _owner, _runner?}, _f, s),
+    do: {:reply, :ok, Map.delete(s, {:live, n})}
+
+  def handle_call({:live_launched, n, pid, owner, runner?}, _f, s) do
+    target = %{pid: pid, owner: owner, runner_access: runner?}
+    {:reply, :ok, Map.put(s, {:live, n}, target)}
+  end
+
+  def handle_call({:live?, n, role}, _f, s) do
+    live? =
+      case reachable(s, {:live, n}, role) do
+        {:ok, target} -> running?(target)
+        _ -> false
+      end
+
+    {:reply, live?, s}
   end
 
   def handle_call({:counters, n}, _f, s) do

@@ -23,8 +23,8 @@ to delegate work and reviews from either client.
 ```elixir
 # mix.exs
 {:gen_agent_server, github: "genagent/gen_agent_server"},
-{:gen_agent_claude, "~> 0.7.1"},   # whichever backends you use
-{:gen_agent_codex, "~> 0.10.1"}
+{:gen_agent_claude, "~> 0.9.0"},   # whichever backends you use
+{:gen_agent_codex, "~> 0.11.1"}
 
 # supervision tree
 {GenAgentServer,
@@ -657,6 +657,40 @@ Limitations:
   queue messages for, and drain the inbox of, every hooks agent. Scoped access
   is tracked in #153.
 - **Only Claude is supported so far.**
+
+### Live delivery
+
+A Claude agent with the backend option `"mode": "duplex"` keeps one CLI process
+open across turns, so `agent_message` (or `GenAgentServer.message/3`) can reach
+it directly, without hooks. The default is `"per_turn"`. Only an admin sets
+`mode`, on a persona or agent; a runner's `run` cannot override it.
+
+Joined input is information, not an instruction: the model may ignore it. To
+give a new instruction, use `submit`.
+
+The sender label is self-asserted and the text is framed as not from the user,
+but that framing is not a security boundary: in a live test a smaller model
+followed an instruction embedded in a message. Send live messages only to
+agents whose tools you would trust with that sender's input.
+
+Each call takes one route, named in the response:
+
+| `route` | When | What happens |
+| --- | --- | --- |
+| `live` | a turn is running | The text joins it. A turn that makes no further tool call sees it only next turn. |
+| `context` | no turn is running | The text is context for the next turn; no turn starts. |
+| `hook` | no live delivery: per-turn mode, or a duplex agent with no CLI process yet | The hooks inbox above, for agents with `"hooks": true`. |
+
+Without live delivery or hooks the call is an error naming `submit` and
+`agent_notify`. Any other delivery failure (too many pending, a timeout, a
+failed write) is returned as an error and no other route is tried, because the
+message may already have arrived. Check before sending it again.
+
+The model is told the message is from another agent (`from`), not from the
+user. The 4 KiB text and 64 byte `from` limits apply to every route, and runners
+reach only agents with `runner_access: true`. `agent_get` shows `delivery` as
+`live`, `hook` or `none`. `live` means the agent was launched for it; a duplex
+agent has no CLI process before its first turn.
 
 ## Claude Code and Codex plugins
 

@@ -213,15 +213,82 @@ defmodule GenAgentServer do
   end
 
   @doc """
-  Experimental. Queue `text` for an agent with hooks enabled; it reaches the
-  model at the agent's next tool call or next prompt. Options: `:from` (a
-  self-asserted sender label, default `"unknown"`), `:actor` (`:runner`
-  limits this to agents runners may reach). Returns `{:ok, pending}`.
+  Experimental. Send `text` to a running agent without starting a turn, by one
+  route, chosen per call:
+
+    * `"live"` -- joined to the running turn (`GenAgent.deliver/3`, for
+      backends that support it, such as Claude with `mode: "duplex"`);
+    * `"context"` -- no turn is running, so it is context for the next one;
+    * `"hook"` -- live delivery is unsupported or has no session yet, and the
+      agent has hooks enabled: it is queued for the next tool call or prompt.
+
+  Options: `:from` (a self-asserted sender label, default `"unknown"`),
+  `:actor` (`:runner` limits this to agents runners may reach). Returns
+  `{:ok, %{"route" => route}}`, plus `"pending"` for the hook route.
+  `{:error, {:delivery_failed, name, kind}}` means live delivery failed and
+  no other route was tried.
   """
   def message(name, text, opts \\ []) do
     role = if opts[:actor] == :runner, do: :runner, else: :admin
 
-    case GenAgentServer.Hooks.message(hooks_server(opts), name, text, opts[:from], role) do
+    with {:ok, from} <- GenAgentServer.Hooks.validate(text, opts[:from]) do
+      case deliver_live(name, text, from, role, opts) do
+        :fallback -> queue_for_hooks(name, text, from, role, opts, false)
+        :no_session -> queue_for_hooks(name, text, from, role, opts, true)
+        result -> result
+      end
+    end
+  end
+
+  # `:fallback` only when nothing can have been delivered. Core answers `:idle`
+  # itself, so the status is never read ahead of the delivery.
+  defp deliver_live(name, text, from, role, opts) do
+    if GenAgentServer.Hooks.live?(hooks_server(opts), name, role) do
+      case deliver(name, text, from, :join) do
+        {:ok, _} -> {:ok, %{"route" => "live"}}
+        {:error, :idle} -> deliver_context(name, text, from)
+        error -> delivery_error(name, error)
+      end
+    else
+      :fallback
+    end
+  end
+
+  defp deliver_context(name, text, from) do
+    case deliver(name, text, from, :context) do
+      {:ok, _} -> {:ok, %{"route" => "context"}}
+      error -> delivery_error(name, error)
+    end
+  end
+
+  # An exit (the agent stopped mid-call) leaves the outcome unknown.
+  defp deliver(name, text, from, mode) do
+    GenAgent.deliver(name, text, mode: mode, from: from)
+  catch
+    :exit, _ -> {:error, :deliver_failed}
+  end
+
+  defp delivery_error(_name, {:error, :unsupported}), do: :fallback
+  defp delivery_error(_name, {:error, :no_active_session}), do: :no_session
+
+  defp delivery_error(_name, {:error, {:unsupported, _}}), do: :fallback
+
+  # Only the kind is kept: a reason can carry backend text.
+  defp delivery_error(name, {:error, reason}),
+    do: {:error, {:delivery_failed, name, delivery_kind(reason)}}
+
+  defp delivery_kind(kind) when kind in [:deliver_busy, :invalid_text, :halted, :not_found],
+    do: kind
+
+  defp delivery_kind({:invalid_from, _}), do: :invalid_from
+  defp delivery_kind(_reason), do: :deliver_failed
+
+  # `live?`: the agent takes live delivery but has no session yet, so without
+  # hooks the error says that instead of naming hooks.
+  defp queue_for_hooks(name, text, from, role, opts, live?) do
+    case GenAgentServer.Hooks.message(hooks_server(opts), name, text, from, role) do
+      {:ok, pending} -> {:ok, %{"route" => "hook", "pending" => pending}}
+      {:error, :not_enabled} when live? -> {:error, {:delivery_failed, name, :no_session}}
       {:error, :not_enabled} -> not_enabled(name, role, opts)
       other -> other
     end
