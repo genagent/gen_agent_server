@@ -307,9 +307,12 @@ the job when a job store is configured.
   count. `run` checks `parent_job` and the limits before it starts its
   throwaway agent.
 - The server does not know which job an MCP call comes from, so `parent_job`
-  is stated by the caller. The limits bound callers that state it; a caller
-  that leaves it out creates a top-level job. How an agent learns its own
-  job id (for example from its prompt) is up to the host.
+  is stated by the caller. The delegation limits bind only callers that
+  state it; a caller that leaves it out creates a top-level job. How an agent
+  learns its own job id (for example from its prompt) is up to the host.
+  Scoped principals (#153, planned) close this gap by letting the server
+  know a scoped caller's job, so the limits cannot be skipped by leaving
+  `parent_job` out.
 
 ### Usage and telemetry
 
