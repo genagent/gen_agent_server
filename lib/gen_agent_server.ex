@@ -592,12 +592,21 @@ defmodule GenAgentServer do
 
     with :ok <- check_lineage(opts),
          {:ok, agent, inc} <- GenServer.call(manager(opts), {:agent_start_run, attrs}, @call) do
-      case submit(agent, prompt, Keyword.put(opts, :ephemeral, true)) do
+      dispose = fn -> GenServer.call(manager(opts), {:agent_dispose, agent, inc}, @call) end
+
+      try do
+        submit(agent, prompt, Keyword.put(opts, :ephemeral, true))
+      catch
+        # A submit that never answered left no job to dispose of the agent.
+        :exit, reason ->
+          dispose.()
+          exit(reason)
+      else
         {:ok, id} ->
           {:ok, id}
 
         error ->
-          GenServer.call(manager(opts), {:agent_dispose, agent, inc}, @call)
+          dispose.()
           error
       end
     end
@@ -621,7 +630,7 @@ defmodule GenAgentServer do
   def await(job_id, timeout \\ 300_000, opts \\ []) do
     with {:ok, view} <- job_view(opts),
          :ok <- scope_visible(job_id, opts),
-         {:ok, job} <- GenServer.call(jobs(opts), {:await, job_id, timeout}, timeout + 5_000),
+         {:ok, job} <- GenServer.call(jobs(opts), {:await, job_id, timeout}, timeout + @call),
          :ok <- scope_visible(job_id, opts) do
       {:ok, GenAgentServer.JobView.apply(job, view)}
     end
@@ -840,7 +849,7 @@ defmodule GenAgentServer do
   end
 
   @doc "Concurrency limits and current load: running, running_by_backend, queued."
-  def capacity(opts \\ []), do: GenServer.call(jobs(opts), :capacity)
+  def capacity(opts \\ []), do: GenServer.call(jobs(opts), :capacity, @call)
 
   @doc """
   Take a bounded snapshot of live jobs and retained terminal counts.
@@ -856,7 +865,7 @@ defmodule GenAgentServer do
     cond do
       role not in [:admin, :runner] -> {:error, :invalid_role}
       not is_integer(limit) or limit not in 1..50 -> {:error, :invalid_limit}
-      true -> GenServer.call(jobs(opts), {:monitor, role, limit})
+      true -> GenServer.call(jobs(opts), {:monitor, role, limit}, @call)
     end
   end
 
@@ -884,9 +893,14 @@ defmodule GenAgentServer do
     limit = Keyword.get(opts, :limit, 10)
 
     cond do
-      Keyword.get(opts, :role, :admin) != :admin -> {:error, :invalid_role}
-      not is_integer(limit) or limit not in 1..50 -> {:error, :invalid_limit}
-      true -> GenServer.call(jobs(opts), {:job_changes, Keyword.fetch(opts, :cursor), limit})
+      Keyword.get(opts, :role, :admin) != :admin ->
+        {:error, :invalid_role}
+
+      not is_integer(limit) or limit not in 1..50 ->
+        {:error, :invalid_limit}
+
+      true ->
+        GenServer.call(jobs(opts), {:job_changes, Keyword.fetch(opts, :cursor), limit}, @call)
     end
   end
 
@@ -937,7 +951,7 @@ defmodule GenAgentServer do
         ref = Process.monitor(pid, alias: :demonitor)
 
         try do
-          GenServer.call(pid, {:subscribe_changes, self(), ref, limit})
+          GenServer.call(pid, {:subscribe_changes, self(), ref, limit}, @call)
         catch
           :exit, reason ->
             # The call may still be handled after a timeout: drop the
@@ -962,7 +976,7 @@ defmodule GenAgentServer do
     Process.demonitor(ref, [:flush])
 
     try do
-      GenServer.call(jobs(opts), {:unsubscribe_changes, self(), ref})
+      GenServer.call(jobs(opts), {:unsubscribe_changes, self(), ref}, @call)
     catch
       :exit, {:noproc, _} -> :ok
     end

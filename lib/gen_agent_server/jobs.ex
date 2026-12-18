@@ -205,7 +205,6 @@ defmodule GenAgentServer.Jobs do
 
       true ->
         {:ok, lineage} = checked
-        s = count_child(s, lineage)
         id = "job_" <> (:crypto.strong_rand_bytes(6) |> Base.encode16(case: :lower))
 
         job = %{
@@ -266,14 +265,25 @@ defmodule GenAgentServer.Jobs do
           cost_usd: nil
         }
 
-        # Dispatch can fail immediately during shutdown, when we deliberately
-        # skip saving the failure. Always enqueue acceptance first.
-        Writer.put(s.writer, job, priv)
-        :ets.insert(s.table, {id, job, priv})
-        emit(:submitted, job, %{system_time: System.system_time()})
-        s = record_change(s, id, "queued")
-        s = dispatch_pending(%{s | pending: s.pending ++ [id]})
-        {:reply, {:ok, id}, s}
+        # Acceptance is an acknowledged write: a job the caller was told about
+        # is on disk first. Dispatch can fail immediately during shutdown,
+        # when we deliberately skip saving the failure, so this comes first.
+        case Writer.put_sync(s.writer, job, priv) do
+          :ok ->
+            s = count_child(s, lineage)
+            :ets.insert(s.table, {id, job, priv})
+            emit(:submitted, job, %{system_time: System.system_time()})
+            s = record_change(s, id, "queued")
+            s = dispatch_pending(%{s | pending: s.pending ++ [id]})
+            {:reply, {:ok, id}, s}
+
+          {:error, _} ->
+            # A timed-out write may still land, or a failed sync left the
+            # line: delete it, queued behind it, so no refused job is
+            # recovered as lost.
+            Writer.forget(s.writer, id)
+            {:reply, {:error, :job_store_unavailable}, s}
+        end
     end
   end
 
@@ -1066,8 +1076,10 @@ defmodule GenAgentServer.Jobs do
     priv = Map.put(%{priv | prompt: nil}, :error_code, error_code(status, error))
     # VM shutdown can stop agents before Jobs, producing synthetic failures
     # for both active and pending work. Leave those records unsettled.
+    # Settlement is an acknowledged write, before any waiter hears of it. A
+    # failed write is reported by the store health; the outcome stands.
     unless s.writer && status != "completed" && s.vm_stopping?.() do
-      Writer.put(s.writer, job, priv)
+      _ = Writer.put_sync(s.writer, job, priv)
       :ok = Usage.record(s.usage, job, if(priv.task, do: priv.incarnation))
     end
 

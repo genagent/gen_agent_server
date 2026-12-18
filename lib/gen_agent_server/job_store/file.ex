@@ -85,13 +85,15 @@ defmodule GenAgentServer.JobStore.File do
     do: is_binary(value) and match?({:ok, _, _}, DateTime.from_iso8601(value))
 
   @impl true
-  def put(path, record), do: append(path, %{"put" => record})
+  def put(path, record), do: append(path, %{"put" => record}, false)
   @impl true
-  def delete(path, ids), do: append(path, %{"delete" => ids})
+  def put_durable(path, record), do: append(path, %{"put" => record}, true)
+  @impl true
+  def delete(path, ids), do: append(path, %{"delete" => ids}, false)
 
   # A short write (e.g. disk full) must not become a corrupt interior line
   # when the next append succeeds. Roll back to the previous boundary.
-  defp append(path, entry) do
+  defp append(path, entry, sync?) do
     line = [JSON.encode!(entry), "\n"]
 
     with {:ok, io} <- :file.open(path, [:raw, :binary, :read, :write, :append]) do
@@ -99,6 +101,13 @@ defmodule GenAgentServer.JobStore.File do
         with :ok <- File.chmod(path, 0o600),
              {:ok, offset} <- :file.position(io, :eof) do
           case :file.write(io, line) do
+            :ok when sync? ->
+              # A failed sync reports failure; roll the line back with it.
+              with {:error, _} = error <- :file.datasync(io) do
+                with {:ok, _} <- :file.position(io, offset), do: :file.truncate(io)
+                error
+              end
+
             :ok ->
               :ok
 

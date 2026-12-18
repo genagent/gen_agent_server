@@ -50,6 +50,10 @@ the `ensemble-server-final` tag.
   message. (#199)
 - Job outcomes kept across restarts with a job store; work in flight at a
   restart is marked `lost`.
+- Job acceptance and settlement are acknowledged, synced writes: `submit`
+  and `run` return only once the job is on disk (a failed write refuses it
+  with `job_store_unavailable`), and waiters hear of an outcome only after
+  its write (which, if it fails, does not withhold the outcome). `JobStore` gains the optional `put_durable/2`. (#204)
 - Delegation lineage: `parent_job` on `submit` and `run` records
   `parent_job`, `root_job` and `depth`, with optional depth and fan-out
   limits (`max_delegation_depth`, `max_delegation_children`, or

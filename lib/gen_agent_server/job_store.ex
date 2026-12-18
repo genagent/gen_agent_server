@@ -13,11 +13,12 @@ defmodule GenAgentServer.JobStore do
   No separate full prompt, stream events, pids, refs or monitors are stored.
   A short prompt fits in the preview and a result can quote its input.
 
-  Jobs queues an acceptance record with no started_at before attempting
-  dispatch, then a running record before sending the request to the agent.
-  Only the casts precede dispatch, so a failed save or shutdown before
-  the disk writes complete can leave a gap. Admin monitor reports
-  failures and the writer mailbox length without job content.
+  Jobs writes an acceptance record with no started_at, acknowledged (and
+  synced with `put_durable/2` where the store has it), before replying to
+  the submit; a failed write refuses the job. It queues a running record
+  before sending the request to the agent, and writes the settled record,
+  acknowledged, before replying to waiters. Admin monitor reports failures
+  and the writer mailbox length without job content.
 
   On VM shutdown, agents can stop before Jobs. Their shutdown can settle
   both active and waiting jobs as failures while Jobs is still alive.
@@ -38,6 +39,14 @@ defmodule GenAgentServer.JobStore do
   @callback load(term()) :: {:ok, [map()]} | {:error, term()}
   @callback put(term(), map()) :: :ok | {:error, term()}
   @callback delete(term(), [String.t()]) :: :ok | {:error, term()}
+
+  @doc """
+  Optional. Like `put/2`, but returns only once the record is durable (for a
+  file, written and synced). Used for job acceptance and settlement; a store
+  without it gets `put/2` for those too.
+  """
+  @callback put_durable(term(), map()) :: :ok | {:error, term()}
+  @optional_callbacks put_durable: 2
 end
 
 defmodule GenAgentServer.JobStore.Memory do
