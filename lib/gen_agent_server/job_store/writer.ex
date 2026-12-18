@@ -36,7 +36,8 @@ defmodule GenAgentServer.JobStore.Writer do
       "revision" => priv.revision,
       "target_ephemeral" => priv.target_ephemeral,
       "task" => priv.task,
-      "task_id" => priv[:task_id]
+      "task_id" => priv[:task_id],
+      "principal" => priv[:principal]
     }
 
     GenServer.cast(name, {:put, record})

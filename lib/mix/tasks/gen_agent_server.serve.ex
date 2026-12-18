@@ -28,6 +28,11 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
       `$GEN_AGENT_SERVER_WORKDIR` or the current directory).
     * `--token-file PATH` — bearer token for HTTP (served and bridged). Default
       `~/.config/gen_agent_server/token`, created with mode 0600 when serving.
+    * `--principals-file PATH` — scoped principals (also
+      `GEN_AGENT_SERVER_PRINCIPALS_FILE`): JSON mapping each principal name to
+      `token_file` (created with mode 0600 when missing), `agents`,
+      `agent_labels`, `personas` and `session_agent`. Each token is a runner
+      narrowed to that scope; see `GenAgentServer.Scope`. Needs an admin token.
     * `--runner-token-file PATH` — also accept a second, restricted bearer
       token for HTTP, created with mode 0600 like the admin one when missing
       (also `GEN_AGENT_SERVER_RUNNER_TOKEN_FILE`). Runner clients can read,
@@ -77,6 +82,7 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
     workdir: :string,
     token_file: :string,
     runner_token_file: :string,
+    principals_file: :string,
     no_token: :boolean,
     connect: :string,
     allow_remote: :boolean,
@@ -160,6 +166,17 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
     if runner_token && runner_token == token,
       do: Mix.raise("the runner token must differ from the admin token")
 
+    principals_path = opts[:principals_file] || env("GEN_AGENT_SERVER_PRINCIPALS_FILE")
+
+    if opts[:no_token] && principals_path,
+      do: Mix.raise("--principals-file cannot be combined with --no-token")
+
+    principals = if principals_path, do: load_principals(Path.expand(principals_path)), else: []
+    tokens = Enum.reject([token, runner_token | Enum.map(principals, &elem(&1, 0))], &is_nil/1)
+
+    if Enum.uniq(tokens) != tokens,
+      do: Mix.raise("every token (admin, runner, principals) must differ from the others")
+
     port = opts[:port] || 4790
 
     if port not in 1..65_535,
@@ -183,6 +200,7 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
         port: port,
         token: token,
         runner_token: runner_token,
+        principals: principals,
         allowed_origins: Keyword.get_values(opts, :allowed_origin)
       )
 
@@ -190,7 +208,7 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
 
     Mix.shell().info(
       "gen_agent_server: MCP on http://#{opts[:host] || "127.0.0.1"}:#{port}/mcp " <>
-        "(state #{state}, auth #{if token, do: "bearer token", else: "none"}#{if runner_token, do: " + runner token", else: ""})"
+        "(state #{state}, auth #{if token, do: "bearer token", else: "none"}#{if runner_token, do: " + runner token", else: ""}#{if principals != [], do: " + #{length(principals)} scoped principal(s)", else: ""})"
     )
 
     Process.sleep(:infinity)
@@ -282,6 +300,35 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
     do: load_config(Application.app_dir(:gen_agent_server, "priv/default_config.json"))
 
   defp load_config(path), do: path |> File.read!() |> JSON.decode!()
+
+  # {token, scope} per principal in the file. Token values never appear in
+  # error messages.
+  defp load_principals(path) do
+    config =
+      case File.read(path) do
+        {:ok, body} ->
+          case JSON.decode(body) do
+            {:ok, %{} = map} -> map
+            _ -> Mix.raise("--principals-file #{path} must hold a JSON object")
+          end
+
+        {:error, reason} ->
+          Mix.raise("could not read --principals-file #{path}: #{reason}")
+      end
+
+    for {name, entry} <- Enum.sort(config) do
+      file =
+        case entry do
+          %{"token_file" => f} when is_binary(f) and f != "" -> Path.expand(f)
+          _ -> Mix.raise("principal #{inspect(name)} needs a token_file")
+        end
+
+      case GenAgentServer.Scope.new(name, Map.delete(entry, "token_file")) do
+        {:ok, scope} -> {read_token(file, true), scope}
+        {:error, why} -> Mix.raise("principal #{inspect(name)}: #{why}")
+      end
+    end
+  end
 
   defp token_file(opts),
     do:

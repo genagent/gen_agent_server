@@ -265,6 +265,59 @@ defmodule GenAgentServer.ServeTest do
   end
 
   @tag :tmp_dir
+  test "a bad principals file is refused", %{tmp_dir: dir} do
+    file = Path.join(dir, "principals.json")
+    token = Path.join(dir, "token")
+
+    for bad <- [
+          ~s([]),
+          ~s({"a": {}}),
+          ~s({"a": {"token_file": "#{Path.join(dir, "a")}", "agent": ["x"]}}),
+          ~s({"Bad": {"token_file": "#{Path.join(dir, "b")}"}})
+        ] do
+      File.write!(file, bad)
+
+      assert_raise Mix.Error, ~r/principal/, fn ->
+        Serve.run([
+          "--http",
+          "--port",
+          "4790",
+          "--state",
+          Path.join(dir, "s"),
+          "--token-file",
+          token,
+          "--principals-file",
+          file
+        ])
+      end
+    end
+
+    File.write!(file, ~s({"a": {"token_file": "#{Path.join(dir, "a")}"}}))
+
+    assert_raise Mix.Error, ~r/no-token/, fn ->
+      Serve.run(["--http", "--port", "4790", "--no-token", "--principals-file", file])
+    end
+
+    # A principal token equal to the admin token is refused.
+    File.write!(Path.join(dir, "same"), "one-token")
+    File.write!(file, ~s({"a": {"token_file": "#{Path.join(dir, "same")}"}}))
+
+    assert_raise Mix.Error, ~r/must differ/, fn ->
+      Serve.run([
+        "--http",
+        "--port",
+        "4790",
+        "--state",
+        Path.join(dir, "s"),
+        "--token-file",
+        Path.join(dir, "same"),
+        "--principals-file",
+        file
+      ])
+    end
+  end
+
+  @tag :tmp_dir
   test "invalid delegation limits in the config are refused", %{tmp_dir: dir} do
     for bad <- [
           ~s({"delegation": {"max_depth": -1}}),
