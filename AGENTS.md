@@ -66,7 +66,8 @@ actions by full commit SHA with a `# vX` comment.
 
 ## Conventions
 
-- Conventional Commits for commits, PR titles and branch names.
+- Conventional Commits for commits, PR titles and branch names
+  (release-please reads them).
 - No AI attribution lines in commits or PRs.
 - A user-visible change updates the README or the matching guide in the
   same PR.
@@ -77,8 +78,9 @@ actions by full commit SHA with a `# vX` comment.
 
 ## Releasing
 
-Each PR adds its line to `CHANGELOG.md` under `## Unreleased`, and tags
-are cut by hand. (Moving to release-please is a separate change; when it
-lands, it writes the changelog instead.) Publishing to Hex waits for Josh:
-there is no publish job, and no Hex release until milestone M2. Until then
-hosts depend on this repository by git.
+release-please (`release-please.yml`) opens a release PR from the
+Conventional Commits on `main` and writes `CHANGELOG.md`, the version in
+`mix.exs` and the version line in the README. Do not edit the changelog
+by hand. Merging the release PR tags the release (`vX.Y.Z`). Publishing to
+Hex waits for Josh: there is no publish job, and no Hex release until
+milestone M2. Until then hosts depend on this repository by git.

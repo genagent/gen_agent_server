@@ -1,10 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.7.0: changes before release-please
 
-Changes since 0.6.0, the last release. `mix.exs` says 0.7.0, but nothing
-after 0.6.0 has been tagged or published: depend on this repository by git
-ref until a release is cut.
+Written by hand, covering everything merged after 0.6.0 up to the switch to
+release-please. release-please adds the 0.7.0 heading above this section
+when it cuts the release, listing only the commits merged after the switch,
+so nothing here is repeated. Until 0.7.0 is tagged, depend on this
+repository by git.
 
 A new server. Versions up to 0.6.0 were an Ensemble-based server; this
 replaces it with the agent runner described in the README. Nothing is
