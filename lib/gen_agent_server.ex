@@ -568,6 +568,12 @@ defmodule GenAgentServer do
   The subagent primitive: start a throwaway agent (from `:persona`,
   `:backend`, `:options`), submit `prompt`, and dispose of the agent when the
   job finishes. Returns `{:ok, job_id}`. Takes `:parent_job` like `submit/3`.
+
+  `:labels` sets the throwaway agent's labels, validated as in
+  `start_agent/2` (`{:error, {:invalid_labels, reason}}` before anything
+  starts). They are returned by `get_agent/2` and `list_agents/1` and match
+  the `:labels` filter while the agent exists, but a scope's `agent_labels`
+  selector never matches a run agent.
   """
   def run(prompt, opts \\ []) do
     attrs = %{
@@ -578,6 +584,11 @@ defmodule GenAgentServer do
       "runner" => opts[:actor] == :runner or not is_nil(opts[:scope]),
       "scope" => opts[:scope]
     }
+
+    attrs =
+      if is_nil(opts[:labels]),
+        do: attrs,
+        else: Map.put(attrs, "labels", string_keys(opts[:labels]))
 
     with :ok <- check_lineage(opts),
          {:ok, agent, inc} <- GenServer.call(manager(opts), {:agent_start_run, attrs}, @call) do

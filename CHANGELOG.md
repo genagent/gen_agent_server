@@ -53,6 +53,9 @@ the `ensemble-server-final` tag.
 
 - Labels on agents (at most 32, bounded keys and values), set on start and
   update without a restart, with a `labels` filter on `agent_list`. (#196)
+- `labels` on `run` (MCP and Elixir), validated as on `agent_start`. Run
+  agents' labels are returned and filterable while the agent exists; a
+  scoped principal's label selector never matches a run agent. (#202)
 - `agent_message` delivered live to running agents that support it, and to
   running Claude agents through provider hooks (experimental).
 - Turns are refused before dispatch when the agent's working directory is

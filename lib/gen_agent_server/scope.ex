@@ -9,8 +9,8 @@ defmodule GenAgentServer.Scope do
 
     * **Agents.** It reaches an agent only if the agent has
       `runner_access: true` and either is named in `agents`, carries every
-      label in `agent_labels` (a non-empty selector), or is a throwaway `run`
-      agent this principal started. Other runners' `run` agents are out of
+      label in `agent_labels` (a non-empty selector; labels never match a
+      `run` agent), or is a throwaway `run` agent this principal started. Other runners' `run` agents are out of
       reach.
     * **Personas.** `run` may use only the personas in `personas`; with none
       listed, the principal cannot `run`. `persona_list` and `persona_get`
@@ -91,7 +91,8 @@ defmodule GenAgentServer.Scope do
   @doc """
   Whether the scope reaches agent `name` with definition `spec` (a stored
   agent spec or a Jobs target, both carrying `runner_access`, labels and the
-  principal that started a `run` agent).
+  principal that started a `run` agent). The label selector matches
+  persistent agents only; a scope reaches its own run agents by principal.
   """
   def reaches?(%__MODULE__{} = scope, name, spec) do
     runner_access?(spec) and
@@ -103,6 +104,11 @@ defmodule GenAgentServer.Scope do
   def persona?(%__MODULE__{} = scope, persona), do: MapSet.member?(scope.personas, persona)
 
   defp labels_match?(%{agent_labels: selector}, _spec) when map_size(selector) == 0, do: false
+
+  # A run agent's labels were chosen by whoever ran it, so they never place
+  # it in a scope; the scope reaches its own run agents by principal.
+  defp labels_match?(_scope, %{"run" => true}), do: false
+  defp labels_match?(_scope, %{run: true}), do: false
 
   defp labels_match?(%{agent_labels: selector}, spec),
     do: GenAgentServer.Labels.matches?(labels(spec), selector)
