@@ -15,7 +15,19 @@ defmodule GenAgentServer.MixProject do
       description:
         "A general agent runner on GenAgent: personas, persistent agents, jobs, and an optional MCP interface.",
       source_url: @source_url,
-      docs: [main: "readme", extras: ["README.md", "docs/LAYERING.md", "LICENSE"]]
+      package: package(),
+      docs: [
+        main: "readme",
+        extras: ["README.md", "CHANGELOG.md", "docs/LAYERING.md", "LICENSE"]
+      ]
+    ]
+  end
+
+  defp package do
+    [
+      licenses: ["MIT"],
+      links: %{"GitHub" => @source_url, "Changelog" => @source_url <> "/blob/main/CHANGELOG.md"},
+      files: ~w(lib bin priv mix.exs README.md CHANGELOG.md LICENSE docs/LAYERING.md)
     ]
   end
 
