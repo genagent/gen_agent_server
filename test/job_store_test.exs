@@ -395,50 +395,95 @@ defmodule GenAgentServer.JobStoreTest do
     assert File.read!(path) == corrupt
   end
 
-  test "blocked and failed saves never block a job and report one content-free warning", %{
+  test "acceptance and settlement wait for the store; a failed acceptance refuses the job", %{
     opts: opts
   } do
-    boot(Keyword.merge(opts, job_ttl_ms: 0, job_store: {Broken, test: self()}))
+    boot(Keyword.merge(opts, job_store: {Broken, test: self()}))
 
     log =
       capture_log(fn ->
-        {:ok, id} = Server.submit(@agent, "private")
+        # A blocked acceptance blocks the submit; a failed one refuses the job.
+        refused = Task.async(fn -> Server.submit(@agent, "private") end)
         assert_receive {:saving, writer}, 2000
-        assert {:ok, %{"status" => "completed"}} = Server.await(id, 2000)
-        assert Server.monitor()["job_store"]["queue"] >= 1
-        assert Writer.child_spec([]).shutdown == 30_000
+        assert Task.yield(refused, 200) == nil
+        send(writer, :release)
+        assert Task.await(refused) == {:error, :job_store_unavailable}
+        assert Server.list_jobs() == []
+
+        accepted = Task.async(fn -> Server.submit(@agent, "private") end)
+        assert_receive {:saving, ^writer}, 2000
+        send(writer, :success)
+        assert {:ok, id} = Task.await(accepted)
+
+        # The running record stays a plain queued write.
+        assert_receive {:saving, ^writer}, 2000
         send(writer, :release)
 
-        for _ <- 1..2 do
-          assert_receive {:saving, ^writer}, 2000
-          send(writer, :release)
-        end
-
-        sweep()
+        # Settlement is written before a waiter hears of it, and a failed
+        # settlement write still delivers the outcome.
+        assert_receive {:saving, ^writer}, 2000
+        waiting = Task.async(fn -> Server.await(id, 5000) end)
+        assert Task.yield(waiting, 200) == nil
+        send(writer, :release)
+        assert {:ok, %{"status" => "completed"}} = Task.await(waiting)
+        assert Writer.child_spec([]).shutdown == 30_000
       end)
 
-    assert length(String.split(log, "job store write failed")) == 2
+    assert log =~ "job store write failed"
     refute log =~ "sensitive detail"
+    refute log =~ "private"
 
-    assert %{"kind" => "custom", "ok" => false, "failures" => 4, "last_error_at" => timestamp} =
+    assert %{"kind" => "custom", "ok" => false, "failures" => failures, "last_error_at" => ts} =
              Server.monitor()["job_store"]
 
-    assert {:ok, _, _} = DateTime.from_iso8601(timestamp)
+    assert failures >= 3
+    assert {:ok, _, _} = DateTime.from_iso8601(ts)
     refute Map.has_key?(Server.monitor(role: :runner), "job_store")
 
-    {:ok, _} = Server.ask(@agent, "saved")
+    # A refused acceptance reads safely to a runner over MCP.
+    assert GenAgentServer.PublicError.describe(:job_store_unavailable) =~ "not accepted"
+  end
 
-    for _ <- 1..3 do
-      assert_receive {:saving, writer}, 2000
-      send(writer, :success)
+  test "with a file store, acceptance and settlement are on disk when the call returns", %{
+    opts: opts,
+    path: path
+  } do
+    boot([personas: %{"reader" => %{"backend" => "fake"}}] ++ opts)
+    # Read right after each call returns; the ordering itself is pinned by
+    # the blocking-store test above.
+    {:ok, id} = Server.submit(@agent, "hi")
+
+    on_disk = fn ->
+      path |> File.read!() |> String.split("\n", trim: true) |> Enum.map(&JSON.decode!/1)
     end
 
-    drain()
+    assert Enum.any?(on_disk.(), &(&1["put"]["job"]["id"] == id))
 
-    assert %{"ok" => true, "failures" => 4, "last_error_at" => ^timestamp} =
-             Server.monitor()["job_store"]
+    assert {:ok, %{"status" => "completed"}} = Server.await(id, 2000)
 
-    assert capture_log(fn -> sweep() end) =~ "job store write failed"
-    assert %{"ok" => false, "failures" => 5} = Server.monitor()["job_store"]
+    assert Enum.any?(
+             on_disk.(),
+             &(&1["put"]["job"]["id"] == id and &1["put"]["job"]["status"] == "completed")
+           )
+  end
+
+  test "a run whose acceptance fails starts no agent", %{opts: opts} do
+    boot(
+      Keyword.merge(opts,
+        job_store: {Broken, test: self()},
+        personas: %{"reader" => %{"backend" => "fake"}}
+      )
+    )
+
+    before = GenAgent.list() |> length()
+
+    capture_log(fn ->
+      task = Task.async(fn -> Server.run("hi", persona: "reader") end)
+      assert_receive {:saving, writer}, 2000
+      send(writer, :release)
+      assert Task.await(task) == {:error, :job_store_unavailable}
+    end)
+
+    assert length(GenAgent.list()) == before
   end
 end

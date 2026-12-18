@@ -26,9 +26,22 @@ defmodule GenAgentServer.JobStore.Writer do
   end
 
   def put(nil, _, _), do: :ok
+  def put(name, job, priv), do: GenServer.cast(name, {:put, record(job, priv)})
 
-  def put(name, job, priv) do
-    record = %{
+  # An acknowledged write: returns once the record is written (and, when the
+  # store supports it, synced to disk), after every write queued before it.
+  # Long enough for a compaction ahead of it in the mailbox.
+  @sync_timeout 15_000
+  def put_sync(nil, _, _), do: :ok
+
+  def put_sync(name, job, priv) do
+    GenServer.call(name, {:put_sync, record(job, priv)}, @sync_timeout)
+  catch
+    :exit, _ -> {:error, :job_store_unavailable}
+  end
+
+  defp record(job, priv) do
+    %{
       "job" => job,
       "created_by" => Atom.to_string(priv.created_by),
       "error_code" => priv[:error_code],
@@ -40,8 +53,6 @@ defmodule GenAgentServer.JobStore.Writer do
       "principal" => priv[:principal],
       "runner_labels" => priv[:runner_labels] == true
     }
-
-    GenServer.cast(name, {:put, record})
   end
 
   def sweep(nil, _, _), do: :ok
@@ -76,6 +87,15 @@ defmodule GenAgentServer.JobStore.Writer do
     end
   end
 
+  def handle_call({:put_sync, record}, _from, s) do
+    op = if function_exported?(s.mod, :put_durable, 2), do: :put_durable, else: :put
+
+    case write(s, op, record) do
+      {:ok, s} -> {:reply, :ok, s}
+      {:error, s} -> {:reply, {:error, :job_store_write_failed}, s}
+    end
+  end
+
   @impl true
   def handle_cast({:compact, live}, %{mod: JobStore.File, lines: lines} = s)
       when lines > 2 * live do
@@ -88,14 +108,19 @@ defmodule GenAgentServer.JobStore.Writer do
   def handle_cast({:compact, _}, s), do: {:noreply, s}
 
   def handle_cast({op, value}, s) when op in [:put, :delete] do
+    {_, s} = write(s, op, value)
+    {:noreply, s}
+  end
+
+  defp write(s, op, value) do
     case attempt(fn -> apply(s.mod, op, [s.ref, value]) end) do
       :ok ->
         health = :ets.lookup_element(s.table, :health, 2)
         unless health["ok"], do: :ets.insert(s.table, {:health, %{health | "ok" => true}})
-        {:noreply, %{s | lines: s.lines + 1}}
+        {:ok, %{s | lines: s.lines + 1}}
 
       _ ->
-        {:noreply, failed(s)}
+        {:error, failed(s)}
     end
   end
 

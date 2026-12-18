@@ -121,6 +121,9 @@ defmodule GenAgentServer.PublicError do
 
   def describe({:unknown_task, id}), do: "unknown task #{inspect(label(id))}"
 
+  def describe(:job_store_unavailable),
+    do: "the job could not be saved, so it was not accepted (job_store_unavailable)"
+
   def describe(:server_unavailable),
     do: "the server did not answer in time; the outcome is unknown, so check before retrying"
 

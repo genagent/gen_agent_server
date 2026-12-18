@@ -1020,7 +1020,8 @@ if Code.ensure_loaded?(Snodo.Server) do
       :invalid_event,
       :tasks_disabled,
       :task_closed,
-      :server_unavailable
+      :server_unavailable,
+      :job_store_unavailable
     ]
 
     # Default deny: the runner formatter renders only `{:runner_safe, code,
