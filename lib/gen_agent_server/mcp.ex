@@ -460,6 +460,12 @@ if Code.ensure_loaded?(Snodo.Server) do
 
       argument("wait_seconds", :integer, minimum: 0, maximum: 600)
       argument("label", :string, description: "Short label to recognize the job later.")
+
+      argument("parent_job", :string,
+        description:
+          "The running job this call is made from, when delegating from inside a job. Recorded as parent_job/root_job/depth on the new job; delegation depth and fan-out limits apply."
+      )
+
       @impl true
       def call(%{"prompt" => p} = a, ctx) do
         inst = GenAgentServer.MCP.instance()
@@ -470,6 +476,7 @@ if Code.ensure_loaded?(Snodo.Server) do
             backend: a["backend"],
             options: a["options"] || %{},
             label: a["label"],
+            parent_job: a["parent_job"],
             actor: GenAgentServer.MCP.Helpers.actor(ctx),
             server: inst
           )
@@ -485,6 +492,12 @@ if Code.ensure_loaded?(Snodo.Server) do
       argument("prompt", :string, required: true)
       argument("wait_seconds", :integer, minimum: 0, maximum: 600)
       argument("label", :string)
+
+      argument("parent_job", :string,
+        description:
+          "The running job this call is made from, when delegating from inside a job. Recorded as parent_job/root_job/depth on the new job; delegation depth and fan-out limits apply."
+      )
+
       @impl true
       def call(%{"agent" => n, "prompt" => p} = a, ctx) do
         inst = GenAgentServer.MCP.instance()
@@ -492,6 +505,7 @@ if Code.ensure_loaded?(Snodo.Server) do
         GenAgentServer.MCP.Helpers.wait_job(
           GenAgentServer.submit(n, p,
             label: a["label"],
+            parent_job: a["parent_job"],
             actor: GenAgentServer.MCP.Helpers.actor(ctx),
             server: inst
           ),
@@ -937,7 +951,9 @@ if Code.ensure_loaded?(Snodo.Server) do
       :unknown_task,
       :invalid_task,
       :task_store_failed,
-      :invalid_labels
+      :invalid_labels,
+      :invalid_parent_job,
+      :delegation_limit
     ]
     @safe_atoms [
       :runner_persona_required,
@@ -1103,7 +1119,9 @@ if Code.ensure_loaded?(Snodo.Server) do
     # Keep per-event timestamps on the detail view to avoid growing every poll.
     def brief(job) do
       job
-      |> Map.take(~w(id agent status label prompt submitted_at finished_at progress))
+      |> Map.take(
+        ~w(id agent status label prompt submitted_at finished_at progress parent_job root_job depth)
+      )
       |> Map.update!("progress", &Map.take(&1, ~w(events tool_calls last_activity)))
     end
 

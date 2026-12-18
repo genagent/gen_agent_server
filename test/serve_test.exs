@@ -264,6 +264,22 @@ defmodule GenAgentServer.ServeTest do
     end
   end
 
+  @tag :tmp_dir
+  test "invalid delegation limits in the config are refused", %{tmp_dir: dir} do
+    for bad <- [
+          ~s({"delegation": {"max_depth": -1}}),
+          ~s({"delegation": {"max_children": "2"}}),
+          ~s({"delegation": 3})
+        ] do
+      cfg = Path.join(dir, "config.json")
+      File.write!(cfg, bad)
+
+      assert_raise Mix.Error, ~r/delegation/, fn ->
+        Serve.run(["--config", cfg, "--state", Path.join(dir, "s"), "--no-token"])
+      end
+    end
+  end
+
   defp serve(dir, token, extra) do
     cfg = Path.join(dir, "config.json")
     File.write!(cfg, "{}")

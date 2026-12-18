@@ -274,6 +274,37 @@ writer has up to 30 seconds to drain its queue. `mix gen_agent_server.serve`
 starts the server outside that tree, so stopping the VM can drop queued
 writes and leave the same gaps in history.
 
+### Delegation lineage
+
+A job created from inside another job can say so: pass `parent_job` (the id
+of the running job making the call) to `submit` or `run`. The new job then
+records `parent_job`, `root_job` (the first job of the chain) and `depth` (1
+for a direct child), and every job read returns them. Top-level jobs have
+`parent_job: null`, `root_job: null`, `depth: 0`. Lineage is persisted with
+the job when a job store is configured.
+
+```elixir
+{:ok, child} = GenAgentServer.run("Check the tests", persona: "reader", parent_job: parent_id)
+```
+
+- The parent must be `running` (delegation happens inside a turn). A parent
+  that is unknown, finished or queued is refused with `invalid_parent_job`.
+- A runner may name only a parent running on an agent it can reach (the
+  same rule as `job_cancel`). Any other parent is refused like an unknown
+  one. Runners see lineage on the jobs they get full details for (jobs a
+  runner created); the metadata-only view of admin-created jobs is unchanged
+  and leaves it out.
+- Limits, off unless configured: `max_delegation_depth` (how deep a chain
+  may go; `0` turns delegation off) and `max_delegation_children` (how many
+  jobs one job may delegate, counted while the server runs). Library options
+  of `GenAgentServer`, or `"delegation": {"max_depth": N, "max_children": N}`
+  in the `serve --config` file. A refused attempt returns
+  `delegation_limit` and does not count.
+- The server does not know which job an MCP call comes from, so `parent_job`
+  is stated by the caller. The limits bound callers that state it; a caller
+  that leaves it out creates a top-level job. How an agent learns its own
+  job id (for example from its prompt) is up to the host.
+
 ### Usage and telemetry
 
 `GenAgentServer.usage()` returns in-memory totals under `"agents"`, `"personas"`,

@@ -62,6 +62,11 @@ defmodule GenAgentServer.Jobs do
       limit: Keyword.get(opts, :max_concurrent, 8),
       backend_limits: Keyword.get(opts, :max_concurrent_per_backend, %{}),
       max_pending: Keyword.get(opts, :max_pending, 1_000),
+      # Delegation limits (nil: unlimited). Depth counts parent_job links from
+      # the root (a top-level job is depth 0); children counts the jobs
+      # created with one job as their parent_job.
+      max_depth: Keyword.get(opts, :max_delegation_depth),
+      max_children: Keyword.get(opts, :max_delegation_children),
       targets: %{},
       target_mons: %{},
       # name => {seq, removed_at_ms} for removed agents, so a late push for a
@@ -84,7 +89,8 @@ defmodule GenAgentServer.Jobs do
   end
 
   defp recover(record, s) do
-    job = record["job"]
+    # Records written before lineage existed are top-level jobs.
+    job = Map.merge(%{"parent_job" => nil, "root_job" => nil, "depth" => 0}, record["job"])
     id = job["id"]
 
     priv = %{
@@ -158,7 +164,12 @@ defmodule GenAgentServer.Jobs do
       length(s.pending) >= s.max_pending ->
         {:reply, {:error, {:queue_full, s.max_pending}}, s}
 
+      match?({:error, _}, lineage(s, meta)) ->
+        {:reply, lineage(s, meta), s}
+
       true ->
+        {:ok, lineage} = lineage(s, meta)
+        s = count_child(s, lineage)
         id = "job_" <> (:crypto.strong_rand_bytes(6) |> Base.encode16(case: :lower))
 
         job = %{
@@ -170,6 +181,9 @@ defmodule GenAgentServer.Jobs do
           "prompt" => preview(prompt),
           "ephemeral" => target.ephemeral or meta[:ephemeral] == true,
           "label" => meta[:label],
+          "parent_job" => lineage.parent_job,
+          "root_job" => lineage.root_job,
+          "depth" => lineage.depth,
           "submitted_at" => now(),
           "started_at" => nil,
           "finished_at" => nil,
@@ -660,6 +674,55 @@ defmodule GenAgentServer.Jobs do
     do: priv.incarnation == target.incarnation
 
   defp same_task_agent?(_priv, _target), do: true
+
+  # Lineage of a job created by delegation: `meta[:parent_job]` names the
+  # running job it was created from. The parent must be running (delegation
+  # happens inside a turn) and, for a runner, on an agent the runner can reach.
+  # A parent the caller may not see fails exactly like an unknown one.
+  defp lineage(_s, %{parent_job: nil}), do: {:ok, %{parent_job: nil, root_job: nil, depth: 0}}
+
+  defp lineage(s, %{parent_job: parent} = meta) when is_binary(parent) do
+    with [{_, job, priv}] <- :ets.lookup(s.table, parent),
+         true <- parent_visible?(s, job, priv, meta[:actor]),
+         "running" <- job["status"] do
+      depth = (job["depth"] || 0) + 1
+      children = Map.get(priv, :children, 0)
+
+      cond do
+        s.max_depth != nil and depth > s.max_depth ->
+          {:error, {:delegation_limit, :depth, s.max_depth}}
+
+        s.max_children != nil and children >= s.max_children ->
+          {:error, {:delegation_limit, :children, s.max_children}}
+
+        true ->
+          {:ok, %{parent_job: parent, root_job: job["root_job"] || parent, depth: depth}}
+      end
+    else
+      status when is_binary(status) -> {:error, {:invalid_parent_job, :not_running}}
+      _ -> {:error, {:invalid_parent_job, :unknown}}
+    end
+  end
+
+  defp lineage(_s, %{parent_job: _}), do: {:error, {:invalid_parent_job, :unknown}}
+  defp lineage(_s, _meta), do: {:ok, %{parent_job: nil, root_job: nil, depth: 0}}
+
+  defp parent_visible?(_s, _job, _priv, actor) when actor != :runner, do: true
+
+  defp parent_visible?(s, job, priv, :runner) do
+    case s.targets[job["agent"]] do
+      nil -> false
+      target -> target.runner_access == true and same_task_agent?(priv, target)
+    end
+  end
+
+  defp count_child(s, %{parent_job: nil}), do: s
+
+  defp count_child(s, %{parent_job: parent}) do
+    [{_, job, priv}] = :ets.lookup(s.table, parent)
+    :ets.insert(s.table, {parent, job, Map.update(priv, :children, 1, &(&1 + 1))})
+    s
+  end
 
   # Walk the queue in FIFO order, dispatching every job whose agent is free
   # and whose backend and the global limit have room. Jobs that cannot go yet
