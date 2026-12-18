@@ -245,10 +245,38 @@ Jobs carry labels too:
   agent relabeled into its selector, its session agent's jobs). Otherwise
   the labels are left out of their responses. This projection is applied to
   MCP responses; in-VM `get_job/2` and `list_jobs/1` return jobs as stored
-  (only label matching follows the rule), so a host that projects jobs for
-  runners itself checks `GenAgentServer.job_labels_visible?/2`.
+  (only label matching follows the rule), so a host that serves runners
+  itself projects them with `GenAgentServer.RunnerView` (see "Serving
+  runners in-VM").
 - Jobs recorded before job labels existed carry `labels: {}` for admins (no
   `labels` key for runners) and match only an empty filter.
+
+## Serving runners in-VM
+
+A host that serves runners from its own process (a web UI, a chat bot)
+instead of over MCP applies the same rules with two pieces:
+
+- **Which jobs.** Pass `actor: :runner` (the plain runner token) or
+  `scope:` (a scoped principal) to `get_job/2`, `await/3` and
+  `list_jobs/1`. A job the caller may not see reads as
+  `{:error, {:unknown_job, id}}`, or is left out of the list.
+- **What of each job.** `GenAgentServer.RunnerView.job/2` and
+  `list_entry/2` reduce a job to what that caller may read: full details
+  only for its own jobs (backend error text replaced by a code, lineage to
+  hidden jobs as `nil`), metadata for the rest, labels only where
+  `job_labels_visible?/2` allows. `RunnerView.error_text/2` renders an error
+  reason without backend free text.
+
+```elixir
+opts = [actor: :runner]
+
+case GenAgentServer.get_job(id, opts) do
+  {:ok, job} -> {:ok, GenAgentServer.RunnerView.job(job, opts)}
+  {:error, reason} -> {:error, GenAgentServer.RunnerView.error_text(reason, opts)}
+end
+```
+
+These are the functions the MCP adapter uses for runner responses.
 
 ## Stores
 

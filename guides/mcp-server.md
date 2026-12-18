@@ -138,10 +138,10 @@ earlier agent under the same name read as unknown. Pass
 earlier behaviour: every job except those of task agents the runner cannot
 reach, admin jobs as metadata. Scoped principals follow their scope either
 way. `usage` is not filtered by this rule: a runner's usage totals still
-list closed and deleted agents. `GenAgentServer.job_hidden_from_runners?/2`
-applies the rule for a host that serves runners from in-VM reads;
-`get_job/2` and `await/3` do not apply it themselves (`list_jobs/1` does
-with `actor: :runner`).
+list closed and deleted agents. In-VM, `get_job/2`, `await/3` and
+`list_jobs/1` apply the rule with `actor: :runner`, and
+`GenAgentServer.job_hidden_from_runners?/2` checks a single job (see
+"Serving runners in-VM" in the library guide).
 
 `run` as a runner:
 
