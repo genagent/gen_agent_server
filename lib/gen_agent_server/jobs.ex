@@ -65,8 +65,8 @@ defmodule GenAgentServer.Jobs do
       # Delegation limits (nil: unlimited). Depth counts parent_job links from
       # the root (a top-level job is depth 0); children counts the jobs
       # created with one job as their parent_job.
-      max_depth: Keyword.get(opts, :max_delegation_depth),
-      max_children: Keyword.get(opts, :max_delegation_children),
+      max_depth: limit!(opts, :max_delegation_depth),
+      max_children: limit!(opts, :max_delegation_children),
       targets: %{},
       target_mons: %{},
       # name => {seq, removed_at_ms} for removed agents, so a late push for a
@@ -136,8 +136,29 @@ defmodule GenAgentServer.Jobs do
     {:noreply, s}
   end
 
+  # A limit that is not a non-negative integer would silently never apply.
+  defp limit!(opts, key) do
+    case Keyword.get(opts, key) do
+      nil ->
+        nil
+
+      n when is_integer(n) and n >= 0 ->
+        n
+
+      other ->
+        raise ArgumentError,
+              "#{key} must be a non-negative integer or nil, got: #{inspect(other)}"
+    end
+  end
+
   # ------------------------------------------------------------------ calls
   @impl true
+  # The lineage check alone, so run can refuse before starting an agent. The
+  # check at submit still decides.
+  def handle_call({:check_lineage, meta}, _from, s) do
+    {:reply, with({:ok, _} <- lineage(s, meta), do: :ok), s}
+  end
+
   # For an agent we have no target for, the caller looks it up in the manager
   # and resubmits with it (meta.target); it is applied only if newer than
   # what we know.
@@ -145,6 +166,7 @@ defmodule GenAgentServer.Jobs do
     looked_up = meta[:target]
     s = if looked_up, do: apply_target(s, agent, looked_up), else: s
     target = s.targets[agent]
+    checked = lineage(s, meta)
 
     cond do
       is_nil(target) and is_nil(looked_up) ->
@@ -164,11 +186,11 @@ defmodule GenAgentServer.Jobs do
       length(s.pending) >= s.max_pending ->
         {:reply, {:error, {:queue_full, s.max_pending}}, s}
 
-      match?({:error, _}, lineage(s, meta)) ->
-        {:reply, lineage(s, meta), s}
+      match?({:error, _}, checked) ->
+        {:reply, checked, s}
 
       true ->
-        {:ok, lineage} = lineage(s, meta)
+        {:ok, lineage} = checked
         s = count_child(s, lineage)
         id = "job_" <> (:crypto.strong_rand_bytes(6) |> Base.encode16(case: :lower))
 

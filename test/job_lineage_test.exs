@@ -87,13 +87,13 @@ defmodule GenAgentServer.JobLineageTest do
     assert {:error, {:invalid_parent_job, :not_running}} =
              GenAgentServer.submit("a", "hi", parent_job: queued)
 
-    # A failed run disposes of its throwaway agent.
+    # run refuses a bad parent before it starts a throwaway agent.
     before = length(GenAgentServer.list_agents())
 
     assert {:error, {:invalid_parent_job, :unknown}} =
              GenAgentServer.run("hi", persona: "p", parent_job: "job_nope")
 
-    wait_until(fn -> length(GenAgentServer.list_agents()) == before end)
+    assert length(GenAgentServer.list_agents()) == before
     GenAgentServer.cancel(running)
   end
 
@@ -115,6 +115,46 @@ defmodule GenAgentServer.JobLineageTest do
 
     # Refused attempts do not count, and top-level jobs are never limited.
     assert {:ok, _} = GenAgentServer.submit("e", "hi")
+  end
+
+  test "limits must be non-negative integers" do
+    for bad <- ["2", -1, 1.5] do
+      assert {:error, _} =
+               start_supervised(
+                 {GenAgentServer, backends: @backends, base: @base, max_delegation_depth: bad},
+                 restart: :temporary
+               )
+    end
+
+    assert {:error, _} =
+             start_supervised(
+               {GenAgentServer, backends: @backends, base: @base, max_delegation_children: "3"},
+               restart: :temporary
+             )
+  end
+
+  @tag :tmp_dir
+  test "job records written before lineage load as top-level jobs", %{tmp_dir: dir} do
+    path = Path.join(dir, "jobs.jsonl")
+    now = DateTime.utc_now() |> DateTime.to_iso8601()
+
+    old = %{
+      "put" => %{
+        "created_by" => "admin",
+        "job" => %{
+          "id" => "job_old",
+          "agent" => "a",
+          "status" => "completed",
+          "progress" => %{"events" => 1, "tool_calls" => 0},
+          "submitted_at" => now,
+          "finished_at" => now
+        }
+      }
+    }
+
+    File.write!(path, JSON.encode!(old) <> "\n")
+    boot(job_store: {GenAgentServer.JobStore.File, path: path})
+    assert lineage("job_old") == %{"parent_job" => nil, "root_job" => nil, "depth" => 0}
   end
 
   test "a zero depth limit turns delegation off" do
@@ -192,6 +232,10 @@ defmodule GenAgentServer.JobLineageTest do
 
       assert {false, %{"jobs" => jobs}} = call(ctx.admin, "job_list", %{})
       assert Enum.find(jobs, &(&1["id"] == child))["root_job"] == root
+
+      # A runner's own jobs list with their lineage.
+      assert {false, %{"jobs" => runner_jobs}} = call(ctx.runner, "job_list", %{})
+      assert Enum.any?(runner_jobs, &(&1["parent_job"] == root and &1["depth"] == 1))
 
       # The runner's metadata view of an admin-created job is unchanged.
       assert {false, %{"job" => seen}} = call(ctx.runner, "job_get", %{"job_id" => child})

@@ -1102,17 +1102,40 @@ if Code.ensure_loaded?(Snodo.Server) do
 
         true ->
           code = GenAgentServer.job_error_code(job["id"], server: instance())
+
           %{job | "error" => job["error"] && (code || "backend_error"), "error_info" => nil}
+          |> runner_lineage()
       end
+    end
+
+    # A runner's own job may descend from jobs a runner cannot see (a task's
+    # jobs): such a link reads as null rather than naming the hidden job.
+    defp runner_lineage(job) do
+      Enum.reduce(~w(parent_job root_job), job, fn key, job ->
+        case job[key] do
+          id when is_binary(id) ->
+            if GenAgentServer.job_hidden_from_runners?(id, server: instance()),
+              do: Map.put(job, key, nil),
+              else: job
+
+          _ ->
+            job
+        end
+      end)
     end
 
     # job_list entry: the metadata projection as is for admin jobs a runner
     # views, the usual brief shape otherwise.
     def list_entry(job, ctx) do
-      if runner?(ctx) and GenAgentServer.job_created_by(job["id"], server: instance()) != :runner do
-        Map.take(job, @runner_visible)
-      else
-        brief(job)
+      cond do
+        not runner?(ctx) ->
+          brief(job)
+
+        GenAgentServer.job_created_by(job["id"], server: instance()) != :runner ->
+          Map.take(job, @runner_visible)
+
+        true ->
+          job |> brief() |> runner_lineage()
       end
     end
 

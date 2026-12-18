@@ -542,7 +542,8 @@ defmodule GenAgentServer do
       "runner" => opts[:actor] == :runner
     }
 
-    with {:ok, agent, inc} <- GenServer.call(manager(opts), {:agent_start_run, attrs}, @call) do
+    with :ok <- check_lineage(opts),
+         {:ok, agent, inc} <- GenServer.call(manager(opts), {:agent_start_run, attrs}, @call) do
       case submit(agent, prompt, Keyword.put(opts, :ephemeral, true)) do
         {:ok, id} ->
           {:ok, id}
@@ -551,6 +552,16 @@ defmodule GenAgentServer do
           GenServer.call(manager(opts), {:agent_dispose, agent, inc}, @call)
           error
       end
+    end
+  end
+
+  # Refuse a bad parent_job before starting a throwaway agent for it.
+  defp check_lineage(opts) do
+    if Keyword.has_key?(opts, :parent_job) and not is_nil(opts[:parent_job]) do
+      meta = %{parent_job: opts[:parent_job], actor: opts[:actor]}
+      GenServer.call(jobs(opts), {:check_lineage, meta}, @call)
+    else
+      :ok
     end
   end
 

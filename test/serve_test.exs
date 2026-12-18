@@ -269,7 +269,8 @@ defmodule GenAgentServer.ServeTest do
     for bad <- [
           ~s({"delegation": {"max_depth": -1}}),
           ~s({"delegation": {"max_children": "2"}}),
-          ~s({"delegation": 3})
+          ~s({"delegation": 3}),
+          ~s({"delegation": {"max_child": 2}})
         ] do
       cfg = Path.join(dir, "config.json")
       File.write!(cfg, bad)

@@ -279,7 +279,8 @@ writes and leave the same gaps in history.
 A job created from inside another job can say so: pass `parent_job` (the id
 of the running job making the call) to `submit` or `run`. The new job then
 records `parent_job`, `root_job` (the first job of the chain) and `depth` (1
-for a direct child), and every job read returns them. Top-level jobs have
+for a direct child), and job reads return them (`job_get`, `job_wait`,
+`job_list`; not the `view: "summary"` projection, which has a fixed field list). Top-level jobs have
 `parent_job: null`, `root_job: null`, `depth: 0`. Lineage is persisted with
 the job when a job store is configured.
 
@@ -288,18 +289,23 @@ the job when a job store is configured.
 ```
 
 - The parent must be `running` (delegation happens inside a turn). A parent
-  that is unknown, finished or queued is refused with `invalid_parent_job`.
+  that is unknown, finished or queued is refused; the error message ends in
+  `(invalid_parent_job)`.
 - A runner may name only a parent running on an agent it can reach (the
   same rule as `job_cancel`). Any other parent is refused like an unknown
   one. Runners see lineage on the jobs they get full details for (jobs a
   runner created); the metadata-only view of admin-created jobs is unchanged
-  and leaves it out.
+  and leaves it out. A link to a job runners cannot see (a task's job) reads
+  as `null` for runners.
 - Limits, off unless configured: `max_delegation_depth` (how deep a chain
   may go; `0` turns delegation off) and `max_delegation_children` (how many
   jobs one job may delegate, counted while the server runs). Library options
   of `GenAgentServer`, or `"delegation": {"max_depth": N, "max_children": N}`
-  in the `serve --config` file. A refused attempt returns
-  `delegation_limit` and does not count.
+  in the `serve --config` file. Values must be non-negative integers; other
+  values, and unknown keys under `delegation`, are refused at start. A refused
+  attempt's message ends in `(delegation_limit)` and the attempt does not
+  count. `run` checks `parent_job` and the limits before it starts its
+  throwaway agent.
 - The server does not know which job an MCP call comes from, so `parent_job`
   is stated by the caller. The limits bound callers that state it; a caller
   that leaves it out creates a top-level job. How an agent learns its own

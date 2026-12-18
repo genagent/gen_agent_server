@@ -244,6 +244,11 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
   defp delegation_limits(nil), do: []
 
   defp delegation_limits(%{} = limits) do
+    case Map.keys(limits) -- ["max_depth", "max_children"] do
+      [] -> :ok
+      unknown -> Mix.raise("config delegation has unknown key(s): #{Enum.join(unknown, ", ")}")
+    end
+
     for {key, opt} <- [
           {"max_depth", :max_delegation_depth},
           {"max_children", :max_delegation_children}
