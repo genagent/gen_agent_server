@@ -223,7 +223,7 @@ defmodule GenAgentServer.Manager do
   # its revision is kept, and it may be busy. A quarantined definition keeps
   # its new labels and stays quarantined.
   def handle_call({:agent_update, n, %{"labels" => changes} = all}, _f, s)
-      when map_size(all) == 1 do
+      when map_size(all) == 1 and not is_nil(changes) do
     cond do
       is_map_key(s.quarantined, n) ->
         definition = s.quarantined[n].definition
@@ -231,6 +231,8 @@ defmodule GenAgentServer.Manager do
         with true <- is_map(definition) || {:error, :agent_spec_must_be_an_object},
              {:ok, labels} <- Labels.merge(definition["labels"], changes) do
           s = put_in(s.quarantined[n].definition, Map.put(definition, "labels", labels))
+          # The reason stays until the agent is reactivated: other parts of
+          # the definition may still be invalid.
           {:reply, save(s, {:ok, invalid_summary(n, s.quarantined[n], :admin)}), s}
         else
           e -> {:reply, e, s}
@@ -746,7 +748,11 @@ defmodule GenAgentServer.Manager do
     end
   end
 
-  defp with_labels(new, _spec, _changes), do: {:ok, new}
+  # Stored labels are checked too, so a definition quarantined for its labels
+  # cannot be reactivated without fixing them.
+  defp with_labels(new, _spec, _changes) do
+    with :ok <- valid_labels(new), do: {:ok, new}
+  end
 
   defp valid_labels(%{"labels" => labels}), do: Labels.validate(labels)
   defp valid_labels(_spec), do: :ok

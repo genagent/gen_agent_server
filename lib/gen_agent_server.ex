@@ -177,7 +177,7 @@ defmodule GenAgentServer do
     attrs =
       if is_nil(opts[:labels]),
         do: attrs,
-        else: Map.put(attrs, "labels", opts[:labels])
+        else: Map.put(attrs, "labels", string_keys(opts[:labels]))
 
     # Internal: set by tasks, see `GenAgentServer.Tasks`.
     attrs =
@@ -222,7 +222,7 @@ defmodule GenAgentServer do
   `{:error, {:invalid_labels, reason}}`.
   """
   def list_agents(opts \\ []) do
-    filter = opts[:labels] || %{}
+    filter = string_keys(opts[:labels] || %{})
 
     with :ok <- GenAgentServer.Labels.validate(filter) do
       GenServer.call(manager(opts), {:agent_list, Keyword.get(opts, :role, :admin), filter})
@@ -825,4 +825,11 @@ defmodule GenAgentServer do
 
   defp stringify(list) when is_list(list), do: Enum.map(list, &stringify/1)
   defp stringify(v), do: v
+
+  # Label maps from Elixir callers may use atom keys, as `update_agent/3`
+  # already accepts through `stringify/1`.
+  defp string_keys(labels) when is_map(labels),
+    do: Map.new(labels, fn {k, v} -> {if(is_atom(k), do: Atom.to_string(k), else: k), v} end)
+
+  defp string_keys(labels), do: labels
 end

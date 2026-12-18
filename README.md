@@ -198,9 +198,10 @@ GenAgentServer.update_agent("rev", %{"labels" => %{"team" => nil, "tier" => "2"}
   of at most 256 bytes without control characters. Invalid labels are refused
   with an error that names the key and never echoes the value.
 - A seed or stored definition with invalid labels is quarantined like any
-  other invalid definition and shows `labels: {}`. A labels-only
-  `agent_update` (for example removing the bad key) fixes the labels and
-  keeps it quarantined; an empty `agent_update` then reactivates it.
+  other invalid definition and shows `labels: {}`. It cannot be reactivated
+  until its labels are fixed: a labels-only `agent_update` (for example
+  removing the bad key) fixes them and keeps it quarantined (its `reason`
+  stays until reactivation); an empty `agent_update` then reactivates it.
 - Labels are not secret: runners see them on the agents they can reach, and
   can filter by them, but cannot set them.
 

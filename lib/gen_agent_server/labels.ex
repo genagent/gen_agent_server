@@ -13,7 +13,7 @@ defmodule GenAgentServer.Labels do
 
   @max_labels 32
   @max_value_bytes 256
-  @key_re ~r/^[A-Za-z0-9][A-Za-z0-9._:\/-]{0,62}$/
+  @key_re ~r/\A[A-Za-z0-9][A-Za-z0-9._:\/-]{0,62}\z/
   @controls ~r/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u
 
   @type t :: %{optional(String.t()) => String.t()}

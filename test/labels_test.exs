@@ -37,7 +37,7 @@ defmodule GenAgentServer.LabelsTest do
       assert {:error, {:invalid_labels, :too_many}} = Labels.validate(too_many)
       assert :ok = Labels.validate(Map.new(1..32, &{"k#{&1}", "v"}))
 
-      for key <- ["", "-lead", "has space", String.duplicate("k", 64), "é"] do
+      for key <- ["", "-lead", "has space", String.duplicate("k", 64), "é", "k\n"] do
         assert {:error, {:invalid_labels, {:key, ^key}}} = Labels.validate(%{key => "v"})
       end
 
@@ -90,6 +90,9 @@ defmodule GenAgentServer.LabelsTest do
 
     assert {:ok, "b"} = GenAgentServer.start_agent("b", labels: %{"team" => "infra"})
     assert {:ok, "c"} = GenAgentServer.start_agent("c")
+    assert {:ok, "d"} = GenAgentServer.start_agent("d", labels: %{team: "ops"})
+    assert names(GenAgentServer.list_agents(labels: %{team: "ops"})) == ["d"]
+    assert :ok = GenAgentServer.stop_agent("d")
 
     assert {:ok, %{"labels" => %{"team" => "infra", "tier" => "1"}}} =
              GenAgentServer.get_agent("a")
@@ -150,7 +153,14 @@ defmodule GenAgentServer.LabelsTest do
              })
 
     assert GenAgent.whereis("w") == pid
+
+    # The agent really was busy: any other update is refused until it is idle.
+    assert {:error, :busy} = GenAgentServer.update_agent("w", %{"labels" => nil})
     assert {:ok, %{"status" => "completed"}} = GenAgentServer.await(job, 5_000)
+
+    # A nil labels value changes no labels (alone it is an empty update).
+    assert {:ok, %{"labels" => %{"a" => "10", "c" => "3"}}} =
+             GenAgentServer.update_agent("w", %{"labels" => nil})
 
     assert {:error, {:invalid_labels, {:value, "a"}}} =
              GenAgentServer.update_agent("w", %{"labels" => %{"a" => 1}})
@@ -198,6 +208,12 @@ defmodule GenAgentServer.LabelsTest do
     # The filter sees the valid seed only; the broken one has no valid labels.
     assert names(GenAgentServer.list_agents(labels: %{"team" => "infra"})) == ["seeded"]
 
+    # It cannot be reactivated while its labels are invalid.
+    assert {:error, {:invalid_labels, {:key, "bad key"}}} =
+             GenAgentServer.update_agent("broken", %{})
+
+    assert {:ok, %{"state" => "invalid"}} = GenAgentServer.get_agent("broken")
+
     # Removing the bad key repairs the labels but leaves the agent quarantined.
     assert {:ok, %{"state" => "invalid", "labels" => %{"team" => "infra"}}} =
              GenAgentServer.update_agent("broken", %{"labels" => %{"bad key" => nil}})
@@ -240,6 +256,8 @@ defmodule GenAgentServer.LabelsTest do
       assert {false, %{"agents" => agents}} = call(admin, "agent_list", %{})
       assert names(agents) == ["one", "two"]
 
+      pid = GenAgent.whereis("one")
+
       assert {false, %{"labels" => %{"zone" => "a"}}} =
                call(admin, "agent_update", %{
                  "agent" => "one",
@@ -248,6 +266,9 @@ defmodule GenAgentServer.LabelsTest do
 
       assert {false, %{"labels" => %{"zone" => "a"}}} =
                call(admin, "agent_get", %{"agent" => "one"})
+
+      # A labels-only update over MCP takes the no-restart path.
+      assert GenAgent.whereis("one") == pid
 
       assert {true, text} =
                call(admin, "agent_start", %{"agent" => "three", "labels" => %{"bad key" => "v"}})
