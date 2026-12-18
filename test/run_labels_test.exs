@@ -77,6 +77,12 @@ defmodule GenAgentServer.RunLabelsTest do
     assert {:error, {:invalid_labels, :too_many}} =
              GenAgentServer.run("hi", persona: "p", labels: Map.new(1..33, &{"k#{&1}", "v"}))
 
+    assert {:error, {:invalid_labels, :not_an_object}} =
+             GenAgentServer.run("hi", persona: "p", labels: "x")
+
+    assert {:error, {:invalid_labels, {:value, "k"}}} =
+             GenAgentServer.run("hi", persona: "p", labels: %{k: :atom})
+
     assert length(GenAgent.list()) == before
     assert GenAgentServer.list_jobs() == []
   end
@@ -111,6 +117,17 @@ defmodule GenAgentServer.RunLabelsTest do
              })
 
     assert text =~ "invalid value for label"
+  end
+
+  test "Scope.reaches?/3: label selectors skip run agents, ownership does not" do
+    {:ok, b} = Scope.new("b", %{"agent_labels" => %{"owner" => "b"}})
+    persistent = %{"runner_access" => true, "labels" => %{"owner" => "b"}}
+    run = Map.put(persistent, "run", true)
+
+    assert Scope.reaches?(b, "x", persistent)
+    refute Scope.reaches?(b, "x", run)
+    refute Scope.reaches?(b, "x", %{runner_access: true, labels: %{"owner" => "b"}, run: true})
+    assert Scope.reaches?(b, "x", Map.put(run, "principal", "b"))
   end
 
   test "a run agent's labels never place it in another principal's label selector" do
@@ -160,5 +177,23 @@ defmodule GenAgentServer.RunLabelsTest do
 
     assert {false, list} = call(cb, "agent_list", %{})
     assert names(list) == ["b-own"]
+  end
+
+  test "a seed cannot claim a principal or the run marker" do
+    stop_supervised!(GenAgentServer)
+
+    start_supervised!(
+      {GenAgentServer,
+       backends: @backends,
+       base: @base,
+       agents: %{
+         "seeded" => %{"runner_access" => true, "principal" => "b", "run" => true}
+       }},
+      restart: :temporary
+    )
+
+    spec = :sys.get_state(GenAgentServer.Manager).agents["seeded"]
+    refute Map.has_key?(spec, "principal")
+    refute Map.has_key?(spec, "run")
   end
 end

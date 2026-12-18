@@ -102,6 +102,10 @@ defmodule GenAgentServer.Manager do
 
     s =
       Enum.reduce(definitions, s, fn {name, attrs}, acc ->
+        # Only a run sets these, and run agents are never saved: a seed or
+        # stored definition cannot claim a principal's reach or a run marker.
+        attrs = if is_map(attrs), do: Map.drop(attrs, ["principal", "run"]), else: attrs
+
         with {:ok, spec} <- normalize_spec(name, attrs),
              :ok <- valid_labels(spec),
              spec = migrate_agent(acc, name, spec),
