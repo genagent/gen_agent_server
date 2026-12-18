@@ -297,24 +297,17 @@ defmodule GenAgentServer.Jobs do
     {:reply, reply, s}
   end
 
-  # `ref` is the subscriber's own monitor of this process, so a restart and the
-  # changes reach it under one ref.
+  # `ref` is the subscriber's own monitor of this process, created with an
+  # alias: changes are sent to the alias, so they stop the moment the
+  # subscriber demonitors, and a restart and the changes share one ref.
   def handle_call({:subscribe_changes, pid, ref, limit}, _from, s) do
     mon = Process.monitor(pid)
     s = %{s | subscribers: Map.put(s.subscribers, mon, {pid, ref})}
     {:reply, {:ok, ref, change_snapshot(s, limit)}, s}
   end
 
-  def handle_call({:unsubscribe_changes, pid, ref}, _from, s) do
-    case Enum.find(s.subscribers, fn {_, sub} -> sub == {pid, ref} end) do
-      nil ->
-        {:reply, :ok, s}
-
-      {mon, _} ->
-        Process.demonitor(mon, [:flush])
-        {:reply, :ok, %{s | subscribers: Map.delete(s.subscribers, mon)}}
-    end
-  end
+  def handle_call({:unsubscribe_changes, pid, ref}, _from, s),
+    do: {:reply, :ok, unsubscribe(s, pid, ref)}
 
   def handle_call({:await, id, timeout}, from, s) do
     case lookup(s, id) do
@@ -420,6 +413,21 @@ defmodule GenAgentServer.Jobs do
   end
 
   # --------------------------------------------------------------- messages
+  # From a subscribe call that exited in the caller (a timeout, say).
+  @impl true
+  def handle_cast({:unsubscribe_changes, pid, ref}, s), do: {:noreply, unsubscribe(s, pid, ref)}
+
+  defp unsubscribe(s, pid, ref) do
+    case Enum.find(s.subscribers, fn {_, sub} -> sub == {pid, ref} end) do
+      nil ->
+        s
+
+      {mon, _} ->
+        Process.demonitor(mon, [:flush])
+        %{s | subscribers: Map.delete(s.subscribers, mon)}
+    end
+  end
+
   @impl true
   def handle_info({:gen_agent, :admission, _name, _ref, :ok}, s),
     do: {:noreply, s}
@@ -622,7 +630,7 @@ defmodule GenAgentServer.Jobs do
 
     if map_size(s.subscribers) > 0 do
       change = %{"id" => id, "status" => status, "cursor" => JobChanges.cursor(s.changes)}
-      Enum.each(s.subscribers, fn {_, {pid, ref}} -> send(pid, {:job_change, ref, change}) end)
+      Enum.each(s.subscribers, fn {_, {_pid, ref}} -> send(ref, {:job_change, ref, change}) end)
     end
 
     s

@@ -707,18 +707,20 @@ change arrives as a message with the feed cursor after it:
 
 receive do
   {:job_change, ^ref, %{"id" => id, "status" => status, "cursor" => cursor}} -> ...
-  {:DOWN, ^ref, :process, _pid, _reason} -> # the scheduler restarted: subscribe again
+  {:DOWN, ^ref, :process, _pid, _reason} -> # the server stopped or restarted
 end
 
 :ok = GenAgentServer.unsubscribe_job_changes(ref)
 ```
 
-`ref` is also the subscriber's monitor of the scheduler, so a restart ends
-the subscription with a `:DOWN` under the same ref. A cursor from a message
-can be passed to `job_changes` to page from that point. The subscription is
-admin only and has no MCP tool: MCP clients keep paging `job_changes`.
-Messages are not buffered beyond the subscriber's mailbox, so a subscriber
-that cannot keep up should page instead.
+`ref` is also the subscriber's monitor of the scheduler, so a server stop
+or restart ends the subscription with a `:DOWN` under the same ref; subscribe
+again once the server is back. A cursor from a message pages with
+`job_changes` while it is within the last 256 transitions. No message
+arrives after `unsubscribe_job_changes` returns. The subscription is admin
+only and has no MCP tool: MCP clients keep paging `job_changes`. Messages
+queue in the subscriber's mailbox without limit, so a subscriber that cannot
+keep up should page instead.
 
 ### Polling without loading results
 
