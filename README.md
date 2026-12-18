@@ -51,6 +51,22 @@ GenAgentServer.cancel(id)
 GenAgentServer.update_agent("rev", %{"options" => %{"model" => "opus"}})      # keeps the conversation
 ```
 
+### Agent processes and restarts
+
+Agents run under the server's own supervisor (`<name>.Agents`, with their
+prompt tasks under `<name>.AgentTasks`), not under GenAgent's global one. They
+stop when the server stops, so restarting a `GenAgentServer` inside the same
+VM relaunches its agents from their saved sessions. If the server's manager
+crashes, the new manager stops the old agents and relaunches them the same
+way.
+
+To stop one of these agents directly with GenAgent, name the supervisor:
+`GenAgent.stop(name, GenAgentServer.Agents)` (or `MyServer.Agents` for an
+instance started with `name: MyServer`). `GenAgentServer.stop_agent/2` is the
+usual route. A name already held by an agent the server does not own (one
+started with `GenAgent.start_agent/2`, for example) still quarantines the
+server's agent of that name as `already_started`.
+
 ### Option layers
 
 ```

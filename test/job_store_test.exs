@@ -129,7 +129,7 @@ defmodule GenAgentServer.JobStoreTest do
     Server.capacity()
     assert {:ok, %{"started_at" => started}} = Server.get_job(running)
     assert is_binary(started)
-    GenAgent.stop(@agent)
+    GenAgent.stop(@agent, GenAgentServer.Agents)
 
     for id <- [running, queued] do
       assert {:ok, %{"status" => "failed"}} = Server.await(id, 2000)
@@ -148,7 +148,7 @@ defmodule GenAgentServer.JobStoreTest do
     assert {:ok, %{"status" => "completed"}} = Server.await(id, 2000)
     assert Server.monitor(role: :runner)["retained_terminal"]["completed"] == 1
     stop_supervised!(Server)
-    GenAgent.stop(@agent)
+    GenAgent.stop(@agent, GenAgentServer.Agents)
     start_supervised!({Server, opts})
     assert Server.monitor(role: :runner)["retained_terminal"]["completed"] == 1
   end
@@ -188,7 +188,7 @@ defmodule GenAgentServer.JobStoreTest do
     {:ok, _} = Server.ask(@agent, "hi", actor: :runner)
     drain()
     stop_supervised!(Server)
-    GenAgent.stop(@agent)
+    GenAgent.stop(@agent, GenAgentServer.Agents)
     path = Path.join(dir, "agents.json")
     saved = JSON.decode!(File.read!(path))
     File.write!(path, JSON.encode!(put_in(saved, ["agents", @agent, "backend"], "missing")))
@@ -273,7 +273,7 @@ defmodule GenAgentServer.JobStoreTest do
 
     Process.exit(sup, :kill)
     for mon <- monitors, do: assert_receive({:DOWN, ^mon, :process, _, _}, 2000)
-    GenAgent.stop(@agent)
+    GenAgent.stop(@agent, GenAgentServer.Agents)
     start_supervised!({Server, opts})
     assert {:ok, _} = Server.get_agent(@agent)
 
@@ -361,7 +361,7 @@ defmodule GenAgentServer.JobStoreTest do
     crash_jobs()
     assert Server.list_jobs() == [kept]
     stop_supervised!(Server)
-    GenAgent.stop(@agent)
+    GenAgent.stop(@agent, GenAgentServer.Agents)
     start_supervised!({Server, [job_ttl_ms: 0, max_concurrent: 0] ++ opts})
     {:ok, queued} = Server.submit(@agent, "never dispatched")
     crash_jobs()
@@ -385,7 +385,7 @@ defmodule GenAgentServer.JobStoreTest do
     assert Enum.count(File.stream!(path)) == 1
     assert Bitwise.band(File.stat!(path).mode, 0o777) == 0o600
     stop_supervised!(Server)
-    GenAgent.stop(@agent)
+    GenAgent.stop(@agent, GenAgentServer.Agents)
     line = File.read!(path)
     corrupt = line <> "bad\n" <> line
     File.write!(path, corrupt)

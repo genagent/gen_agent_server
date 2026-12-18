@@ -1525,7 +1525,7 @@ defmodule GenAgentServerTest do
       {:ok, _} = GenAgentServer.start_agent("b")
       {:ok, _blocker} = GenAgentServer.submit("b", "slow:200")
       {:ok, queued} = GenAgentServer.submit("a", "never")
-      GenAgent.stop("a")
+      GenAgent.stop("a", GenAgentServer.Agents)
 
       assert {:ok, %{"status" => "failed", "error" => e}} = GenAgentServer.await(queued, 1_000)
       assert e =~ "agent_not_running"

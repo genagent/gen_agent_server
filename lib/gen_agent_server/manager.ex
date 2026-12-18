@@ -73,13 +73,23 @@ defmodule GenAgentServer.Manager do
       # that orders them against lookups.
       listener: nil,
       requests: %{},
-      seq: 0
+      seq: 0,
+      # The server's own agent supervisor and prompt-task supervisor, so
+      # agents stop with the server. Without them (a manager started on its
+      # own) agents go under GenAgent's global supervisor.
+      agent_supervisor: Keyword.get(opts, :agent_supervisor),
+      agent_task_supervisor: Keyword.get(opts, :agent_task_supervisor)
     }
 
     # Hooks outlives a manager crash (rest_for_one): forget the previous
     # manager's agents before any launch registers new ones, so no inbox
     # stays reachable for an agent this manager does not know.
     if state.hooks_server, do: GenAgentServer.Hooks.reset(state.hooks_server)
+
+    # The agent supervisor outlives a manager crash too (rest_for_one): stop
+    # the previous manager's agents, so boot relaunches them from their saved
+    # sessions instead of finding the names taken.
+    stop_previous_agents(state)
 
     {:ok, state, {:continue, {:boot, definitions}}}
   end
@@ -1045,15 +1055,11 @@ defmodule GenAgentServer.Manager do
   # The bundled CLI adapters accept any id at startup and only discover a
   # missing session on the first prompt; that failure surfaces as a job error
   # (the stored id is then cleared, see `{:session_missing, ...}`).
-  defp start_resumed(_n, agent_opts, nil),
-    do:
-      with(
-        {:ok, pid} <- GenAgent.start_agent(GenAgentServer.Agent, agent_opts),
-        do: {:ok, pid, nil}
-      )
+  defp start_resumed(s, _n, agent_opts, nil),
+    do: with({:ok, pid} <- start_agent_process(s, agent_opts), do: {:ok, pid, nil})
 
-  defp start_resumed(n, agent_opts, sid) do
-    case GenAgent.start_agent(GenAgentServer.Agent, [{:resume, sid} | agent_opts]) do
+  defp start_resumed(s, n, agent_opts, sid) do
+    case start_agent_process(s, [{:resume, sid} | agent_opts]) do
       {:ok, pid} ->
         {:ok, pid, sid}
 
@@ -1065,7 +1071,7 @@ defmodule GenAgentServer.Manager do
               "(#{GenAgentServer.PublicError.describe(reason)}); starting a fresh session"
           )
 
-          with {:ok, pid} <- GenAgent.start_agent(GenAgentServer.Agent, agent_opts),
+          with {:ok, pid} <- start_agent_process(s, agent_opts),
                do: {:ok, pid, nil}
         else
           error
@@ -1074,6 +1080,32 @@ defmodule GenAgentServer.Manager do
       other ->
         other
     end
+  end
+
+  defp start_agent_process(%{agent_supervisor: nil}, agent_opts),
+    do: GenAgent.start_agent(GenAgentServer.Agent, agent_opts)
+
+  defp start_agent_process(s, agent_opts) do
+    spec =
+      GenAgent.child_spec(GenAgentServer.Agent, [
+        {:task_supervisor, s.agent_task_supervisor} | agent_opts
+      ])
+
+    DynamicSupervisor.start_child(s.agent_supervisor, spec)
+  end
+
+  defp stop_previous_agents(%{agent_supervisor: nil}), do: :ok
+
+  defp stop_previous_agents(%{agent_supervisor: sup}) do
+    for {_, pid, _, _} <- DynamicSupervisor.which_children(sup), is_pid(pid) do
+      names = Registry.keys(GenAgent.Registry, pid)
+      DynamicSupervisor.terminate_child(sup, pid)
+      # Registry unregistration follows the exit; wait for it so the name is
+      # free when boot launches the agent again.
+      Enum.each(names, &wait_unregistered(&1, pid))
+    end
+
+    :ok
   end
 
   defp resume_fallback?({:resume_unsupported, _backend}, _sid), do: true
@@ -1115,7 +1147,7 @@ defmodule GenAgentServer.Manager do
             launch: launch_ref
           ]
 
-      case start_resumed(n, agent_opts, spec["session_id"]) do
+      case start_resumed(s, n, agent_opts, spec["session_id"]) do
         {:ok, pid, started_with} ->
           mon = Process.monitor(pid)
           register_hooks(s, n, hooks?, spec, launch_ref, pid)
@@ -1150,7 +1182,7 @@ defmodule GenAgentServer.Manager do
       {pid, pids} ->
         {mon, _} = Enum.find(s.monitors, {nil, nil}, fn {_m, name} -> name == n end)
         if mon, do: Process.demonitor(mon, [:flush])
-        GenAgent.stop(n)
+        GenAgent.stop(n, s.agent_supervisor || GenAgent.AgentSupervisor)
         wait_unregistered(n, pid)
 
         %{

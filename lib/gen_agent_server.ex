@@ -101,8 +101,17 @@ defmodule GenAgentServer do
       {GenAgentServer.Usage, name: usage_server(name)},
       # Before the manager, which enables hooks agents in it as they launch.
       {GenAgentServer.Hooks, name: hooks_server(name)},
+      # The server's agents and their prompt tasks, before the manager that
+      # starts them: they stop with the server, so an in-VM restart finds the
+      # names free. The task supervisor comes first so agents stop before it.
+      {Task.Supervisor, name: Module.concat(name, AgentTasks)},
+      {DynamicSupervisor, name: Module.concat(name, Agents), strategy: :one_for_one},
       {GenAgentServer.Manager,
-       opts |> Keyword.put(:name, manager) |> Keyword.put(:hooks_server, hooks_server(name))},
+       opts
+       |> Keyword.put(:name, manager)
+       |> Keyword.put(:hooks_server, hooks_server(name))
+       |> Keyword.put(:agent_supervisor, Module.concat(name, Agents))
+       |> Keyword.put(:agent_task_supervisor, Module.concat(name, AgentTasks))},
       {GenAgentServer.JobStore.Writer, name: writer, store: store},
       {GenAgentServer.Jobs,
        Keyword.merge(

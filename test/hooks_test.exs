@@ -377,7 +377,7 @@ defmodule GenAgentServer.HooksTest do
       # A normal exit is not restarted: the agent is known but not running.
       pid = GenAgent.whereis("w")
       ref = Process.monitor(pid)
-      GenAgent.stop("w")
+      GenAgent.stop("w", GenAgentServer.Agents)
       assert_receive {:DOWN, ^ref, _, _, _}, 5_000
 
       assert {:error, {:message_agent_not_running, "w"}} =
@@ -431,7 +431,7 @@ defmodule GenAgentServer.HooksTest do
       :ok = :sys.suspend(manager)
 
       try do
-        GenAgent.stop("w")
+        GenAgent.stop("w", GenAgentServer.Agents)
         assert_receive {:DOWN, ^ref, _, _, _}, 5_000
 
         assert {:error, {:message_agent_not_running, "w"}} =
