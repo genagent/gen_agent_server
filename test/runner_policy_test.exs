@@ -220,8 +220,10 @@ defmodule GenAgentServer.RunnerPolicyTest do
 
     assert {false, %{"job" => seen}} = call(ctx.runner, "job_get", %{"job_id" => admin_job["id"]})
 
+    # Labels: the agent had runner_access when the job was submitted.
     assert Map.keys(seen) --
-             ~w(id label agent status submitted_at started_at finished_at usage cost_usd) == []
+             ~w(id label labels agent status submitted_at started_at finished_at usage cost_usd) ==
+             []
 
     refute Map.has_key?(seen, "prompt")
     refute Map.has_key?(seen, "result")

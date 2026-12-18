@@ -244,6 +244,25 @@ GenAgentServer.update_agent("rev", %{"labels" => %{"team" => nil, "tier" => "2"}
   match. A scoped principal's `agent_labels` selector never matches a run
   agent, so its labels cannot hand it to another principal.
 
+Jobs carry labels too:
+
+- Each job records `labels`: a snapshot of its agent's labels taken when the
+  job was submitted. It does not follow later label changes, and it stays
+  after the agent is gone, so a run agent's jobs keep their labels once the
+  agent is disposed. Job labels are saved with the job by a job store.
+- `job_list` (and `GenAgentServer.list_jobs/1`, in both views) takes a
+  `labels` filter with the same rules as `agent_list`: only jobs carrying
+  every given pair with exactly that value. An invalid filter is refused.
+- `job_get` and `job_list` return the labels; `job_changes` entries and
+  `subscribe_job_changes` messages carry them too. The `view: "summary"`
+  projection does not include them, but the filter works with it.
+- The filter only narrows the jobs the caller can already see. Runners and
+  scoped principals see a job's labels, and match them, only if its agent
+  had `runner_access` when the job was submitted; otherwise the labels are
+  left out of their responses.
+- Jobs recorded before job labels existed carry `labels: {}` and match only
+  an empty filter.
+
 ### Stores
 
 `GenAgentServer.Store.File` (JSON file, atomic writes, mode 0600) and
@@ -546,7 +565,8 @@ whether an admin or a runner created it (not part of any response). A runner
 gets full details (prompt preview, result, error, progress, session id) only
 for jobs a runner created. For admin-created jobs `job_get`, `job_wait`,
 `job_list` and `job_cancel` return metadata only: id, label, agent, status,
-timestamps and usage totals. Job errors a runner sees, including on its own
+timestamps, usage totals, and the job's labels when its agent had
+`runner_access` at submission. Job errors a runner sees, including on its own
 jobs, are server-defined codes only (`backend_error`, `timeout`, `watchdog`,
 `cancelled`, `not_permitted`, `invalid_options`, ...), never backend text. Only
 errors the server itself generated may name options, from the runner's request
@@ -722,7 +742,7 @@ page = GenAgentServer.job_changes(cursor: cursor, limit: 20)
 
 Over MCP, call `bin/gas job_changes` and pass the returned cursor back in
 `bin/gas job_changes '{"cursor":"…","limit":20}'`. Treat the cursor as opaque.
-Each change contains only a job ID and status. A job can appear several
+Each change contains only a job ID, status and the job's labels. A job can appear several
 times in order as it moves from queued to running to a terminal state.
 Advance to the returned cursor after processing each page. Drain pages
 while `has_more` is true, then pause before polling again. Reusing an old

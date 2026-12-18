@@ -650,11 +650,29 @@ defmodule GenAgentServer do
   end
 
   @doc """
-  List jobs, newest first. Filters: `:agent`, `:status`, `:limit` (50).
-  Option `view: :summary` returns compact entries (raises `ArgumentError` for
-  an unknown view).
+  List jobs, newest first. Filters: `:agent`, `:status`, `:labels`,
+  `:limit` (50). Option `view: :summary` returns compact entries (raises
+  `ArgumentError` for an unknown view).
+
+  `:labels` matches the job's `"labels"`: a snapshot of its agent's labels
+  taken when the job was submitted. Only jobs carrying every given pair with
+  exactly that value are returned; an empty filter matches all. An invalid
+  filter returns `{:error, {:invalid_labels, reason}}`. With `actor: :runner`
+  or a `:scope`, the filter only narrows the jobs the caller can already see,
+  and matches only jobs whose agent had `runner_access` when the job was
+  submitted.
   """
   def list_jobs(opts \\ []) do
+    filter = string_keys(opts[:labels] || %{})
+
+    with :ok <- GenAgentServer.Labels.validate(filter) do
+      do_list_jobs(Keyword.put(opts, :labels, filter))
+    end
+  end
+
+  defp do_list_jobs(opts) do
+    runner? = not is_nil(opts[:scope]) or opts[:actor] == :runner
+
     view =
       case job_view(opts) do
         {:ok, v} ->
@@ -671,6 +689,9 @@ defmodule GenAgentServer do
       :full ->
         GenAgentServer.Jobs.table(jobs(opts))
         |> :ets.tab2list()
+        |> Enum.filter(fn {_, job, priv} ->
+          job_labels_match?(job, priv, opts[:labels], runner?)
+        end)
         |> Enum.map(&elem(&1, 1))
         |> Enum.filter(&(is_nil(opts[:agent]) or &1["agent"] == opts[:agent]))
         |> Enum.filter(&(is_nil(opts[:status]) or &1["status"] == opts[:status]))
@@ -679,8 +700,18 @@ defmodule GenAgentServer do
     end
   end
 
+  defp job_labels_match?(_job, _priv, filter, _runner?) when map_size(filter) == 0, do: true
+
+  defp job_labels_match?(job, priv, filter, runner?) do
+    (not runner? or priv[:runner_labels] == true) and
+      GenAgentServer.Labels.matches?(job["labels"] || %{}, filter)
+  end
+
   @doc false
+  # `:labels` must already be validated (the MCP adapter does it).
   def list_job_summaries(opts, role) when role in [:admin, :runner] do
+    opts = Keyword.put(opts, :labels, string_keys(opts[:labels] || %{}))
+
     case opts[:scope] do
       %Scope{} = scope ->
         GenAgentServer.Jobs.table(jobs(opts))
