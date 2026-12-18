@@ -91,9 +91,8 @@ defmodule GenAgentServer.TwoClientTest do
 
     stop_supervised!(@listener)
     stop_supervised!(GenAgentServer)
-    # Core's agent supervisor outlives the GAS instance in this VM. Stop the
-    # old author too, as a full server process restart would.
-    assert :ok = GenAgent.stop(@author)
+    # The server's agents stop with it, so the restart finds the name free.
+    assert GenAgent.whereis(@author) == nil
 
     start_instance(server_opts, listener_opts)
     runner = connect(url, runner_token)

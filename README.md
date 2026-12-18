@@ -51,6 +51,30 @@ GenAgentServer.cancel(id)
 GenAgentServer.update_agent("rev", %{"options" => %{"model" => "opus"}})      # keeps the conversation
 ```
 
+### Agent processes and restarts
+
+Agents run under the server's own supervisor (`<name>.Agents`, with their
+prompt tasks under `<name>.AgentTasks`), not under GenAgent's global one. They
+stop when the server stops. Restarting a `GenAgentServer` inside the same VM
+relaunches the agents its store holds (seeds, and agents saved by a file
+store) from their saved sessions. If the server's manager crashes, or the
+`Usage` or `Hooks` process before it (the tree is `rest_for_one`), the new
+manager stops the old agents together and relaunches them the same way.
+
+Not relaunched: agents created at runtime with the default memory store, and
+`run` agents. Turns running at the stop end there; their jobs are recorded
+as `lost` with a job store, and are gone without one.
+
+`GenAgent.stop(name)` with GenAgent's default supervisor returns
+`{:error, :not_found}` for these agents. Use `GenAgentServer.stop_agent/2`,
+or name the supervisor: `GenAgent.stop(name, GenAgentServer.Agents)` (or
+`MyServer.Agents` for an instance started with `name: MyServer`). Stopped that
+way, the agent stays defined but not running until it is updated or the
+server restarts. A name already held by an agent this server does not own
+(one started with `GenAgent.start_agent/2`, or another `GenAgentServer`
+instance's agent) quarantines this server's agent of that name as
+`already_started`.
+
 ### Option layers
 
 ```
@@ -128,7 +152,8 @@ A directory can still change after the check.
 
 #### Resume
 
-Agents resume with `GenAgent.start_agent(..., resume: session_id)`. The
+Agents start under the server's supervisor with gen_agent's `resume:`
+option (`GenAgent.child_spec/2`). The
 session id is stored as soon as the backend reports it, mid-turn, so a
 watchdog kill, interrupt or restart continues the same conversation. Each
 launch of an agent has its own token, and a session report from an earlier
@@ -136,6 +161,10 @@ launch (after a reset, update, stop or recreate) is ignored. The latest
 report from a running agent is committed before an update or crash restart.
 
 What is and is not recovered:
+
+- After a crash of the server's manager, a session report the agent sent to
+  the old manager after its last commit is lost: the relaunch resumes the
+  last saved id (or starts fresh if none was saved).
 
 - A backend without `resume_session/2` (`{:resume_unsupported, _}`) starts
   fresh. The warning is logged and the cleared session id is saved.

@@ -1,4 +1,6 @@
 defmodule GenAgentServer.Manager do
+  # How long agents left by a previous manager get to stop before they are killed.
+  @previous_agents_shutdown_ms 5_000
   @moduledoc false
   # Owns personas and agents. Persists both through the configured store,
   # starts agents with their backend session resumed, monitors them, and
@@ -73,13 +75,23 @@ defmodule GenAgentServer.Manager do
       # that orders them against lookups.
       listener: nil,
       requests: %{},
-      seq: 0
+      seq: 0,
+      # The server's own agent supervisor and prompt-task supervisor, so
+      # agents stop with the server. Without them (a manager started on its
+      # own) agents go under GenAgent's global supervisor.
+      agent_supervisor: Keyword.get(opts, :agent_supervisor),
+      agent_task_supervisor: Keyword.get(opts, :agent_task_supervisor)
     }
 
     # Hooks outlives a manager crash (rest_for_one): forget the previous
     # manager's agents before any launch registers new ones, so no inbox
     # stays reachable for an agent this manager does not know.
     if state.hooks_server, do: GenAgentServer.Hooks.reset(state.hooks_server)
+
+    # The agent supervisor outlives a manager crash too (rest_for_one): stop
+    # the previous manager's agents, so boot relaunches them from their saved
+    # sessions instead of finding the names taken.
+    stop_previous_agents(state)
 
     {:ok, state, {:continue, {:boot, definitions}}}
   end
@@ -1045,15 +1057,11 @@ defmodule GenAgentServer.Manager do
   # The bundled CLI adapters accept any id at startup and only discover a
   # missing session on the first prompt; that failure surfaces as a job error
   # (the stored id is then cleared, see `{:session_missing, ...}`).
-  defp start_resumed(_n, agent_opts, nil),
-    do:
-      with(
-        {:ok, pid} <- GenAgent.start_agent(GenAgentServer.Agent, agent_opts),
-        do: {:ok, pid, nil}
-      )
+  defp start_resumed(s, _n, agent_opts, nil),
+    do: with({:ok, pid} <- start_agent_process(s, agent_opts), do: {:ok, pid, nil})
 
-  defp start_resumed(n, agent_opts, sid) do
-    case GenAgent.start_agent(GenAgentServer.Agent, [{:resume, sid} | agent_opts]) do
+  defp start_resumed(s, n, agent_opts, sid) do
+    case start_agent_process(s, [{:resume, sid} | agent_opts]) do
       {:ok, pid} ->
         {:ok, pid, sid}
 
@@ -1065,7 +1073,7 @@ defmodule GenAgentServer.Manager do
               "(#{GenAgentServer.PublicError.describe(reason)}); starting a fresh session"
           )
 
-          with {:ok, pid} <- GenAgent.start_agent(GenAgentServer.Agent, agent_opts),
+          with {:ok, pid} <- start_agent_process(s, agent_opts),
                do: {:ok, pid, nil}
         else
           error
@@ -1073,6 +1081,61 @@ defmodule GenAgentServer.Manager do
 
       other ->
         other
+    end
+  end
+
+  defp start_agent_process(%{agent_supervisor: nil}, agent_opts),
+    do: GenAgent.start_agent(GenAgentServer.Agent, agent_opts)
+
+  defp start_agent_process(s, agent_opts) do
+    spec =
+      GenAgent.child_spec(GenAgentServer.Agent, [
+        {:task_supervisor, s.agent_task_supervisor} | agent_opts
+      ])
+
+    DynamicSupervisor.start_child(s.agent_supervisor, spec)
+  end
+
+  defp stop_previous_agents(%{agent_supervisor: nil}), do: :ok
+
+  # All at once with one deadline, as a supervisor shutdown would, rather
+  # than one terminate_child after another: each agent may take up to its
+  # shutdown timeout. An exit signal from a process other than the parent
+  # does not stop a trapping agent, so each gets a `:sys.terminate/3` (which
+  # runs its cleanup) from a helper process; the supervisor drops each
+  # temporary child as it exits. Agents still running at the deadline are
+  # killed.
+  defp stop_previous_agents(%{agent_supervisor: sup}) do
+    pids = for {_, pid, _, _} <- DynamicSupervisor.which_children(sup), is_pid(pid), do: pid
+    mons = Map.new(pids, &{Process.monitor(&1), &1})
+
+    Enum.each(pids, fn pid ->
+      spawn(fn ->
+        try do
+          :sys.terminate(pid, :shutdown, :infinity)
+        catch
+          :exit, _ -> :ok
+        end
+      end)
+    end)
+
+    deadline = System.monotonic_time(:millisecond) + @previous_agents_shutdown_ms
+    await_down(mons, deadline)
+  end
+
+  defp await_down(mons, _deadline) when map_size(mons) == 0, do: :ok
+
+  defp await_down(mons, deadline) do
+    left = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {:DOWN, mon, :process, _pid, _} when is_map_key(mons, mon) ->
+        await_down(Map.delete(mons, mon), deadline)
+    after
+      left ->
+        Enum.each(mons, fn {_, pid} -> Process.exit(pid, :kill) end)
+        for {mon, _} <- mons, do: receive(do: ({:DOWN, ^mon, _, _, _} -> :ok))
+        :ok
     end
   end
 
@@ -1115,7 +1178,7 @@ defmodule GenAgentServer.Manager do
             launch: launch_ref
           ]
 
-      case start_resumed(n, agent_opts, spec["session_id"]) do
+      case start_resumed(s, n, agent_opts, spec["session_id"]) do
         {:ok, pid, started_with} ->
           mon = Process.monitor(pid)
           register_hooks(s, n, hooks?, spec, launch_ref, pid)
@@ -1150,7 +1213,7 @@ defmodule GenAgentServer.Manager do
       {pid, pids} ->
         {mon, _} = Enum.find(s.monitors, {nil, nil}, fn {_m, name} -> name == n end)
         if mon, do: Process.demonitor(mon, [:flush])
-        GenAgent.stop(n)
+        GenAgent.stop(n, s.agent_supervisor || GenAgent.AgentSupervisor)
         wait_unregistered(n, pid)
 
         %{
