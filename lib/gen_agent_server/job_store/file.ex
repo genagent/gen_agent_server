@@ -100,28 +100,24 @@ defmodule GenAgentServer.JobStore.File do
       result =
         with :ok <- File.chmod(path, 0o600),
              {:ok, offset} <- :file.position(io, :eof) do
-          case :file.write(io, line) do
-            :ok when sync? ->
-              # A failed sync reports failure; roll the line back with it.
-              with {:error, _} = error <- :file.datasync(io) do
-                # Rollback on each failure path of one append.
-                # credo:disable-for-next-line Credo.Check.Refactor.Nesting
-                with {:ok, _} <- :file.position(io, offset), do: :file.truncate(io)
-                error
-              end
-
-            :ok ->
-              :ok
-
-            error ->
-              with {:ok, _} <- :file.position(io, offset), do: :file.truncate(io)
-              error
-          end
+          io |> :file.write(line) |> after_write(io, offset, sync?)
         end
 
       close = :file.close(io)
       if result == :ok, do: close, else: result
     end
+  end
+
+  # A failed sync reports failure; roll the line back with it.
+  defp after_write(:ok, io, offset, true),
+    do: with({:error, _} = e <- :file.datasync(io), do: rollback(io, offset, e))
+
+  defp after_write(:ok, _io, _offset, false), do: :ok
+  defp after_write(error, io, offset, _sync?), do: rollback(io, offset, error)
+
+  defp rollback(io, offset, error) do
+    with {:ok, _} <- :file.position(io, offset), do: :file.truncate(io)
+    error
   end
 
   defp rewrite(path, records) do

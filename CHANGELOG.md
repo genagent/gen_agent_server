@@ -11,11 +11,6 @@ replaces it with the agent runner described in the README. Nothing is
 carried over: the old code is on the `archive/ensemble-server` branch and
 the `ensemble-server-final` tag.
 
-### Development
-
-- credo (`mix credo --strict`) and Dialyzer (`mix dialyzer`) run clean;
-  `.credo.exs` is committed. (#207)
-
 ### Breaking changes
 
 - `GenAgent.stop(name)` with GenAgent's default supervisor no longer stops
@@ -92,3 +87,8 @@ the `ensemble-server-final` tag.
 ### Tasks (experimental)
 
 - Durable task records with MCP tools and events, behind `--task-state`.
+
+### Development
+
+- credo (`mix credo --strict`) and Dialyzer (`mix dialyzer`) run clean;
+  `.credo.exs` is committed. (#207)

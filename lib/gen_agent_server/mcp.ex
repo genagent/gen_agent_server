@@ -1356,7 +1356,7 @@ if Code.ensure_loaded?(Snodo.Server) do
     tokens (the runner token would be admin), and a port that is not fixed
     (Host cannot be pinned to an ephemeral port).
     """
-    # One clause per option of the tool.
+    # One check per listener option.
     # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
     def validate!(opts) do
       token = opts[:token]

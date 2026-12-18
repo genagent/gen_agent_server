@@ -323,18 +323,15 @@ defmodule GenAgentServer.Hooks do
 
   def handle_call({:event, n, event, generation, role}, _f, s) do
     case reachable(s, n, role) do
-      {:ok, entry} when generation == entry.generation ->
-        if running?(entry) do
+      {:ok, entry} ->
+        if generation == entry.generation and running?(entry) do
           {output, entry} = record(entry, event)
           {:reply, {:ok, output}, Map.put(s, n, entry)}
         else
+          # A callback from a superseded launch, or one arriving while the
+          # agent is not running, must not consume the current inbox.
           {:reply, {:ok, nil}, s}
         end
-
-      # A callback from a superseded launch, or one arriving while the
-      # agent is not running, must not consume the current inbox.
-      {:ok, _entry} ->
-        {:reply, {:ok, nil}, s}
 
       e ->
         {:reply, e, s}

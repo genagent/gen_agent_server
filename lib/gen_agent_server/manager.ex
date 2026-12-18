@@ -258,7 +258,7 @@ defmodule GenAgentServer.Manager do
         spec = Map.put(spec, "labels", labels)
         s = store_spec(s, n, spec)
         reply = {:ok, describe(s, n, spec)}
-        reply = if Map.has_key?(s.agents, n), do: save(s, reply), else: reply
+        reply = save_if_kept(s, n, reply)
         # Jobs holds the labels in its target, for scopes that select by them.
         {:reply, reply, notify(s, n)}
       else
@@ -350,9 +350,7 @@ defmodule GenAgentServer.Manager do
               s = %{s | revisions: Map.update(s.revisions, n, 1, &(&1 + 1))}
               s = store_spec(s, n, new)
               reply = {:ok, describe(s, n, new)}
-              # Launch result handling inside the update flow.
-              # credo:disable-for-next-line Credo.Check.Refactor.Nesting
-              reply = if Map.has_key?(s.agents, n), do: save(s, reply), else: reply
+              reply = save_if_kept(s, n, reply)
               {:reply, reply, notify(s, n)}
 
             {:error, _} = e ->
@@ -1492,6 +1490,10 @@ defmodule GenAgentServer.Manager do
   defp object(m) when is_map(m), do: :ok
   defp object(_), do: {:error, :options_must_be_an_object}
   defp random_id(bytes), do: :crypto.strong_rand_bytes(bytes) |> Base.encode16(case: :lower)
+
+  # Saves only for an agent that is kept (not a throwaway run agent).
+  defp save_if_kept(s, n, reply),
+    do: if(Map.has_key?(s.agents, n), do: save(s, reply), else: reply)
 
   defp save(s, reply) do
     case save(s) do

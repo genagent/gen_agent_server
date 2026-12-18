@@ -14,7 +14,7 @@ defmodule GenAgentServer.MixProject do
       deps: deps(),
       dialyzer: [
         plt_file: {:no_warn, "_build/dev/dialyxir_#{System.otp_release()}.plt"},
-        plt_add_apps: [:mix, :ex_unit]
+        plt_add_apps: [:mix]
       ],
       description:
         "A general agent runner on GenAgent: personas, persistent agents, jobs, and an optional MCP interface.",
