@@ -65,6 +65,12 @@ defmodule GenAgentServer do
     * `:max_delegation_depth`, `:max_delegation_children` (unlimited) — limits
       for jobs created with `:parent_job`: how many links deep a delegation
       chain may go, and how many jobs one job may delegate.
+    * `:runner_job_visibility` (`:reachable`) — which jobs the plain runner
+      role sees. `:reachable`: jobs that ran on the current launch of an agent
+      with `runner_access`, plus the runner's own `run` jobs (after their
+      agent is gone). `:all`: every job except those of task agents it cannot
+      reach (the behaviour before this option). Scoped principals follow
+      their scope either way.
     * `:hooks` — experimental provider hooks for agents with the server
       option `"hooks" => true` (Claude only): `url:` this server's MCP URL and
       `token_file:` the runner token file the hook authenticates with (both
@@ -96,6 +102,16 @@ defmodule GenAgentServer do
   @impl true
   def init(opts) do
     name = Keyword.fetch!(opts, :name)
+
+    case Keyword.get(opts, :runner_job_visibility, :reachable) do
+      v when v in [:reachable, :all] ->
+        :persistent_term.put({__MODULE__, name, :runner_job_visibility}, v)
+
+      other ->
+        raise ArgumentError,
+              "invalid :runner_job_visibility #{inspect(other)} (expected :reachable or :all)"
+    end
+
     manager = manager(name)
     {module, _} = store = Keyword.get(opts, :job_store, {GenAgentServer.JobStore.Memory, []})
     writer = if module != GenAgentServer.JobStore.Memory, do: Module.concat(name, JobStore.Writer)
@@ -128,6 +144,7 @@ defmodule GenAgentServer do
            :max_delegation_depth,
            :max_delegation_children,
            :job_store_timeout_ms,
+           :runner_job_visibility,
            :max_concurrent,
            :max_concurrent_per_backend
          ]),
@@ -288,15 +305,24 @@ defmodule GenAgentServer do
     end
   end
 
-  @doc false
-  # A job of a task agent exists for runners only while they can reach the
-  # agent it ran on, like the task itself. A job that cannot be read (evicted
-  # since it was listed) is hidden.
+  @doc """
+  Whether the plain runner role may not see job `job_id`, under the server's
+  `:runner_job_visibility` (see Options). True for an unknown job. The MCP
+  adapter applies this to runner reads; a host that serves runners from
+  in-VM reads can use it the same way. Scoped principals use
+  `job_visible_to_scope?/3` instead.
+  """
   def job_hidden_from_runners?(job_id, opts \\ []),
     do: reject_hidden([%{"id" => job_id}], opts) == []
 
+  # Jobs the plain runner role sees. Always: a task agent's job only while
+  # the runner reaches that launch of the agent, like the task itself. With
+  # :reachable (default), likewise every job, except the runner's own `run`
+  # jobs, which stay visible after their agent is disposed. A job that
+  # cannot be read (evicted since it was listed) is hidden.
   defp reject_hidden(list, opts) do
     table = GenAgentServer.Jobs.table(jobs(opts))
+    all? = runner_job_visibility(opts) == :all
 
     # Selected, not looked up: a row can be large and these reads are polled.
     launches =
@@ -306,30 +332,53 @@ defmodule GenAgentServer do
           into: %{},
           do: {id, launch}
 
+    needs_reach? = fn
+      {:own, _, _} -> false
+      {:task, _, _} -> true
+      {:other, _, _} -> not all?
+    end
+
+    # A caller listing many jobs can pass the reach it fetched once.
     reachable =
-      if Enum.any?(launches, &match?({_, {true, _, _}}, &1)),
-        do: reachable_incarnations(opts),
-        else: %{}
+      cond do
+        is_map(opts[:runner_reach]) -> opts[:runner_reach]
+        Enum.any?(launches, fn {_, l} -> needs_reach?.(l) end) -> reachable_incarnations(opts)
+        true -> %{}
+      end
 
     Enum.filter(list, fn %{"id" => id} ->
       case launches[id] do
-        {false, _, _} -> true
-        {true, agent, inc} -> is_binary(inc) and reachable[agent] == inc
         nil -> false
+        {:own, _, _} -> true
+        {:other, _, _} when all? -> true
+        {_, agent, inc} -> is_binary(inc) and reachable[agent] == inc
       end
     end)
   end
 
-  # Whether a task owns the job's agent, and the agent launch it ran on.
-  # The first matching clause wins: a task job without an incarnation still
-  # reads as a task job.
+  defp runner_job_visibility(opts),
+    do: :persistent_term.get({__MODULE__, instance(opts), :runner_job_visibility}, :reachable)
+
+  @doc false
+  # The plain runner's reach (agent name to launch), fetched once for a
+  # request that checks many jobs: pass it back as `runner_reach:`.
+  def runner_reach(opts \\ []), do: reachable_incarnations(opts)
+
+  # The kind of job and the agent launch it ran on. The first matching clause
+  # wins: a task job without an incarnation still reads as a task job. Own:
+  # created by the plain runner token (no principal), like a scoped
+  # principal's own jobs, visible whatever became of the agent.
   defp launch(id) do
-    head = {id, %{"agent" => :"$1"}, %{task: true, incarnation: :"$2"}}
+    task = {id, %{"agent" => :"$1"}, %{task: true, incarnation: :"$2"}}
+    own = {id, :_, %{created_by: :runner, principal: nil}}
+    other = {id, %{"agent" => :"$1"}, %{incarnation: :"$2"}}
 
     [
-      {head, [], [{{true, :"$1", :"$2"}}]},
-      {{id, :_, %{task: true}}, [], [{{true, nil, nil}}]},
-      {{id, :_, :_}, [], [{{false, nil, nil}}]}
+      {task, [], [{{:task, :"$1", :"$2"}}]},
+      {{id, :_, %{task: true}}, [], [{{:task, nil, nil}}]},
+      {own, [], [{{:own, nil, nil}}]},
+      {other, [], [{{:other, :"$1", :"$2"}}]},
+      {{id, :_, :_}, [], [{{:other, nil, nil}}]}
     ]
   end
 

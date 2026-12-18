@@ -629,8 +629,20 @@ if Code.ensure_loaded?(Snodo.Server) do
                 GenAgentServer.list_job_summaries(opts, GenAgentServer.MCP.Helpers.actor(ctx))
 
               :full ->
+                # The plain runner's reach, fetched once for every lineage link.
+                ctx =
+                  if GenAgentServer.MCP.Helpers.actor(ctx) == :runner and is_nil(opts[:scope]),
+                    do:
+                      Map.put(
+                        ctx,
+                        :runner_reach,
+                        GenAgentServer.runner_reach(server: opts[:server])
+                      ),
+                    else: ctx
+
                 opts
                 |> Keyword.put(:actor, GenAgentServer.MCP.Helpers.actor(ctx))
+                |> Keyword.put(:runner_reach, Map.get(ctx, :runner_reach))
                 |> GenAgentServer.list_jobs()
                 |> Enum.map(&GenAgentServer.MCP.Helpers.list_entry(&1, ctx))
             end
@@ -1228,8 +1240,14 @@ if Code.ensure_loaded?(Snodo.Server) do
           id when is_binary(id) ->
             hidden? =
               case scope(ctx) do
-                nil -> GenAgentServer.job_hidden_from_runners?(id, server: instance())
-                scope -> not GenAgentServer.job_visible_to_scope?(id, scope, server: instance())
+                nil ->
+                  GenAgentServer.job_hidden_from_runners?(id,
+                    server: instance(),
+                    runner_reach: Map.get(ctx, :runner_reach)
+                  )
+
+                scope ->
+                  not GenAgentServer.job_visible_to_scope?(id, scope, server: instance())
               end
 
             if hidden?,

@@ -68,6 +68,7 @@ defmodule GenAgentServer.Jobs do
       max_depth: limit!(opts, :max_delegation_depth),
       max_children: limit!(opts, :max_delegation_children),
       store_timeout: store_timeout!(opts),
+      runner_job_visibility: Keyword.get(opts, :runner_job_visibility, :reachable),
       targets: %{},
       target_mons: %{},
       # name => {seq, removed_at_ms} for removed agents, so a late push for a
@@ -395,14 +396,7 @@ defmodule GenAgentServer.Jobs do
   def handle_call({:cancel, id, :runner}, from, s) do
     case row(s, id) do
       [{_, %{"agent" => agent, "status" => st}, priv}] ->
-        # A live agent the runner cannot reach hides its jobs, finished or not.
-        # An agent that is gone (a finished run) has nothing left to protect,
-        # but a task's jobs are only as visible as the task.
-        reachable? =
-          case s.targets[agent] do
-            nil -> st in @terminal and not priv.task
-            target -> target.runner_access == true and same_task_agent?(priv, target)
-          end
+        reachable? = runner_reaches?(s.runner_job_visibility, s.targets[agent], st, priv)
 
         if reachable?,
           do: handle_call({:cancel, id}, from, s),
@@ -913,6 +907,31 @@ defmodule GenAgentServer.Jobs do
       _ -> :ets.lookup(s.table, id)
     end
   end
+
+  # Whether the plain runner may act on a job. Under :reachable (default), as
+  # GenAgentServer.job_hidden_from_runners?/2: the runner token's own jobs,
+  # or a job on the current launch of an agent it reaches now. Under :all, a
+  # live agent the runner cannot reach hides its jobs, finished or not; an
+  # agent that is gone (a finished run) has nothing left to protect, but a
+  # task's jobs are only as visible as the task.
+  defp runner_reaches?(:reachable, target, _st, priv) do
+    cond do
+      priv[:created_by] == :runner and is_nil(priv[:principal]) and not priv.task ->
+        true
+
+      is_nil(target) ->
+        false
+
+      true ->
+        target.runner_access == true and is_binary(priv.incarnation) and
+          priv.incarnation == target.incarnation
+    end
+  end
+
+  defp runner_reaches?(:all, nil, st, priv), do: st in @terminal and not priv.task
+
+  defp runner_reaches?(:all, target, _st, priv),
+    do: target.runner_access == true and same_task_agent?(priv, target)
 
   defp add_canceller(s, id, from),
     do: %{s | cancelling: Map.update(s.cancelling, id, [from], &[from | &1])}

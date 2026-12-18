@@ -116,6 +116,33 @@ dispatch: a runner-created job that is queued when access is revoked, or when
 the agent is replaced by an update, fails with the code `not_permitted` and
 never runs on the new definition.
 
+Which jobs a runner sees follows the same reach. By default
+(`runner_job_visibility: :reachable`), `job_list`, `job_get`, `job_wait` and
+`job_cancel` show the plain runner token:
+
+- its own jobs (submitted or `run` with the runner token, not a scoped
+  principal's), whatever became of their agent, as a scoped principal
+  always sees its own;
+- other jobs only if they ran on the same agent definition the runner can
+  reach now. A definition keeps its identity across updates and crash
+  restarts; it changes when the agent is deleted and created again under
+  the same name, and, with the default in-memory agent store, when the
+  server restarts (seeded agents get a new identity). Use a durable agent
+  store (`--state`, or `store:`) to keep runner-visible history across
+  restarts.
+
+Jobs of agents closed to runners, of an agent since closed, or of an
+earlier agent under the same name read as unknown. Pass
+`runner_job_visibility: :all` to `start_link/1`, or
+`"runner_job_visibility": "all"` in the `serve` config file, for the
+earlier behaviour: every job except those of task agents the runner cannot
+reach, admin jobs as metadata. Scoped principals follow their scope either
+way. `usage` is not filtered by this rule: a runner's usage totals still
+list closed and deleted agents. `GenAgentServer.job_hidden_from_runners?/2`
+applies the rule for a host that serves runners from in-VM reads;
+`get_job/2` and `await/3` do not apply it themselves (`list_jobs/1` does
+with `actor: :runner`).
+
 `run` as a runner:
 
 - must name an existing `persona`; the persona's resolved backend is the one
@@ -202,7 +229,7 @@ are redacted, errors carry no backend text). The scope then narrows it:
 | Agents it reaches | every agent with `runner_access: true`, and every runner's `run` agents | agents with `runner_access: true` that are named in `agents` or carry every label in `agent_labels` (labels never match a `run` agent), plus its own `run` agents |
 | `run` personas | any existing persona | only those in `personas` (none listed: no `run`) |
 | `persona_list` / `persona_get` | all, redacted | only its personas, redacted |
-| Jobs it sees | all, metadata only unless runner-created; a task's jobs only while it reaches the agent | its own, its session agent's, and jobs on agent launches it reaches now; nothing else |
+| Jobs it sees | its own, and jobs on agent definitions it reaches now (metadata only unless runner-created); with `runner_job_visibility: :all`, all, as before | its own, its session agent's, and jobs on agent launches it reaches now; nothing else |
 | Full job details | jobs created with the runner token (not a principal's) | only the jobs it created |
 | `submit`, `agent_notify` | reachable agents | agents in scope |
 | `job_cancel` | jobs of reachable agents | its own jobs, and jobs it can read on agents in scope |

@@ -5,6 +5,11 @@ defmodule GenAgentServer.JobScanTest do
   alias GenAgentServer.MCP.Tools.JobList
 
   setup do
+    # These rows have no agents behind them; they test the projections, so
+    # runners see every job, as with `runner_job_visibility: :all`.
+    key = {GenAgentServer, GenAgentServer, :runner_job_visibility}
+    :persistent_term.put(key, :all)
+    on_exit(fn -> :persistent_term.erase(key) end)
     table = GenAgentServer.Jobs.table(GenAgentServer.Jobs)
     :ets.new(table, [:named_table, :set, :protected])
     %{table: table}
