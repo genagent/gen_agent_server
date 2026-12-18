@@ -67,6 +67,7 @@ defmodule GenAgentServer.Jobs do
       # created with one job as their parent_job.
       max_depth: limit!(opts, :max_delegation_depth),
       max_children: limit!(opts, :max_delegation_children),
+      store_timeout: store_timeout!(opts),
       targets: %{},
       target_mons: %{},
       # name => {seq, removed_at_ms} for removed agents, so a late push for a
@@ -81,7 +82,13 @@ defmodule GenAgentServer.Jobs do
       changes: JobChanges.new(),
       # Our monitor ref => {pid, subscription ref} for job change subscribers.
       subscribers: %{},
-      waiters: %{}
+      waiters: %{},
+      # Submits whose acceptance write is out: id => %{from, job, priv,
+      # lineage, timer}. Not in the table until the write is acknowledged.
+      accepting: %{},
+      # Settled jobs whose outcome write is out: id => deadline timer. Their
+      # waiters and cancellers hear of the outcome once it is written.
+      settling: %{}
     }
 
     case Writer.load(state.writer) do
@@ -172,7 +179,7 @@ defmodule GenAgentServer.Jobs do
   # For an agent we have no target for, the caller looks it up in the manager
   # and resubmits with it (meta.target); it is applied only if newer than
   # what we know.
-  def handle_call({:submit, agent, prompt, meta}, _from, s) do
+  def handle_call({:submit, agent, prompt, meta}, from, s) do
     looked_up = meta[:target]
     s = if looked_up, do: apply_target(s, agent, looked_up), else: s
     target = s.targets[agent]
@@ -197,7 +204,7 @@ defmodule GenAgentServer.Jobs do
       match?(%Scope{}, meta[:scope]) and not Scope.reaches?(meta[:scope], agent, target) ->
         {:reply, {:error, {:unknown_agent, agent}}, s}
 
-      length(s.pending) >= s.max_pending ->
+      length(s.pending) + map_size(s.accepting) >= s.max_pending ->
         {:reply, {:error, {:queue_full, s.max_pending}}, s}
 
       match?({:error, _}, checked) ->
@@ -205,6 +212,9 @@ defmodule GenAgentServer.Jobs do
 
       true ->
         {:ok, lineage} = checked
+        # Reserved now, so concurrent submits cannot overrun the limit;
+        # released if the acceptance write is refused.
+        s = count_child(s, lineage)
         id = "job_" <> (:crypto.strong_rand_bytes(6) |> Base.encode16(case: :lower))
 
         job = %{
@@ -265,24 +275,21 @@ defmodule GenAgentServer.Jobs do
           cost_usd: nil
         }
 
-        # Acceptance is an acknowledged write: a job the caller was told about
-        # is on disk first. Dispatch can fail immediately during shutdown,
-        # when we deliberately skip saving the failure, so this comes first.
-        case Writer.put_sync(s.writer, job, priv) do
-          :ok ->
-            s = count_child(s, lineage)
-            :ets.insert(s.table, {id, job, priv})
-            emit(:submitted, job, %{system_time: System.system_time()})
-            s = record_change(s, id, "queued")
-            s = dispatch_pending(%{s | pending: s.pending ++ [id]})
-            {:reply, {:ok, id}, s}
-
-          {:error, _} ->
-            # A timed-out write may still land, or a failed sync left the
-            # line: delete it, queued behind it, so no refused job is
-            # recovered as lost.
-            Writer.forget(s.writer, id)
-            {:reply, {:error, :job_store_unavailable}, s}
+        # Acceptance is an acknowledged write: a job the caller is told about
+        # is on disk first. The write is handed to the writer and this process
+        # moves on; the reply comes with the acknowledgement, or a refusal at
+        # the caller's deadline. Dispatch can fail immediately during
+        # shutdown, when we deliberately skip saving the failure, so the
+        # acceptance write always comes first.
+        if s.writer do
+          Writer.put_ack(s.writer, job, priv, self(), {:accept, id})
+          now = System.monotonic_time(:millisecond)
+          wait = max((meta[:sent_at] || now) + s.store_timeout - now, 0)
+          timer = Process.send_after(self(), {:accept_deadline, id}, wait)
+          entry = %{from: from, job: job, priv: priv, lineage: lineage, timer: timer}
+          {:noreply, %{s | accepting: Map.put(s.accepting, id, entry)}}
+        else
+          {:reply, {:ok, id}, accept(s, id, job, priv)}
         end
     end
   end
@@ -337,6 +344,7 @@ defmodule GenAgentServer.Jobs do
       nil ->
         {:reply, {:error, {:unknown_job, id}}, s}
 
+      # Settled, but its outcome is not written yet: wait for the write.
       %{"status" => st} = job when st in @terminal ->
         {:reply, {:ok, job}, s}
 
@@ -396,6 +404,10 @@ defmodule GenAgentServer.Jobs do
     end
   end
 
+  # Settled, its outcome write still out: hear of it once written.
+  def handle_call({:cancel, id}, from, s) when is_map_key(s.settling, id),
+    do: {:noreply, add_canceller(s, id, from)}
+
   def handle_call({:cancel, id}, from, s) do
     case :ets.lookup(s.table, id) do
       [] ->
@@ -409,7 +421,9 @@ defmodule GenAgentServer.Jobs do
         s =
           complete(%{s | pending: List.delete(s.pending, id)}, id, "cancelled", nil, :cancelled)
 
-        {:reply, {:ok, lookup(s, id)}, s}
+        if is_map_key(s.settling, id),
+          do: {:noreply, add_canceller(s, id, from)},
+          else: {:reply, {:ok, lookup(s, id)}, s}
 
       [{_, _job, %{ref: ref, pid: pid}}] ->
         # A request still queued inside the agent is removed; the in-flight one
@@ -528,9 +542,48 @@ defmodule GenAgentServer.Jobs do
       end
 
     reply = if job, do: {:ok, job}, else: {:error, {:unknown_job, id}}
-    Enum.each(froms, &GenServer.reply(&1, reply))
-    {:noreply, %{s | cancelling: cancelling}}
+
+    # A cancel that settled the job hears of it once the outcome is written.
+    if is_map_key(s.settling, id) do
+      {:noreply, Enum.reduce(froms, %{s | cancelling: cancelling}, &add_canceller(&2, id, &1))}
+    else
+      Enum.each(froms, &GenServer.reply(&1, reply))
+      {:noreply, %{s | cancelling: cancelling}}
+    end
   end
+
+  def handle_info({:job_store_ack, {:accept, id}, result}, s) do
+    case Map.pop(s.accepting, id) do
+      # Refused at its deadline: the forget queued then deletes the record.
+      {nil, _} ->
+        {:noreply, s}
+
+      {entry, accepting} ->
+        Process.cancel_timer(entry.timer)
+        s = %{s | accepting: accepting}
+
+        case result do
+          :ok ->
+            # Into the table first: the caller reads it without asking us.
+            s = accept(s, id, entry.job, entry.priv)
+            GenServer.reply(entry.from, {:ok, id})
+            {:noreply, s}
+
+          :error ->
+            {:noreply, refuse(s, id, entry)}
+        end
+    end
+  end
+
+  def handle_info({:accept_deadline, id}, s) do
+    case Map.pop(s.accepting, id) do
+      {nil, _} -> {:noreply, s}
+      {entry, accepting} -> {:noreply, refuse(%{s | accepting: accepting}, id, entry)}
+    end
+  end
+
+  def handle_info({:job_store_ack, {:settle, id}, _result}, s), do: {:noreply, announce(s, id)}
+  def handle_info({:settle_deadline, id}, s), do: {:noreply, announce(s, id)}
 
   # After a Jobs restart the snapshot can hold run agents whose jobs died with
   # the old table. A run being set up right now has no job yet either, so
@@ -748,28 +801,34 @@ defmodule GenAgentServer.Jobs do
     end
   end
 
+  # An acknowledged acceptance: the job enters the table and the queue.
+  defp accept(s, id, job, priv) do
+    :ets.insert(s.table, {id, job, priv})
+    emit(:submitted, job, %{system_time: System.system_time()})
+    s = record_change(s, id, "queued")
+    dispatch_pending(%{s | pending: s.pending ++ [id]})
+  end
+
+  # A refused acceptance: the caller hears job_store_unavailable, the
+  # delegation slot is released, and the record is deleted behind its write
+  # (which may still land), so the job never runs or comes back as lost.
+  defp refuse(s, id, entry) do
+    Writer.forget(s.writer, id)
+    GenServer.reply(entry.from, {:error, :job_store_unavailable})
+    uncount_child(s, entry.lineage)
+  end
+
   # Terminal bookkeeping shared by dispatched and never-dispatched jobs.
   # Callers run dispatch_pending/1 afterwards when a slot may have freed.
+  # The slot frees now; the outcome is announced (feed, tasks, waiters,
+  # cancellers) once its write is acknowledged.
   defp complete(s, id, status, result, error) do
-    job = finish(s, id, status, result, error)
-    s = record_change(s, id, status)
-    [{_, _, priv}] = :ets.lookup(s.table, id)
+    {job, priv, written?} = finish(s, id, status, result, error)
 
     if s.writer && priv.ref && !priv.target_ephemeral,
       do: GenServer.cast(s.manager, {:settled, self(), id})
 
     if priv.mon, do: Process.demonitor(priv.mon, [:flush])
-    # Before the waiters, so a caller that saw the job end finds its task moved.
-    notify_tasks(s, job, priv)
-    {waiters, rest} = Map.pop(s.waiters, id, [])
-
-    Enum.each(waiters, fn {from, timer} ->
-      Process.cancel_timer(timer)
-      GenServer.reply(from, {:ok, job})
-    end)
-
-    {cancellers, cancelling} = Map.pop(s.cancelling, id, [])
-    Enum.each(cancellers, &GenServer.reply(&1, {:ok, job}))
 
     if job["ephemeral"] do
       inc = priv.incarnation
@@ -778,15 +837,62 @@ defmodule GenAgentServer.Jobs do
 
     busy = if Map.has_key?(s.inflight, id), do: MapSet.delete(s.busy, job["agent"]), else: s.busy
 
-    %{
+    s = %{
       s
-      | waiters: rest,
-        cancelling: cancelling,
-        monitors: Map.delete(s.monitors, priv.mon),
+      | monitors: Map.delete(s.monitors, priv.mon),
         inflight: Map.delete(s.inflight, id),
         busy: busy
     }
+
+    if written? do
+      # Announced anyway at the deadline: the outcome stands, and a failed
+      # write shows in the store health.
+      timer = Process.send_after(self(), {:settle_deadline, id}, s.store_timeout)
+      %{s | settling: Map.put(s.settling, id, {timer, job, priv})}
+    else
+      announce(s, id)
+    end
   end
+
+  # Tell everyone the job ended: the change feed, tasks, waiters, cancellers.
+  # Settlements are written in order, so they are announced in order too.
+  defp announce(s, id) do
+    case Map.pop(s.settling, id) do
+      {{timer, job, priv}, settling} ->
+        Process.cancel_timer(timer)
+        :ets.insert(s.table, {id, job, priv})
+        announce_now(%{s | settling: settling}, id)
+
+      {nil, _} ->
+        announce_now(s, id)
+    end
+  end
+
+  defp announce_now(s, id) do
+    case :ets.lookup(s.table, id) do
+      [{_, job, priv}] ->
+        s = record_change(s, id, job["status"])
+        # Before the waiters, so a caller that saw the job end finds its task moved.
+        notify_tasks(s, job, priv)
+        {waiters, rest} = Map.pop(s.waiters, id, [])
+
+        Enum.each(waiters, fn {from, timer} ->
+          Process.cancel_timer(timer)
+          GenServer.reply(from, {:ok, job})
+        end)
+
+        {cancellers, cancelling} = Map.pop(s.cancelling, id, [])
+        Enum.each(cancellers, &GenServer.reply(&1, {:ok, job}))
+        %{s | waiters: rest, cancelling: cancelling}
+
+      # Evicted before its write came back: nothing left to announce.
+      [] ->
+        s
+    end
+  end
+
+  defp add_canceller(s, id, from),
+    do: %{s | cancelling: Map.update(s.cancelling, id, [from], &[from | &1])}
 
   # The outcome travels with the notification: the job may be evicted before
   # the task process reads it. Like the job store, not told about the failures
@@ -891,6 +997,32 @@ defmodule GenAgentServer.Jobs do
       _ ->
         true
     end
+  end
+
+  # Well inside the facade's 15 s call into Jobs, so a refusal arrives as
+  # job_store_unavailable rather than an exit.
+  defp store_timeout!(opts) do
+    case Keyword.get(opts, :job_store_timeout_ms, 10_000) do
+      ms when is_integer(ms) and ms > 0 and ms <= 14_000 ->
+        ms
+
+      other ->
+        raise ArgumentError, "job_store_timeout_ms must be 1..14000, got: #{inspect(other)}"
+    end
+  end
+
+  defp uncount_child(s, %{parent_job: nil}), do: s
+
+  defp uncount_child(s, %{parent_job: parent}) do
+    case :ets.lookup(s.table, parent) do
+      [{_, job, priv}] ->
+        :ets.insert(s.table, {parent, job, Map.update(priv, :children, 0, &max(&1 - 1, 0))})
+
+      [] ->
+        :ok
+    end
+
+    s
   end
 
   defp count_child(s, %{parent_job: nil}), do: s
@@ -1076,16 +1208,22 @@ defmodule GenAgentServer.Jobs do
     priv = Map.put(%{priv | prompt: nil}, :error_code, error_code(status, error))
     # VM shutdown can stop agents before Jobs, producing synthetic failures
     # for both active and pending work. Leave those records unsettled.
-    # Settlement is an acknowledged write, before any waiter hears of it. A
-    # failed write is reported by the store health; the outcome stands.
-    unless s.writer && status != "completed" && s.vm_stopping?.() do
-      _ = Writer.put_sync(s.writer, job, priv)
+    # Settlement is an acknowledged write, handed to the writer; complete/5
+    # announces the outcome once it is written. A failed write is reported by
+    # the store health; the outcome stands.
+    skip? = not is_nil(s.writer) and status != "completed" and s.vm_stopping?.()
+    written? = not skip? and not is_nil(s.writer)
+
+    unless skip? do
+      if written?, do: Writer.put_ack(s.writer, job, priv, self(), {:settle, id})
       :ok = Usage.record(s.usage, job, if(priv.task, do: priv.incarnation))
     end
 
-    :ets.insert(s.table, {id, job, priv})
+    # A written outcome enters the table when its write is acknowledged
+    # (announce/2): until then readers see the job as it was.
+    unless written?, do: :ets.insert(s.table, {id, job, priv})
     emit(:finished, job, measurements)
-    job
+    {job, priv, written?}
   end
 
   # A server-defined code for a failed job, safe to show a runner: derived

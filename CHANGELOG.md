@@ -54,6 +54,14 @@ the `ensemble-server-final` tag.
   and `run` return only once the job is on disk (a failed write refuses it
   with `job_store_unavailable`), and waiters hear of an outcome only after
   its write (which, if it fails, does not withhold the outcome). `JobStore` gains the optional `put_durable/2`. (#204)
+- The job scheduler no longer waits on the job store: acceptance and
+  settlement writes are handed to the writer, and each caller is answered
+  when its write is acknowledged or refused at its own deadline
+  (`:job_store_timeout_ms`, 10 s, measured from the request). With a stalled
+  store, a submit no longer queues behind other writes past the 15 s call
+  timeout (an exit instead of `job_store_unavailable`, and a late
+  acceptance that could leave a `run` job on an agent already disposed of).
+  A pending child holds its delegation slot until refused. (#PRNUM)
 - Delegation lineage: `parent_job` on `submit` and `run` records
   `parent_job`, `root_job` and `depth`, with optional depth and fan-out
   limits (`max_delegation_depth`, `max_delegation_children`, or
