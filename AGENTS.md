@@ -27,6 +27,8 @@ gen_agent, here, and in user configuration.
 | `lib/gen_agent_server/store.ex`, `task_store*` | Agent and task stores |
 | `lib/gen_agent_server/tasks.ex` | Experimental tasks beside jobs |
 | `lib/gen_agent_server/scope.ex`, `labels.ex` | Scoped principals and agent labels |
+| `lib/gen_agent_server/backends.ex` | Backend registry and option conversion |
+| `lib/gen_agent_server/public_error.ex` | Error text safe to show runners |
 | `lib/gen_agent_server/hooks.ex` | Experimental provider hooks (agent messages) |
 | `lib/gen_agent_server/mcp.ex`, `mcp/` | MCP tools, schemas, HTTP bridge, references (optional `snodo`) |
 | `lib/mix/tasks/` | `mix gen_agent_server.serve` and `mix gen_agent_server.init` |
@@ -51,6 +53,7 @@ Run before every push. CI runs the same commands.
                          # credo --strict, tests -Werror, bin/gas contract checks
     mix quality.types    # Dialyzer
     mix docs --warnings-as-errors
+    mix hex.build --unpack --output /tmp/pkg
 
 The bin/gas contract checks (`mix gas.contract`) are
 `python3 -I test/gas_watch_test.py` and `python3 -I test/gas_hook_test.py`.
@@ -60,8 +63,7 @@ actions by full commit SHA with a `# vX` comment.
 
 ## Conventions
 
-- Conventional Commits for commits, PR titles and branch names
-  (release-please reads them).
+- Conventional Commits for commits, PR titles and branch names.
 - No AI attribution lines in commits or PRs.
 - A user-visible change updates the README or the matching guide in the
   same PR.
@@ -72,8 +74,8 @@ actions by full commit SHA with a `# vX` comment.
 
 ## Releasing
 
-release-please opens a release PR from the Conventional Commits on `main`
-and writes `CHANGELOG.md`; do not edit the changelog by hand. Merging the
-release PR tags the release. Publishing to Hex waits for Josh: there is no
-publish job, and no Hex release until milestone M2. Until then hosts depend
-on this repository by git.
+Each PR adds its line to `CHANGELOG.md` under `## Unreleased`, and tags
+are cut by hand. (Moving to release-please is a separate change; when it
+lands, it writes the changelog instead.) Publishing to Hex waits for Josh:
+there is no publish job, and no Hex release until milestone M2. Until then
+hosts depend on this repository by git.

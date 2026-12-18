@@ -4,10 +4,12 @@ on:
   pull_request:
     paths:
       - ".github/workflows/**"
+      - ".github/dependabot.yml"
   push:
     branches: [main]
     paths:
       - ".github/workflows/**"
+      - ".github/dependabot.yml"
   workflow_dispatch:
 
 permissions:
@@ -66,4 +68,4 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" zizmor
       - name: Audit workflow files offline
         shell: bash
-        run: '"$RUNNER_TEMP/zizmor" --offline .github/workflows/*.yml'
+        run: '"$RUNNER_TEMP/zizmor" --offline .github/'

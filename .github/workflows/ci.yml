@@ -48,6 +48,8 @@ jobs:
             deps
             _build
           key: mix-${{ matrix.elixir }}-${{ matrix.otp }}-${{ hashFiles('mix.lock') }}
+          restore-keys: |
+            mix-${{ matrix.elixir }}-${{ matrix.otp }}-
 
       - run: mix deps.get
       # Includes the bin/gas contract checks (test/gas_watch_test.py and
@@ -104,6 +106,15 @@ jobs:
         with:
           elixir-version: "1.20"
           otp-version: "29"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            deps
+            _build
+          key: mix-docs-1.20-29-${{ hashFiles('mix.lock') }}
+          restore-keys: |
+            mix-docs-1.20-29-
 
       - run: mix deps.get
       - run: mix docs --warnings-as-errors

@@ -14,9 +14,9 @@ Binding to anything else is refused without `--allow-remote`, because
 personas can grant agents shell access. See `mix help gen_agent_server.serve`.
 
 `--config PATH` replaces the bundled personas and base options. For example,
-[`examples/cross-review.json`](../examples/cross-review.json) adds personas in
+[`examples/cross-review.json`](https://github.com/genagent/gen_agent_server/blob/main/examples/cross-review.json) adds personas in
 which one model family implements and another reviews. See
-[`examples/README.md`](../examples/README.md).
+[`examples/README.md`](https://github.com/genagent/gen_agent_server/blob/main/examples/README.md).
 
 ## Discovering tool output schemas
 
@@ -240,7 +240,7 @@ Configure them with `--principals-file PATH` (or
 session holds the principal's token (for example an agent that the host runs
 with this token in its MCP configuration). While that agent runs a job, every
 `submit` or `run` from the principal is a child of that job: the server sets
-`parent_job` itself, so the delegation limits (see "Delegation lineage")
+`parent_job` itself, so the delegation limits (see [Delegation lineage](library.md#delegation-lineage))
 apply and cannot be skipped by leaving `parent_job` out. Stating a different
 `parent_job` is refused. When the session agent runs no job, calls are
 top-level. The session agent's own jobs are visible to the principal as

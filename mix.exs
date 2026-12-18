@@ -77,9 +77,11 @@ defmodule GenAgentServer.MixProject do
         "Docs" => "https://hexdocs.pm/gen_agent_server"
       },
       # Beyond the standard set: priv holds the bundled default config that
-      # `mix gen_agent_server.serve` reads at runtime, and bin holds `gas`,
-      # the client and provider hook command the server points agents at.
-      files: ~w(lib priv bin .formatter.exs mix.exs README.md LICENSE CHANGELOG.md)
+      # `mix gen_agent_server.serve` reads at runtime; bin/gas is the client
+      # and the provider hook command the server points agents at; the
+      # README links docs/LAYERING.md.
+      files:
+        ~w(lib priv bin/gas .formatter.exs mix.exs README.md LICENSE CHANGELOG.md docs/LAYERING.md)
     ]
   end
 
