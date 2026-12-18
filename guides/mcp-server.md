@@ -345,13 +345,27 @@ page = GenAgentServer.job_changes(cursor: cursor, limit: 20)
 ```
 
 Over MCP, call `bin/gas job_changes` and pass the returned cursor back in
-`bin/gas job_changes '{"cursor":"…","limit":20}'`. Treat the cursor as opaque.
+`bin/gas job_changes '{"cursor":"…","limit":20}'`. A client may store the
+cursor (in a database, across its own restarts) and pass it back later.
 Each change contains only a job ID, status and the job's labels; the
 snapshot does not carry labels. A job can appear several
 times in order as it moves from queued to running to a terminal state.
 Advance to the returned cursor after processing each page. Drain pages
 while `has_more` is true, then pause before polling again. Reusing an old
 cursor can replay changes. The limit defaults to 10 and accepts 1 through 50.
+
+The cursor format is stable: `<epoch>:<position>`.
+
+- `epoch` is 32 lowercase hex characters, chosen at random each time the
+  scheduler starts (a server restart, or a restart of the `Jobs` process).
+- `position` is the decimal count of transitions recorded in that epoch,
+  without leading zeros. A page's cursor is the request's position plus the
+  number of changes returned.
+
+So two cursors with the same epoch are ordered by position, and
+`<epoch>:<n>` reads from transition `n` of that epoch while it is retained.
+A cursor from another epoch gets a resync, a position beyond the latest is
+`invalid_cursor`, and so is any other shape.
 
 The scheduler keeps 256 transitions in memory. If it restarts or the reader
 falls behind, `resync_required: true` comes with a fresh snapshot and cursor

@@ -97,6 +97,26 @@ defmodule GenAgentServer.JobChangesTest do
     assert page(cursor) == %{"changes" => [], "cursor" => cursor, "has_more" => false}
   end
 
+  test "the cursor format is stable: <epoch>:<position>" do
+    %{"cursor" => start} = Server.job_changes(@opts)
+    assert start =~ ~r/\A[0-9a-f]{32}:0\z/
+    [epoch, "0"] = String.split(start, ":")
+
+    ids = for p <- ["a", "b"], do: submit(p)
+    for id <- ids, do: assert({:ok, _} = Server.await(id, 5_000, @opts))
+
+    # The position counts transitions recorded in this epoch.
+    assert %{"changes" => changes, "cursor" => cursor} = page(start, 50)
+    assert cursor == epoch <> ":" <> Integer.to_string(length(changes))
+    assert length(changes) == 6
+
+    # Positions of one epoch order cursors; a cursor built from a position
+    # reads from there while it is retained.
+    assert %{"changes" => tail} = page(epoch <> ":4", 50)
+    assert tail == Enum.drop(changes, 4)
+    assert page(epoch <> ":0", 50)["changes"] == changes
+  end
+
   test "rejects invalid limits, roles and malformed or future cursors" do
     %{"cursor" => cursor} = Server.job_changes(@opts)
     [epoch, "0"] = String.split(cursor, ":")

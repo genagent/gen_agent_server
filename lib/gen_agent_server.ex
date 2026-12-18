@@ -941,6 +941,12 @@ defmodule GenAgentServer do
   `"has_more"` is true, more changes were available at the time of the read.
   An empty page returns the same cursor.
 
+  The cursor format is stable, `<epoch>:<position>`: `epoch` is 32
+  lowercase hex characters chosen at random when the scheduler starts, and
+  `position` is the decimal count (no leading zeros) of transitions recorded
+  in that epoch. Cursors of one epoch are ordered by position; a cursor from
+  another epoch gets a resync. Clients may store cursors durably.
+
   `:limit` bounds the active jobs sampled in a snapshot or the changes in a
   page (1–50, default 10). The feed retains the last 256 transitions in memory.
   After a restart or retention overrun, the response contains
