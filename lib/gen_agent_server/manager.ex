@@ -6,7 +6,7 @@ defmodule GenAgentServer.Manager do
   use GenServer
   require Logger
 
-  alias GenAgentServer.{Backends, Labels, Persona}
+  alias GenAgentServer.{Backends, Labels, Persona, Scope}
 
   @name_re ~r/^[a-z][a-z0-9_-]{0,47}$/
   @restart_window_ms 60_000
@@ -201,7 +201,7 @@ defmodule GenAgentServer.Manager do
            normalize_spec(
              n,
              attrs
-             |> Map.take(["persona", "backend", "options", "labels"])
+             |> Map.take(["persona", "backend", "options", "labels", "principal"])
              |> Map.reject(fn {k, v} -> k == "labels" and is_nil(v) end)
              |> Map.put("runner_access", attrs["runner_access"] == true)
              |> Map.merge(if task, do: %{"task" => true}, else: %{})
@@ -245,7 +245,8 @@ defmodule GenAgentServer.Manager do
           s = store_spec(s, n, spec)
           reply = {:ok, describe(s, n, spec)}
           reply = if Map.has_key?(s.agents, n), do: save(s, reply), else: reply
-          {:reply, reply, s}
+          # Jobs holds the labels in its target, for scopes that select by them.
+          {:reply, reply, notify(s, n)}
         else
           e -> {:reply, e, s}
         end
@@ -363,6 +364,21 @@ defmodule GenAgentServer.Manager do
   def handle_call({:incarnation, n}, _f, s), do: {:reply, s.incarnations[n], s}
 
   # The agents a runner may reach now, each with its incarnation.
+  # The agents a scoped principal reaches now, each with its incarnation.
+  def handle_call({:scoped_incarnations, %Scope{} = scope}, _f, s) do
+    quarantined = for {n, entry} <- s.quarantined, do: {n, entry.definition}
+    specs = Enum.concat([s.agents, s.ephemeral, quarantined])
+
+    reachable =
+      for {n, spec} <- specs,
+          is_map(spec),
+          Scope.reaches?(scope, n, spec),
+          into: %{},
+          do: {n, s.incarnations[n]}
+
+    {:reply, reachable, s}
+  end
+
   def handle_call(:runner_incarnations, _f, s) do
     quarantined = for {n, entry} <- s.quarantined, do: {n, entry.definition}
     specs = Enum.concat([s.agents, s.ephemeral, quarantined])
@@ -429,6 +445,21 @@ defmodule GenAgentServer.Manager do
     end
   end
 
+  def handle_call({:agent_get, n, {:scoped, scope}}, _f, s) do
+    cond do
+      is_map_key(s.quarantined, n) and is_map(s.quarantined[n].definition) and
+          Scope.reaches?(scope, n, s.quarantined[n].definition) ->
+        {:reply, {:ok, invalid_summary(n, s.quarantined[n], :runner)}, s}
+
+      match?({:ok, _}, fetch_spec(s, n)) and Scope.reaches?(scope, n, elem(fetch_spec(s, n), 1)) ->
+        {:ok, spec} = fetch_spec(s, n)
+        {:reply, {:ok, describe(s, n, spec, :runner)}, s}
+
+      true ->
+        {:reply, {:error, {:unknown_agent, n}}, s}
+    end
+  end
+
   def handle_call({:agent_get, n, role}, _f, s) when is_map_key(s.quarantined, n),
     do: {:reply, {:ok, invalid_summary(n, s.quarantined[n], role)}, s}
 
@@ -443,19 +474,24 @@ defmodule GenAgentServer.Manager do
   def handle_call({:agent_list, role}, f, s), do: handle_call({:agent_list, role, %{}}, f, s)
 
   def handle_call({:agent_list, role, filter}, _f, s) do
-    visible? = fn spec ->
-      (role != :runner or runner_access?(spec)) and Labels.matches?(Labels.of(spec), filter)
+    reach? = fn n, spec ->
+      case role do
+        :runner -> runner_access?(spec)
+        {:scoped, scope} -> is_map(spec) and Scope.reaches?(scope, n, spec)
+        _ -> true
+      end
     end
 
+    visible? = fn n, spec -> reach?.(n, spec) and Labels.matches?(Labels.of(spec), filter) end
     all = Map.merge(s.agents, s.ephemeral)
 
     active =
-      for {n, spec} <- all, visible?.(spec), do: summary(s, n, spec)
+      for {n, spec} <- all, visible?.(n, spec), do: summary(s, n, spec)
 
     invalid =
       for {n, entry} <- s.quarantined,
-          visible?.(entry.definition),
-          do: invalid_summary(n, entry, role)
+          visible?.(n, entry.definition),
+          do: invalid_summary(n, entry, base_role(role))
 
     {:reply, Enum.sort_by(active ++ invalid, & &1["name"]), s}
   end
@@ -464,6 +500,16 @@ defmodule GenAgentServer.Manager do
 
   # For a runner the pid is returned only if the agent is runner-reachable now;
   # acting on that pid binds the operation to the instance that was checked.
+  def handle_call({:whereis, n, {:scoped, scope}}, _f, s) do
+    reply =
+      case fetch_spec(s, n) do
+        {:ok, spec} -> if Scope.reaches?(scope, n, spec), do: Map.get(s.pids, n)
+        _ -> nil
+      end
+
+    {:reply, reply, s}
+  end
+
   def handle_call({:whereis, n, :runner}, _f, s) do
     reply =
       case fetch_spec(s, n) do
@@ -479,15 +525,20 @@ defmodule GenAgentServer.Manager do
   # A run agent, with the incarnation its creator must dispose of on failure.
   def handle_call({:agent_start_run, attrs}, f, s) do
     {runner?, attrs} = Map.pop(attrs, "runner")
+    {scope, attrs} = Map.pop(attrs, "scope")
+    runner? = runner? == true or match?(%Scope{}, scope)
 
     # Runner clients are checked here, in the operation that resolves the
     # persona and launches, against the raw override keys (an explicit null
     # is still a key).
     # The throwaway agent of a runner's own run is reachable by runners.
     attrs = if runner? == true, do: Map.put(attrs, "runner_access", true), else: attrs
+    # A scoped principal's run agent is reachable by that principal only.
+    attrs = if scope, do: Map.put(attrs, "principal", scope.name), else: attrs
 
     start = fn ->
       with :ok <- if(runner? == true, do: runner_policy(s, attrs), else: :ok),
+           :ok <- scope_policy(scope, attrs),
            {:reply, {:ok, n}, s} <-
              handle_call({:agent_start, nil, Map.put(attrs, "ephemeral", true)}, f, s) do
         {:reply, {:ok, n, s.incarnations[n]}, s}
@@ -948,6 +999,8 @@ defmodule GenAgentServer.Manager do
       incarnation: s.incarnations[n],
       revision: Map.get(s.revisions, n, 0),
       runner_access: runner_access?(spec),
+      labels: Labels.of(spec),
+      principal: spec["principal"],
       task: spec["task"] == true,
       seq: s.seq
     }
@@ -1133,6 +1186,14 @@ defmodule GenAgentServer.Manager do
   # A runner run must name an existing persona, may not override the backend,
   # and may set only options the persona's backend describes and does not
   # mark sensitive, internal or secret (and never env).
+  defp scope_policy(nil, _attrs), do: :ok
+
+  defp scope_policy(scope, attrs) do
+    if Scope.persona?(scope, attrs["persona"]),
+      do: :ok,
+      else: {:error, {:unknown_persona, attrs["persona"]}}
+  end
+
   defp runner_policy(s, attrs) do
     persona = attrs["persona"]
     overrides = attrs["options"] || %{}
@@ -1295,6 +1356,9 @@ defmodule GenAgentServer.Manager do
       "reason" => entry.reason,
       "labels" => Labels.of(entry.definition)
     }
+
+  defp base_role({:scoped, _}), do: :runner
+  defp base_role(role), do: role
 
   defp runner_access?(%{"runner_access" => true}), do: true
   defp runner_access?(_), do: false

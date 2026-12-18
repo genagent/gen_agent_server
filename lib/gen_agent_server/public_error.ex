@@ -95,6 +95,10 @@ defmodule GenAgentServer.PublicError do
   def describe({:invalid_parent_job, :unknown}),
     do: "parent_job is not a job this client can see (invalid_parent_job)"
 
+  def describe({:invalid_parent_job, :not_session_job}),
+    do:
+      "parent_job is not the job this principal's session agent is running; leave it out to use that job (invalid_parent_job)"
+
   def describe({:invalid_parent_job, :not_running}),
     do: "parent_job is not running: only a running job can delegate (invalid_parent_job)"
 

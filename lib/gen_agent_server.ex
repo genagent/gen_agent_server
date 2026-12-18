@@ -70,6 +70,8 @@ defmodule GenAgentServer do
 
   use Supervisor
 
+  alias GenAgentServer.Scope
+
   @default __MODULE__
   @call 15_000
 
@@ -139,12 +141,32 @@ defmodule GenAgentServer do
   @doc "The registered spec (`%{module: ..}`) for a backend name."
   def backend_spec(name, opts \\ []), do: GenServer.call(manager(opts), {:backend_spec, name})
 
-  @doc "All personas as `%{name => persona}`."
-  def list_personas(opts \\ []),
-    do: GenServer.call(manager(opts), {:persona_list, Keyword.get(opts, :role, :admin)})
+  @doc """
+  All personas as `%{name => persona}`. With `:scope` (a
+  `GenAgentServer.Scope`), runner reads of only the personas the scope lists.
+  """
+  def list_personas(opts \\ []) do
+    case opts[:scope] do
+      %Scope{} = scope ->
+        GenServer.call(manager(opts), {:persona_list, :runner})
+        |> Map.filter(fn {name, _} -> Scope.persona?(scope, name) end)
 
-  def get_persona(name, opts \\ []),
-    do: GenServer.call(manager(opts), {:persona_get, name, Keyword.get(opts, :role, :admin)})
+      nil ->
+        GenServer.call(manager(opts), {:persona_list, Keyword.get(opts, :role, :admin)})
+    end
+  end
+
+  def get_persona(name, opts \\ []) do
+    case opts[:scope] do
+      %Scope{} = scope ->
+        if Scope.persona?(scope, name),
+          do: GenServer.call(manager(opts), {:persona_get, name, :runner}),
+          else: {:error, {:unknown_persona, name}}
+
+      nil ->
+        GenServer.call(manager(opts), {:persona_get, name, Keyword.get(opts, :role, :admin)})
+    end
+  end
 
   @doc """
   Create or replace a persona. `attrs` is
@@ -219,7 +241,7 @@ defmodule GenAgentServer do
   def delete_agent(name, opts \\ []), do: stop_agent(name, opts)
 
   def get_agent(name, opts \\ []),
-    do: GenServer.call(manager(opts), {:agent_get, name, Keyword.get(opts, :role, :admin)})
+    do: GenServer.call(manager(opts), {:agent_get, name, role(opts)})
 
   @doc """
   List agents. `:labels` filters by labels: only agents carrying every given
@@ -230,7 +252,7 @@ defmodule GenAgentServer do
     filter = string_keys(opts[:labels] || %{})
 
     with :ok <- GenAgentServer.Labels.validate(filter) do
-      GenServer.call(manager(opts), {:agent_list, Keyword.get(opts, :role, :admin), filter})
+      GenServer.call(manager(opts), {:agent_list, role(opts), filter})
     end
   end
 
@@ -323,7 +345,11 @@ defmodule GenAgentServer do
   def notify(name, event, opts \\ []) do
     # With `actor: :runner` the access check and the pid lookup are one
     # manager operation: the notify goes to the instance that was checked.
-    msg = if opts[:actor] == :runner, do: {:whereis, name, :runner}, else: {:whereis, name}
+    msg =
+      case role(opts, :actor) do
+        :admin -> {:whereis, name}
+        role -> {:whereis, name, role}
+      end
 
     case GenServer.call(manager(opts), msg) do
       nil -> {:error, {:unknown_agent, name}}
@@ -474,6 +500,7 @@ defmodule GenAgentServer do
   """
   def submit(agent, prompt, opts \\ []) when is_binary(prompt) do
     with {:ok, label} <- normalize_label(opts[:label]) do
+      opts = if opts[:scope], do: Keyword.put(opts, :actor, :runner), else: opts
       meta = Map.new(Keyword.take(opts, submit_meta_keys(opts[:actor])))
       submit_job(agent, prompt, Map.put(meta, :label, label), opts)
     end
@@ -481,7 +508,7 @@ defmodule GenAgentServer do
 
   # `:task_id` and `:incarnation` mark a job as a task's own. Only the Tasks
   # process sets them, and it never submits as a runner.
-  defp submit_meta_keys(:runner), do: [:ephemeral, :actor, :parent_job]
+  defp submit_meta_keys(:runner), do: [:ephemeral, :actor, :parent_job, :scope]
   defp submit_meta_keys(_actor), do: [:ephemeral, :actor, :incarnation, :task_id, :parent_job]
 
   defp normalize_label(nil), do: {:ok, nil}
@@ -539,7 +566,8 @@ defmodule GenAgentServer do
       "backend" => opts[:backend],
       "options" => stringify(opts[:options] || %{}),
       "ephemeral" => true,
-      "runner" => opts[:actor] == :runner
+      "runner" => opts[:actor] == :runner or not is_nil(opts[:scope]),
+      "scope" => opts[:scope]
     }
 
     with :ok <- check_lineage(opts),
@@ -557,8 +585,9 @@ defmodule GenAgentServer do
 
   # Refuse a bad parent_job before starting a throwaway agent for it.
   defp check_lineage(opts) do
-    if Keyword.has_key?(opts, :parent_job) and not is_nil(opts[:parent_job]) do
-      meta = %{parent_job: opts[:parent_job], actor: opts[:actor]}
+    if not is_nil(opts[:parent_job]) or
+         match?(%Scope{session_agent: a} when is_binary(a), opts[:scope]) do
+      meta = %{parent_job: opts[:parent_job], actor: opts[:actor], scope: opts[:scope]}
       GenServer.call(jobs(opts), {:check_lineage, meta}, @call)
     else
       :ok
@@ -571,7 +600,9 @@ defmodule GenAgentServer do
   """
   def await(job_id, timeout \\ 300_000, opts \\ []) do
     with {:ok, view} <- job_view(opts),
-         {:ok, job} <- GenServer.call(jobs(opts), {:await, job_id, timeout}, timeout + 5_000) do
+         :ok <- scope_visible(job_id, opts),
+         {:ok, job} <- GenServer.call(jobs(opts), {:await, job_id, timeout}, timeout + 5_000),
+         :ok <- scope_visible(job_id, opts) do
       {:ok, GenAgentServer.JobView.apply(job, view)}
     end
   end
@@ -581,7 +612,8 @@ defmodule GenAgentServer do
   status, timestamps and numeric progress counters.
   """
   def get_job(job_id, opts \\ []) do
-    with {:ok, view} <- job_view(opts) do
+    with {:ok, view} <- job_view(opts),
+         :ok <- scope_visible(job_id, opts) do
       table = GenAgentServer.Jobs.table(jobs(opts))
 
       case view do
@@ -622,21 +654,97 @@ defmodule GenAgentServer do
         |> Enum.map(&elem(&1, 1))
         |> Enum.filter(&(is_nil(opts[:agent]) or &1["agent"] == opts[:agent]))
         |> Enum.filter(&(is_nil(opts[:status]) or &1["status"] == opts[:status]))
-        |> visible_jobs(opts, opts[:actor])
+        |> visible_jobs(opts, if(opts[:scope], do: :runner, else: opts[:actor]))
         |> take_recent_jobs(opts)
     end
   end
 
   @doc false
   def list_job_summaries(opts, role) when role in [:admin, :runner] do
-    GenAgentServer.Jobs.table(jobs(opts))
-    |> GenAgentServer.JobView.select(opts, role)
-    |> visible_jobs(opts, role)
-    |> take_recent_jobs(opts)
+    case opts[:scope] do
+      %Scope{} = scope ->
+        GenAgentServer.Jobs.table(jobs(opts))
+        |> GenAgentServer.JobView.select(opts, :runner)
+        |> visible_jobs(opts, :runner)
+        |> Enum.map(fn job ->
+          # Progress counters only for the principal's own jobs.
+          if job_private(job["id"], :principal, opts) == scope.name,
+            do: job,
+            else: Map.delete(job, "progress")
+        end)
+        |> take_recent_jobs(opts)
+
+      nil ->
+        GenAgentServer.Jobs.table(jobs(opts))
+        |> GenAgentServer.JobView.select(opts, role)
+        |> visible_jobs(opts, role)
+        |> take_recent_jobs(opts)
+    end
   end
 
-  defp visible_jobs(list, opts, :runner), do: reject_hidden(list, opts)
-  defp visible_jobs(list, _opts, _role), do: list
+  defp visible_jobs(list, opts, role) do
+    case opts[:scope] do
+      %Scope{} = scope -> scoped_jobs(list, scope, opts)
+      nil when role == :runner -> reject_hidden(list, opts)
+      nil -> list
+    end
+  end
+
+  @doc false
+  # A scoped principal sees its own jobs, the jobs of its session agent (the
+  # parents of its delegated jobs), and jobs that ran on an agent launch its
+  # scope reaches now.
+  def job_visible_to_scope?(job_id, %Scope{} = scope, opts \\ []),
+    do: scoped_jobs([%{"id" => job_id}], scope, opts) != []
+
+  # With `:scope`, a job the principal may not read is an unknown job.
+  defp scope_visible(_job_id, name) when is_atom(name), do: :ok
+
+  defp scope_visible(job_id, opts) do
+    case opts[:scope] do
+      %Scope{} = scope ->
+        if job_visible_to_scope?(job_id, scope, opts),
+          do: :ok,
+          else: {:error, {:unknown_job, job_id}}
+
+      nil ->
+        :ok
+    end
+  end
+
+  defp scoped_jobs(list, scope, opts) do
+    table = GenAgentServer.Jobs.table(jobs(opts))
+
+    reachable =
+      try do
+        GenServer.call(manager(opts), {:scoped_incarnations, scope})
+      catch
+        :exit, _ -> %{}
+      end
+
+    # Reads only the agent name and the private row, not the whole job.
+    Enum.filter(list, fn %{"id" => id} ->
+      case :ets.select(table, [{{id, :"$1", :"$2"}, [], [{{{:map_get, "agent", :"$1"}, :"$2"}}]}]) do
+        [{agent, priv}] ->
+          priv[:principal] == scope.name or
+            (is_binary(scope.session_agent) and agent == scope.session_agent) or
+            (is_binary(priv[:incarnation]) and reachable[agent] == priv.incarnation)
+
+        [] ->
+          false
+      end
+    end)
+  end
+
+  # The access role of a call: `{:scoped, scope}` when a scope is given,
+  # else `:role` as given, or for `:actor` (as before) `:runner` or `:admin`.
+  defp role(opts, key \\ :role) do
+    case {opts[:scope], key} do
+      {%Scope{} = scope, _} -> {:scoped, scope}
+      {nil, :actor} -> if(opts[:actor] == :runner, do: :runner, else: :admin)
+      {nil, :role} -> Keyword.get(opts, :role, :admin)
+    end
+  end
 
   defp take_recent_jobs(jobs, opts) do
     jobs
@@ -696,7 +804,12 @@ defmodule GenAgentServer do
 
   @doc "Cancel a queued job or interrupt a running one."
   def cancel(job_id, opts \\ []) do
-    msg = if opts[:actor] == :runner, do: {:cancel, job_id, :runner}, else: {:cancel, job_id}
+    msg =
+      case role(opts, :actor) do
+        :admin -> {:cancel, job_id}
+        role -> {:cancel, job_id, role}
+      end
+
     GenServer.call(jobs(opts), msg, @call)
   end
 

@@ -30,7 +30,7 @@ defmodule GenAgentServer.Jobs do
 
   alias GenAgent.Client
   alias GenAgentServer.JobStore.Writer
-  alias GenAgentServer.{JobChanges, Usage}
+  alias GenAgentServer.{JobChanges, Scope, Usage}
 
   @terminal ~w(completed failed cancelled interrupted lost)
   @sweep_ms 30_000
@@ -101,6 +101,7 @@ defmodule GenAgentServer.Jobs do
       target_ephemeral: record["target_ephemeral"],
       task: record["task"] == true,
       task_id: record["task_id"],
+      principal: record["principal"],
       last_event: nil,
       submitted: nil,
       dispatched: nil
@@ -183,6 +184,10 @@ defmodule GenAgentServer.Jobs do
       meta[:actor] == :runner and target.runner_access != true ->
         {:reply, {:error, {:unknown_agent, agent}}, s}
 
+      # A scoped principal is a runner that reaches only its scope.
+      match?(%Scope{}, meta[:scope]) and not Scope.reaches?(meta[:scope], agent, target) ->
+        {:reply, {:error, {:unknown_agent, agent}}, s}
+
       length(s.pending) >= s.max_pending ->
         {:reply, {:error, {:queue_full, s.max_pending}}, s}
 
@@ -225,6 +230,11 @@ defmodule GenAgentServer.Jobs do
 
         priv = %{
           created_by: if(meta[:actor] == :runner, do: :runner, else: :admin),
+          # The scoped principal that created the job (persisted by the job
+          # store, never part of a response) and its scope, checked again at
+          # dispatch (not persisted: a queued job does not survive a restart).
+          principal: meta[:scope] && meta[:scope].name,
+          scope: meta[:scope],
           prompt: prompt,
           incarnation: target.incarnation,
           target_ephemeral: target.ephemeral,
@@ -303,6 +313,31 @@ defmodule GenAgentServer.Jobs do
 
   # A runner may cancel only jobs of agents it can reach, decided here against
   # the current target; anything else looks like an unknown job.
+  # A scoped principal may cancel its own jobs, and jobs it can read: those of
+  # the agent launch its scope reaches now (same incarnation).
+  def handle_call({:cancel, id, {:scoped, scope}}, from, s) do
+    case :ets.lookup(s.table, id) do
+      [{_, %{"agent" => agent, "status" => st}, priv}] ->
+        reachable? =
+          case s.targets[agent] do
+            nil ->
+              st in @terminal and not priv.task and priv[:principal] == scope.name
+
+            target ->
+              priv[:principal] == scope.name or
+                (Scope.reaches?(scope, agent, target) and
+                   priv.incarnation == target.incarnation)
+          end
+
+        if reachable?,
+          do: handle_call({:cancel, id}, from, s),
+          else: {:reply, {:error, {:unknown_job, id}}, s}
+
+      _ ->
+        {:reply, {:error, {:unknown_job, id}}, s}
+    end
+  end
+
   def handle_call({:cancel, id, :runner}, from, s) do
     case :ets.lookup(s.table, id) do
       [{_, %{"agent" => agent, "status" => st}, priv}] ->
@@ -701,40 +736,82 @@ defmodule GenAgentServer.Jobs do
   # running job it was created from. The parent must be running (delegation
   # happens inside a turn) and, for a runner, on an agent the runner can reach.
   # A parent the caller may not see fails exactly like an unknown one.
-  defp lineage(_s, %{parent_job: nil}), do: {:ok, %{parent_job: nil, root_job: nil, depth: 0}}
+  # A scoped principal bound to a session agent delegates from that agent's
+  # running job, whatever it states.
+  defp lineage(s, %{scope: %Scope{session_agent: bound}} = meta) when is_binary(bound) do
+    case {session_job(s, bound), meta[:parent_job]} do
+      {nil, _} -> stated_lineage(s, meta)
+      {job_id, stated} when stated in [nil, job_id] -> parent_lineage(s, job_id)
+      {_job_id, _other} -> {:error, {:invalid_parent_job, :not_session_job}}
+    end
+  end
 
-  defp lineage(s, %{parent_job: parent} = meta) when is_binary(parent) do
+  defp lineage(s, meta), do: stated_lineage(s, meta)
+
+  defp stated_lineage(_s, %{parent_job: nil}),
+    do: {:ok, %{parent_job: nil, root_job: nil, depth: 0}}
+
+  defp stated_lineage(s, %{parent_job: parent} = meta) when is_binary(parent) do
     with [{_, job, priv}] <- :ets.lookup(s.table, parent),
-         true <- parent_visible?(s, job, priv, meta[:actor]),
+         true <- parent_visible?(s, job, priv, meta),
          "running" <- job["status"] do
-      depth = (job["depth"] || 0) + 1
-      children = Map.get(priv, :children, 0)
-
-      cond do
-        s.max_depth != nil and depth > s.max_depth ->
-          {:error, {:delegation_limit, :depth, s.max_depth}}
-
-        s.max_children != nil and children >= s.max_children ->
-          {:error, {:delegation_limit, :children, s.max_children}}
-
-        true ->
-          {:ok, %{parent_job: parent, root_job: job["root_job"] || parent, depth: depth}}
-      end
+      parent_lineage(s, parent, job, priv)
     else
       status when is_binary(status) -> {:error, {:invalid_parent_job, :not_running}}
       _ -> {:error, {:invalid_parent_job, :unknown}}
     end
   end
 
-  defp lineage(_s, %{parent_job: _}), do: {:error, {:invalid_parent_job, :unknown}}
-  defp lineage(_s, _meta), do: {:ok, %{parent_job: nil, root_job: nil, depth: 0}}
+  defp stated_lineage(_s, %{parent_job: _}), do: {:error, {:invalid_parent_job, :unknown}}
+  defp stated_lineage(_s, _meta), do: {:ok, %{parent_job: nil, root_job: nil, depth: 0}}
 
-  defp parent_visible?(_s, _job, _priv, actor) when actor != :runner, do: true
+  # The job the bound session agent is running now (agents run one of our
+  # jobs at a time).
+  defp session_job(s, agent) do
+    Enum.find_value(s.inflight, fn {id, _backend} ->
+      case :ets.lookup(s.table, id) do
+        [{_, %{"agent" => ^agent, "status" => "running"}, _}] -> id
+        _ -> nil
+      end
+    end)
+  end
 
-  defp parent_visible?(s, job, priv, :runner) do
-    case s.targets[job["agent"]] do
-      nil -> false
-      target -> target.runner_access == true and same_task_agent?(priv, target)
+  defp parent_lineage(s, parent) do
+    [{_, job, priv}] = :ets.lookup(s.table, parent)
+    parent_lineage(s, parent, job, priv)
+  end
+
+  defp parent_lineage(s, parent, job, priv) do
+    depth = (job["depth"] || 0) + 1
+    children = Map.get(priv, :children, 0)
+
+    cond do
+      s.max_depth != nil and depth > s.max_depth ->
+        {:error, {:delegation_limit, :depth, s.max_depth}}
+
+      s.max_children != nil and children >= s.max_children ->
+        {:error, {:delegation_limit, :children, s.max_children}}
+
+      true ->
+        {:ok, %{parent_job: parent, root_job: job["root_job"] || parent, depth: depth}}
+    end
+  end
+
+  defp parent_visible?(s, job, priv, meta) do
+    target = s.targets[job["agent"]]
+
+    case meta do
+      # A scoped principal names its own jobs, or jobs on agents it reaches.
+      %{scope: %Scope{} = scope} ->
+        priv[:principal] == scope.name or
+          (target != nil and Scope.reaches?(scope, job["agent"], target) and
+             same_task_agent?(priv, target))
+
+      %{actor: :runner} ->
+        target != nil and target.runner_access == true and same_task_agent?(priv, target)
+
+      _ ->
+        true
     end
   end
 
@@ -766,7 +843,7 @@ defmodule GenAgentServer.Jobs do
                 {complete(s, id, "failed", nil, {:agent_not_running, agent}), keep, held}
 
               # Queued by a runner, but the agent is no longer runner-reachable.
-              priv[:created_by] == :runner and not runner_valid?(priv, t) ->
+              priv[:created_by] == :runner and not runner_valid?(priv, agent, t) ->
                 {complete(s, id, "failed", nil, :not_permitted), keep, held}
 
               MapSet.member?(held, agent) or MapSet.member?(s.busy, agent) or
@@ -806,15 +883,17 @@ defmodule GenAgentServer.Jobs do
   # instead of letting them run on the new definition.
   # A runner job stays valid only while the agent is runner-reachable and
   # still on the definition revision it was admitted under.
-  defp runner_valid?(priv, t),
-    do: t.runner_access == true and priv[:revision] == t[:revision]
+  defp runner_valid?(priv, n, t),
+    do:
+      t.runner_access == true and priv[:revision] == t[:revision] and
+        (is_nil(priv[:scope]) or Scope.reaches?(priv.scope, n, t))
 
   defp revoke_runner_jobs(s, n, t) do
     {revoked, keep} =
       Enum.split_with(s.pending, fn id ->
         case :ets.lookup(s.table, id) do
           [{_, %{"agent" => ^n, "status" => "queued"}, %{created_by: :runner} = priv}] ->
-            not runner_valid?(priv, t)
+            not runner_valid?(priv, n, t)
 
           _ ->
             false

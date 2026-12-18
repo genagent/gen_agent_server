@@ -43,6 +43,11 @@ if Code.ensure_loaded?(Snodo.Server) do
     requests with zero or several `Host` headers. The port must be fixed (port 0
     is refused, since the listener cannot report it to the gate). `runner_token`
     without `token`, or equal to it, raises `ArgumentError`.
+
+    `principals:` adds scoped principals: a list of `{token, %GenAgentServer.Scope{}}`.
+    Each token authenticates as a runner narrowed to its scope (see
+    `GenAgentServer.Scope`). They need `token`, and every token must differ from
+    the admin token, the runner token and each other.
     """
     def http_child_spec(opts) do
       ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
@@ -51,6 +56,7 @@ if Code.ensure_loaded?(Snodo.Server) do
       gate_opts = [
         token: opts[:token],
         runner_token: opts[:runner_token],
+        principals: Keyword.get(opts, :principals, []),
         ip: ip,
         port: port,
         allowed_origins: Keyword.get(opts, :allowed_origins, [])
@@ -368,6 +374,7 @@ if Code.ensure_loaded?(Snodo.Server) do
           GenAgentServer.MCP.Helpers.reply(
             GenAgentServer.notify(n, e,
               actor: GenAgentServer.MCP.Helpers.actor(ctx),
+              scope: GenAgentServer.MCP.Helpers.scope(ctx),
               server: GenAgentServer.MCP.instance()
             ),
             & &1,
@@ -390,12 +397,17 @@ if Code.ensure_loaded?(Snodo.Server) do
       )
 
       @impl true
+      # Not scope-aware yet: refused for scoped principals.
+      def call(_args, %{auth: %{scope: %GenAgentServer.Scope{}}}),
+        do: GenAgentServer.MCP.Helpers.reply({:error, {:scope_unsupported, "agent_message"}})
+
       def call(%{"agent" => n, "text" => text} = a, ctx),
         do:
           GenAgentServer.MCP.Helpers.reply(
             GenAgentServer.message(n, text,
               from: a["from"],
               actor: GenAgentServer.MCP.Helpers.actor(ctx),
+              scope: GenAgentServer.MCP.Helpers.scope(ctx),
               server: GenAgentServer.MCP.instance()
             ),
             &GenAgentServer.MCP.Helpers.sent(n, &1),
@@ -424,12 +436,17 @@ if Code.ensure_loaded?(Snodo.Server) do
       )
 
       @impl true
+      # Not scope-aware yet: refused for scoped principals.
+      def call(_args, %{auth: %{scope: %GenAgentServer.Scope{}}}),
+        do: GenAgentServer.MCP.Helpers.reply({:error, {:scope_unsupported, "hook_event"}})
+
       def call(%{"agent" => n, "event" => event} = a, ctx),
         do:
           GenAgentServer.MCP.Helpers.reply(
             GenAgentServer.hook_event(n, event,
               generation: a["generation"],
               actor: GenAgentServer.MCP.Helpers.actor(ctx),
+              scope: GenAgentServer.MCP.Helpers.scope(ctx),
               server: GenAgentServer.MCP.instance()
             ),
             fn
@@ -478,6 +495,7 @@ if Code.ensure_loaded?(Snodo.Server) do
             label: a["label"],
             parent_job: a["parent_job"],
             actor: GenAgentServer.MCP.Helpers.actor(ctx),
+            scope: GenAgentServer.MCP.Helpers.scope(ctx),
             server: inst
           )
 
@@ -507,6 +525,7 @@ if Code.ensure_loaded?(Snodo.Server) do
             label: a["label"],
             parent_job: a["parent_job"],
             actor: GenAgentServer.MCP.Helpers.actor(ctx),
+            scope: GenAgentServer.MCP.Helpers.scope(ctx),
             server: inst
           ),
           Map.get(a, "wait_seconds", 0),
@@ -579,6 +598,7 @@ if Code.ensure_loaded?(Snodo.Server) do
             agent: a["agent"],
             status: a["status"],
             limit: a["limit"] || 20,
+            scope: GenAgentServer.MCP.Helpers.scope(ctx),
             server: GenAgentServer.MCP.instance()
           ]
 
@@ -636,6 +656,10 @@ if Code.ensure_loaded?(Snodo.Server) do
       argument("limit", :integer, minimum: 1, maximum: 50)
 
       @impl true
+      # Not scope-aware yet: refused for scoped principals.
+      def call(_args, %{auth: %{scope: %GenAgentServer.Scope{}}}),
+        do: GenAgentServer.MCP.Helpers.reply({:error, {:scope_unsupported, "monitor"}})
+
       def call(args, ctx) do
         opts = GenAgentServer.MCP.Helpers.read_opts(ctx)
 
@@ -657,6 +681,10 @@ if Code.ensure_loaded?(Snodo.Server) do
       argument("backend", :string)
 
       @impl true
+      # Not scope-aware yet: refused for scoped principals.
+      def call(_args, %{auth: %{scope: %GenAgentServer.Scope{}}}),
+        do: GenAgentServer.MCP.Helpers.reply({:error, {:scope_unsupported, "usage"}})
+
       def call(args, ctx) do
         {:ok,
          GenAgentServer.usage(
@@ -719,6 +747,10 @@ if Code.ensure_loaded?(Snodo.Server) do
       description: "Experimental. A task, its latest job's status and its last 10 events." do
       argument("task_id", :string, required: true)
       @impl true
+      # Not scope-aware yet: refused for scoped principals.
+      def call(_args, %{auth: %{scope: %GenAgentServer.Scope{}}}),
+        do: GenAgentServer.MCP.Helpers.reply({:error, {:scope_unsupported, "task_get"}})
+
       def call(%{"task_id" => id}, ctx),
         do:
           GenAgentServer.MCP.Helpers.reply(
@@ -740,6 +772,10 @@ if Code.ensure_loaded?(Snodo.Server) do
       argument("limit", :integer, minimum: 1, maximum: 200)
 
       @impl true
+      # Not scope-aware yet: refused for scoped principals.
+      def call(_args, %{auth: %{scope: %GenAgentServer.Scope{}}}),
+        do: GenAgentServer.MCP.Helpers.reply({:error, {:scope_unsupported, "task_list"}})
+
       def call(a, ctx) do
         keys = [:state, :tag, :owner, :updated_since, :limit]
         opts = GenAgentServer.MCP.Helpers.task_opts(a, keys)
@@ -785,6 +821,10 @@ if Code.ensure_loaded?(Snodo.Server) do
       })
 
       @impl true
+      # Not scope-aware yet: refused for scoped principals.
+      def call(_args, %{auth: %{scope: %GenAgentServer.Scope{}}}),
+        do: GenAgentServer.MCP.Helpers.reply({:error, {:scope_unsupported, "task_update"}})
+
       def call(%{"task_id" => id} = a, ctx) do
         keys = [:state, :report, :question, :options, :outputs]
         opts = GenAgentServer.MCP.Helpers.task_opts(a, keys)
@@ -874,6 +914,7 @@ if Code.ensure_loaded?(Snodo.Server) do
           GenAgentServer.MCP.Helpers.reply(
             GenAgentServer.cancel(id,
               actor: GenAgentServer.MCP.Helpers.actor(ctx),
+              scope: GenAgentServer.MCP.Helpers.scope(ctx),
               server: GenAgentServer.MCP.instance()
             ),
             &%{"job" => GenAgentServer.MCP.Helpers.project_job(&1, ctx)},
@@ -953,6 +994,7 @@ if Code.ensure_loaded?(Snodo.Server) do
       :task_store_failed,
       :invalid_labels,
       :invalid_parent_job,
+      :scope_unsupported,
       :delegation_limit
     ]
     @safe_atoms [
@@ -1008,6 +1050,11 @@ if Code.ensure_loaded?(Snodo.Server) do
     def runner?(%{auth: %{role: :runner}}), do: true
     def runner?(_ctx), do: false
 
+    @doc false
+    # Clients authenticated with a principal token also carry their scope.
+    def scope(%{auth: %{role: :runner, scope: %GenAgentServer.Scope{} = scope}}), do: scope
+    def scope(_ctx), do: nil
+
     def admin(ctx, tool, fun) do
       if runner?(ctx), do: reply({:error, {:admin_only, tool}}), else: fun.()
     end
@@ -1045,7 +1092,13 @@ if Code.ensure_loaded?(Snodo.Server) do
       hidden = {:error, {:unknown_job, id}}
 
       hidden? = fn ->
-        runner?(ctx) and GenAgentServer.job_hidden_from_runners?(id, server: inst)
+        case scope(ctx) do
+          nil ->
+            runner?(ctx) and GenAgentServer.job_hidden_from_runners?(id, server: inst)
+
+          scope ->
+            not GenAgentServer.job_visible_to_scope?(id, scope, server: inst)
+        end
       end
 
       result =
@@ -1084,7 +1137,7 @@ if Code.ensure_loaded?(Snodo.Server) do
 
     @doc false
     def read_opts(ctx),
-      do: [server: GenAgentServer.MCP.instance(), role: actor(ctx)]
+      do: [server: GenAgentServer.MCP.instance(), role: actor(ctx), scope: scope(ctx)]
 
     # A runner sees full details only for jobs a runner created. For other
     # jobs it gets metadata and usage totals, no prompt, result, error,
@@ -1097,24 +1150,45 @@ if Code.ensure_loaded?(Snodo.Server) do
         not runner?(ctx) ->
           job
 
-        GenAgentServer.job_created_by(job["id"], server: instance()) != :runner ->
+        not full_details?(job, ctx) ->
           Map.take(job, @runner_visible)
 
         true ->
           code = GenAgentServer.job_error_code(job["id"], server: instance())
 
           %{job | "error" => job["error"] && (code || "backend_error"), "error_info" => nil}
-          |> runner_lineage()
+          |> runner_lineage(ctx)
+      end
+    end
+
+    # Runners get full details of runner-created jobs; a scoped principal only
+    # of the jobs it created.
+    defp full_details?(job, ctx) do
+      case scope(ctx) do
+        # Jobs of scoped principals are recorded as runner jobs, but the
+        # plain runner token sees them as metadata only.
+        nil ->
+          GenAgentServer.job_created_by(job["id"], server: instance()) == :runner and
+            is_nil(GenAgentServer.job_private(job["id"], :principal, server: instance()))
+
+        scope ->
+          GenAgentServer.job_private(job["id"], :principal, server: instance()) == scope.name
       end
     end
 
     # A runner's own job may descend from jobs a runner cannot see (a task's
     # jobs): such a link reads as null rather than naming the hidden job.
-    defp runner_lineage(job) do
+    defp runner_lineage(job, ctx) do
       Enum.reduce(~w(parent_job root_job), job, fn key, job ->
         case job[key] do
           id when is_binary(id) ->
-            if GenAgentServer.job_hidden_from_runners?(id, server: instance()),
+            hidden? =
+              case scope(ctx) do
+                nil -> GenAgentServer.job_hidden_from_runners?(id, server: instance())
+                scope -> not GenAgentServer.job_visible_to_scope?(id, scope, server: instance())
+              end
+
+            if hidden?,
               do: Map.put(job, key, nil),
               else: job
 
@@ -1131,11 +1205,11 @@ if Code.ensure_loaded?(Snodo.Server) do
         not runner?(ctx) ->
           brief(job)
 
-        GenAgentServer.job_created_by(job["id"], server: instance()) != :runner ->
+        not full_details?(job, ctx) ->
           Map.take(job, @runner_visible)
 
         true ->
-          job |> brief() |> runner_lineage()
+          job |> brief() |> runner_lineage(ctx)
       end
     end
 
@@ -1153,6 +1227,9 @@ if Code.ensure_loaded?(Snodo.Server) do
 
     defp describe({:admin_only, tool}),
       do: "#{tool} requires the admin token; this client has runner access"
+
+    defp describe({:scope_unsupported, tool}),
+      do: "#{tool} is not available to scoped principals yet (scope_unsupported)"
 
     defp describe({:runner_forbidden_options, keys}),
       do:
@@ -1222,6 +1299,7 @@ if Code.ensure_loaded?(Snodo.Server) do
       %{
         token: opts[:token],
         runner_token: opts[:runner_token],
+        principals: Keyword.get(opts, :principals, []),
         ip: ip,
         port: Keyword.fetch!(opts, :port),
         origins: opts |> Keyword.get(:allowed_origins, []) |> Enum.map(&normalize_origin/1)
@@ -1238,9 +1316,26 @@ if Code.ensure_loaded?(Snodo.Server) do
       token = opts[:token]
       runner = opts[:runner_token]
 
+      principals = Keyword.get(opts, :principals, [])
+      principal_tokens = for {t, _scope} <- principals, do: t
+      tokens = Enum.reject([token, runner | principal_tokens], &is_nil/1)
+
       cond do
         runner && is_nil(token) ->
           raise ArgumentError, "runner_token requires token (the admin token)"
+
+        principals != [] and is_nil(token) ->
+          raise ArgumentError, "principals require token (the admin token)"
+
+        not Enum.all?(principals, &valid_principal?/1) ->
+          raise ArgumentError, "principals must be {token, %GenAgentServer.Scope{}} pairs"
+
+        Enum.uniq(tokens) != tokens ->
+          raise ArgumentError,
+                "every token (admin, runner, principals) must differ from the others"
+
+        length(Enum.uniq_by(principals, fn {_t, scope} -> scope.name end)) != length(principals) ->
+          raise ArgumentError, "principal names must be unique"
 
         runner && runner == token ->
           raise ArgumentError, "runner_token must differ from token"
@@ -1253,6 +1348,9 @@ if Code.ensure_loaded?(Snodo.Server) do
           :ok
       end
     end
+
+    defp valid_principal?({t, %GenAgentServer.Scope{}}) when is_binary(t) and t != "", do: true
+    defp valid_principal?(_), do: false
 
     @impl true
     def check(request, state) do
@@ -1324,15 +1422,25 @@ if Code.ensure_loaded?(Snodo.Server) do
     defp authenticate(_presented, %{token: nil}),
       do: {:ok, %{subject: "gen-agent-server-client", role: :admin}}
 
-    defp authenticate(presented, %{token: token, runner_token: runner_token}) do
+    defp authenticate(presented, %{token: token, runner_token: runner_token} = state) do
       case presented do
         "Bearer " <> given ->
+          # Every principal token is compared, so the time taken does not say
+          # which one matched.
+          scoped =
+            Enum.reduce(Map.get(state, :principals, []), nil, fn {t, scope}, found ->
+              if same?(given, t), do: scope, else: found
+            end)
+
           cond do
             same?(given, token) ->
               {:ok, %{subject: "gen-agent-server-client", role: :admin}}
 
             runner_token && same?(given, runner_token) ->
               {:ok, %{subject: "gen-agent-server-runner", role: :runner}}
+
+            scoped ->
+              {:ok, %{subject: "principal:" <> scoped.name, role: :runner, scope: scoped}}
 
             true ->
               unauthorized()

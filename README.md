@@ -543,9 +543,98 @@ child. A backend whose schema has no `env` option (for example an HTTP
 backend that spawns nothing) is not failed: the manager logs one warning at
 start that agents of that backend inherit the server environment.
 
+For more than one restricted client, see "Scoped principals" below.
+
 Tools: `backends_list`, `options_reference`, `persona_list/get/put/delete`,
 `agent_list/get/start/update/stop/delete/notify`, `run`, `submit`, `job_wait`,
 `job_get`, `job_list`, `job_cancel`, `job_changes`, `monitor`, `usage`.
+
+### Scoped principals
+
+The runner token is one principal shared by everyone who holds it. Scoped
+principals add more restricted clients, each with its own token, each
+reaching only what its scope allows. They are an addition: the admin token,
+the runner token and their behaviour are unchanged, and a server without
+principals behaves exactly as before.
+
+A scoped principal is a runner first. Every runner rule applies (no admin
+tools, `run` must name a persona and may set only runner-safe options, reads
+are redacted, errors carry no backend text). The scope then narrows it:
+
+| | Runner token | Scoped principal |
+|---|---|---|
+| Agents it reaches | every agent with `runner_access: true`, and every runner's `run` agents | agents with `runner_access: true` that are named in `agents` or carry every label in `agent_labels`, plus its own `run` agents |
+| `run` personas | any existing persona | only those in `personas` (none listed: no `run`) |
+| `persona_list` / `persona_get` | all, redacted | only its personas, redacted |
+| Jobs it sees | all, metadata only unless runner-created; a task's jobs only while it reaches the agent | its own, its session agent's, and jobs on agent launches it reaches now; nothing else |
+| Full job details | jobs created with the runner token (not a principal's) | only the jobs it created |
+| `submit`, `agent_notify` | reachable agents | agents in scope |
+| `job_cancel` | jobs of reachable agents | its own jobs, and jobs it can read on agents in scope |
+| `agent_message`, `hook_event`, `monitor`, `usage`, `task_get`, `task_list`, `task_update` | allowed | refused with `scope_unsupported` (not scope-aware yet) |
+
+Configure them with `--principals-file PATH` (or
+`GEN_AGENT_SERVER_PRINCIPALS_FILE`); an admin token is required:
+
+```json
+{
+  "owner-a": {
+    "token_file": "~/.config/gen_agent_server/principals/owner-a",
+    "agent_labels": {"owner": "owner-a"},
+    "agents": ["shared-reviewer"],
+    "personas": ["builder", "reviewer"],
+    "session_agent": "owner-a"
+  }
+}
+```
+
+- `token_file` is created with mode 0600 when missing, like the other token
+  files. Every token (admin, runner, principals) must differ.
+- `agents`, `agent_labels`, `personas` and `session_agent` are optional.
+  Unknown keys are refused, so a typo cannot drop a restriction. Names follow
+  the agent name rules (lower case, `a-z 0-9 _ -`).
+- Embedding: `GenAgentServer.MCP.http_child_spec(principals: [{token, scope}])`
+  with scopes from `GenAgentServer.Scope.new/2`. The Elixir API takes
+  `scope:` on `list_agents`, `get_agent`, `list_personas`, `get_persona`,
+  `submit`, `run`, `notify`, `cancel`, `get_job`, `await` and `list_jobs`.
+  There the scope decides which jobs exist for the caller (others are
+  `unknown_job` or left out); the jobs it returns are full maps. Redaction
+  to metadata is done by the MCP tools.
+
+**Session agent and delegation.** Set `session_agent` to the agent whose
+session holds the principal's token (for example an agent that the host runs
+with this token in its MCP configuration). While that agent runs a job, every
+`submit` or `run` from the principal is a child of that job: the server sets
+`parent_job` itself, so the delegation limits (see "Delegation lineage")
+apply and cannot be skipped by leaving `parent_job` out. Stating a different
+`parent_job` is refused. When the session agent runs no job, calls are
+top-level. The session agent's own jobs are visible to the principal as
+metadata (they are the parents of its jobs); the agent itself is reachable
+only if the scope also selects it.
+
+The server decides by whether the session agent is busy, not by which
+process called. Keep the token in the session agent's configuration only: a
+`run` agent or worker that also holds it would attach its calls to the
+session agent's job (depth 1, so only the fan-out limit binds), and once that
+job ends its calls are top-level with no limits. Under this inference,
+delegation depth is effectively 1. A `session_agent` that is not an agent
+name is refused; one that names no existing agent never runs a job, so every
+call is top-level.
+
+**Revocation and changes.** Scopes are read at start; remove a principal or
+change its scope and restart to apply. A queued job of a principal fails with
+`not_permitted` if its agent leaves the scope before dispatch (runner access
+revoked, the agent replaced by an update, or a label change for an
+`agent_labels` scope). Which principal created a job is kept privately with
+the job (persisted by the job store, never in a response), so a principal
+keeps full details of its jobs across restarts.
+
+**Limits.** Principals run as the same OS user as the server, like the runner
+token: this is defense in depth, not a hard boundary. A principal's `run`
+agents still share the runner token's reach (a plain runner can reach them),
+since the runner token is the wider of the two. The runner token sees a
+principal's jobs on agents it reaches, as metadata only. The principal's
+name is its identity across restarts: a new principal given an old name gets
+full details of the old one's jobs.
 
 ### Monitoring live work
 
