@@ -40,9 +40,9 @@ defmodule GenAgentServer.FakeBackend do
         {:error, {:unknown_option, k}}
 
       nil ->
-        if opts[:mode] not in [nil, :normal, :loud],
-          do: {:error, {:invalid_option, :mode, opts[:mode]}},
-          else: {:ok, %{opts: opts, session_id: nil}}
+        if opts[:mode] in [nil, :normal, :loud],
+          do: {:ok, %{opts: opts, session_id: nil}},
+          else: {:error, {:invalid_option, :mode, opts[:mode]}}
     end
   end
 
@@ -54,6 +54,8 @@ defmodule GenAgentServer.FakeBackend do
   end
 
   @impl true
+  # One clause per scripted prompt of the fake backend.
+  # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
   def prompt(session, prompt) do
     sid = session.session_id || "sess-" <> Integer.to_string(System.unique_integer([:positive]))
 

@@ -311,6 +311,8 @@ defmodule GenAgentServer.CrashingTaskStore do
   # :fail_events - the first write with events returns an error.
   # :fail_after_first - every write but the first returns an error.
   @impl true
+  # A scripted fake reviewer: one clause per prompt.
+  # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
   def commit({db, trip, at}, record, events) do
     cond do
       match?({:inject, _}, at) and events != [] and once?(trip) ->

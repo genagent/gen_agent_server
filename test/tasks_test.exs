@@ -1,6 +1,8 @@
 defmodule GenAgentServer.TasksCase do
   # One suite, run against both stores.
   defmacro __using__(store: store) do
+    # One suite, run against both stores.
+    # credo:disable-for-next-line Credo.Check.Refactor.LongQuoteBlocks
     quote do
       use ExUnit.Case, async: false
 

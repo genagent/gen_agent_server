@@ -31,10 +31,9 @@ defmodule GenAgentServer.Labels do
   """
   @spec validate(term()) :: :ok | {:error, {:invalid_labels, term()}}
   def validate(labels) when is_map(labels) do
-    cond do
-      map_size(labels) > @max_labels -> {:error, {:invalid_labels, :too_many}}
-      true -> Enum.reduce_while(labels, :ok, &check_pair/2)
-    end
+    if map_size(labels) > @max_labels,
+      do: {:error, {:invalid_labels, :too_many}},
+      else: Enum.reduce_while(labels, :ok, &check_pair/2)
   end
 
   def validate(_labels), do: {:error, {:invalid_labels, :not_an_object}}

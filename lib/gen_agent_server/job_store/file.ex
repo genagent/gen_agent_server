@@ -104,6 +104,8 @@ defmodule GenAgentServer.JobStore.File do
             :ok when sync? ->
               # A failed sync reports failure; roll the line back with it.
               with {:error, _} = error <- :file.datasync(io) do
+                # Rollback on each failure path of one append.
+                # credo:disable-for-next-line Credo.Check.Refactor.Nesting
                 with {:ok, _} <- :file.position(io, offset), do: :file.truncate(io)
                 error
               end
