@@ -57,6 +57,11 @@ defmodule GenAgentServer do
     * `:max_concurrent_per_backend` — e.g. `%{"codex" => 2}`.
     * `:max_agents` (32 persistent), `:max_ephemeral` (256 `run` agents),
       `:job_ttl_ms` (1h), `:max_jobs` (1000 retained), `:max_pending` (1000 queued).
+    * `:job_store_timeout_ms` (10000, at most 12000) — how long a submit
+      waits for its acceptance write before it is refused with
+      `job_store_unavailable`, measured from the caller's request, and how
+      long a settled job waits for its outcome write before it is announced
+      anyway.
     * `:max_delegation_depth`, `:max_delegation_children` (unlimited) — limits
       for jobs created with `:parent_job`: how many links deep a delegation
       chain may go, and how many jobs one job may delegate.
@@ -122,6 +127,7 @@ defmodule GenAgentServer do
            :max_pending,
            :max_delegation_depth,
            :max_delegation_children,
+           :job_store_timeout_ms,
            :max_concurrent,
            :max_concurrent_per_backend
          ]),
@@ -531,6 +537,10 @@ defmodule GenAgentServer do
   defp normalize_label(_), do: {:error, :invalid_label}
 
   defp submit_job(agent, prompt, meta, opts) do
+    # Each call into Jobs carries when it was sent: the wait for the
+    # acceptance write is measured from there, inside the call's timeout.
+    meta = Map.put(meta, :sent_at, System.monotonic_time(:millisecond))
+
     # Jobs never waits on the manager: for an agent it has not heard of yet, we
     # look it up and resubmit with what we found.
     case GenServer.call(jobs(opts), {:submit, agent, prompt, meta}, @call) do
@@ -543,7 +553,8 @@ defmodule GenAgentServer do
             e
 
           t ->
-            GenServer.call(jobs(opts), {:submit, agent, prompt, Map.put(meta, :target, t)}, @call)
+            meta = %{meta | sent_at: System.monotonic_time(:millisecond)} |> Map.put(:target, t)
+            GenServer.call(jobs(opts), {:submit, agent, prompt, meta}, @call)
         end
 
       other ->
