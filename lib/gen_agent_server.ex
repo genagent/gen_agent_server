@@ -802,6 +802,63 @@ defmodule GenAgentServer do
     end
   end
 
+  @doc """
+  Subscribe the calling process to the admin job lifecycle feed of the named
+  `:server`: the push form of `job_changes/1`.
+
+  Returns `{:ok, ref, %{"snapshot" => ..., "cursor" => ...}}`. The snapshot and
+  cursor are taken together with the subscription, so no change falls between
+  them. After that the caller receives one message per change, in transition
+  order:
+
+      {:job_change, ref, %{"id" => id, "status" => status, "cursor" => cursor}}
+
+  `"cursor"` is the feed position after that change, usable with
+  `job_changes/1`. Changes are the same as in `job_changes/1`: progress updates
+  and removal of expired jobs send nothing.
+
+  `ref` is also the caller's monitor of the server's jobs process. If that
+  process exits (a server restart), the caller gets
+  `{:DOWN, ref, :process, pid, reason}` and the subscription is over: subscribe
+  again for a fresh snapshot. Its cursor has a new epoch, so a cursor from
+  before the restart reads as `"resync_required"` in `job_changes/1`.
+
+  The server monitors the caller and drops the subscription when it exits.
+  Messages are not buffered beyond the caller's mailbox.
+
+  `:limit` bounds the active jobs in the snapshot (1-50, default 10).
+  Returns `{:error, :invalid_limit}`, or `{:error, :invalid_role}` for roles
+  other than the default `:admin`.
+  """
+  def subscribe_job_changes(opts \\ []) do
+    limit = Keyword.get(opts, :limit, 10)
+    name = jobs(opts)
+
+    cond do
+      Keyword.get(opts, :role, :admin) != :admin ->
+        {:error, :invalid_role}
+
+      not is_integer(limit) or limit not in 1..50 ->
+        {:error, :invalid_limit}
+
+      pid = GenServer.whereis(name) ->
+        ref = Process.monitor(pid)
+        GenServer.call(pid, {:subscribe_changes, self(), ref, limit})
+
+      true ->
+        exit({:noproc, {GenServer, :call, [name, :subscribe_changes, 5_000]}})
+    end
+  end
+
+  @doc """
+  End a subscription from `subscribe_job_changes/1` and remove its monitor.
+  Messages already sent stay in the caller's mailbox. Unknown refs return `:ok`.
+  """
+  def unsubscribe_job_changes(ref, opts \\ []) when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+    GenServer.call(jobs(opts), {:unsubscribe_changes, self(), ref})
+  end
+
   @doc "Cancel a queued job or interrupt a running one."
   def cancel(job_id, opts \\ []) do
     msg =
