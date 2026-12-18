@@ -29,7 +29,7 @@ defmodule GenAgentServer.Scope do
     * **Tools that are not scope-aware yet** (`agent_message`, `monitor`,
       `usage`, the `task_*` tools) are refused.
 
-  Built from configuration with `new/2`; see the README section "Scoped
+  Built from configuration with `new/2`; see the MCP server guide section "Scoped
   principals".
   """
 

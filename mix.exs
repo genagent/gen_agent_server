@@ -12,6 +12,7 @@ defmodule GenAgentServer.MixProject do
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       deps: deps(),
+      aliases: aliases(),
       dialyzer: [
         plt_file: {:no_warn, "_build/dev/dialyxir_#{System.otp_release()}.plt"},
         plt_add_apps: [:mix]
@@ -20,9 +21,49 @@ defmodule GenAgentServer.MixProject do
         "A general agent runner on GenAgent: personas, persistent agents, jobs, and an optional MCP interface.",
       source_url: @source_url,
       package: package(),
-      docs: [
-        main: "readme",
-        extras: ["README.md", "CHANGELOG.md", "docs/LAYERING.md", "LICENSE"]
+      docs: docs()
+    ]
+  end
+
+  def cli, do: [preferred_envs: [quality: :test]]
+
+  defp aliases do
+    [
+      quality: [
+        "hex.audit",
+        "deps.unlock --check-unused",
+        "format --check-formatted",
+        "compile --warnings-as-errors",
+        "credo --strict",
+        "test --warnings-as-errors",
+        "gas.contract"
+      ],
+      "quality.types": ["dialyzer"],
+      # The bin/gas contract checks: the job watcher and the provider hook
+      # command against loopback HTTP servers.
+      "gas.contract": [
+        "cmd python3 -I test/gas_watch_test.py",
+        "cmd python3 -I test/gas_hook_test.py"
+      ]
+    ]
+  end
+
+  defp docs do
+    [
+      main: "readme",
+      source_ref: "v#{@version}",
+      source_url: @source_url,
+      extras: [
+        "README.md",
+        "guides/library.md",
+        "guides/mcp-server.md",
+        "guides/plugins.md",
+        "docs/LAYERING.md",
+        "CHANGELOG.md"
+      ],
+      groups_for_extras: [
+        Guides: ~r{guides/},
+        Design: ["docs/LAYERING.md"]
       ]
     ]
   end
@@ -30,8 +71,15 @@ defmodule GenAgentServer.MixProject do
   defp package do
     [
       licenses: ["MIT"],
-      links: %{"GitHub" => @source_url, "Changelog" => @source_url <> "/blob/main/CHANGELOG.md"},
-      files: ~w(lib bin priv mix.exs README.md CHANGELOG.md LICENSE docs/LAYERING.md)
+      links: %{
+        "GitHub" => @source_url,
+        "Changelog" => @source_url <> "/blob/main/CHANGELOG.md",
+        "Docs" => "https://hexdocs.pm/gen_agent_server"
+      },
+      # Beyond the standard set: priv holds the bundled default config that
+      # `mix gen_agent_server.serve` reads at runtime, and bin holds `gas`,
+      # the client and provider hook command the server points agents at.
+      files: ~w(lib priv bin .formatter.exs mix.exs README.md LICENSE CHANGELOG.md)
     ]
   end
 
