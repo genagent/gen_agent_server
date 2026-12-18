@@ -21,7 +21,8 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
     * `--task-state PATH` — experimental: enable tasks, kept in a SQLite file
       (or set `GEN_AGENT_SERVER_TASK_STATE`; needs the optional `:exqlite`
       dependency). Disabled by default.
-    * `--config PATH` — JSON with `base`, `personas`, `agents` (defaults to the
+    * `--config PATH` — JSON with `base`, `personas`, `agents` and optional
+      `delegation` limits (`max_depth`, `max_children`) (defaults to the
       bundled `priv/default_config.json`).
     * `--workdir PATH` — base working directory for agents (default
       `$GEN_AGENT_SERVER_WORKDIR` or the current directory).
@@ -234,9 +235,33 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
             agents: config["agents"] || %{},
             scrub_env: scrub_env(opts),
             hooks: hooks
-          ]
+          ] ++ delegation_limits(config["delegation"])
       )
   end
+
+  # Optional "delegation": {"max_depth": N, "max_children": N} in the config
+  # file. Absent keys leave that limit off.
+  defp delegation_limits(nil), do: []
+
+  defp delegation_limits(%{} = limits) do
+    case Map.keys(limits) -- ["max_depth", "max_children"] do
+      [] -> :ok
+      unknown -> Mix.raise("config delegation has unknown key(s): #{Enum.join(unknown, ", ")}")
+    end
+
+    for {key, opt} <- [
+          {"max_depth", :max_delegation_depth},
+          {"max_children", :max_delegation_children}
+        ],
+        Map.has_key?(limits, key) do
+      case limits[key] do
+        n when is_integer(n) and n >= 0 -> {opt, n}
+        _ -> Mix.raise("config delegation.#{key} must be a non-negative integer")
+      end
+    end
+  end
+
+  defp delegation_limits(_), do: Mix.raise("config delegation must be an object")
 
   defp task_store(path, others) do
     if Enum.any?(others, &(&1 && Path.expand(&1) == Path.expand(path))),

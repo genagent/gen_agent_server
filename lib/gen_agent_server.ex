@@ -57,6 +57,9 @@ defmodule GenAgentServer do
     * `:max_concurrent_per_backend` — e.g. `%{"codex" => 2}`.
     * `:max_agents` (32 persistent), `:max_ephemeral` (256 `run` agents),
       `:job_ttl_ms` (1h), `:max_jobs` (1000 retained), `:max_pending` (1000 queued).
+    * `:max_delegation_depth`, `:max_delegation_children` (unlimited) — limits
+      for jobs created with `:parent_job`: how many links deep a delegation
+      chain may go, and how many jobs one job may delegate.
     * `:hooks` — experimental provider hooks for agents with the server
       option `"hooks" => true` (Claude only): `url:` this server's MCP URL and
       `token_file:` the runner token file the hook authenticates with (both
@@ -106,6 +109,8 @@ defmodule GenAgentServer do
            :vm_stopping?,
            :max_jobs,
            :max_pending,
+           :max_delegation_depth,
+           :max_delegation_children,
            :max_concurrent,
            :max_concurrent_per_backend
          ]),
@@ -460,6 +465,12 @@ defmodule GenAgentServer do
   A non-nil `:label` must be a UTF-8 binary, atom or number. Atoms and
   numbers become strings. Other values return `{:error, :invalid_label}`
   before admission.
+
+  `:parent_job` marks the job as delegated from that running job: the new job
+  records `"parent_job"`, `"root_job"` and `"depth"`, and the delegation
+  limits apply (`{:error, {:delegation_limit, :depth | :children, max}}`). A
+  parent that is unknown, not visible to the caller or not running returns
+  `{:error, {:invalid_parent_job, :unknown | :not_running}}`.
   """
   def submit(agent, prompt, opts \\ []) when is_binary(prompt) do
     with {:ok, label} <- normalize_label(opts[:label]) do
@@ -470,8 +481,8 @@ defmodule GenAgentServer do
 
   # `:task_id` and `:incarnation` mark a job as a task's own. Only the Tasks
   # process sets them, and it never submits as a runner.
-  defp submit_meta_keys(:runner), do: [:ephemeral, :actor]
-  defp submit_meta_keys(_actor), do: [:ephemeral, :actor, :incarnation, :task_id]
+  defp submit_meta_keys(:runner), do: [:ephemeral, :actor, :parent_job]
+  defp submit_meta_keys(_actor), do: [:ephemeral, :actor, :incarnation, :task_id, :parent_job]
 
   defp normalize_label(nil), do: {:ok, nil}
 
@@ -520,7 +531,7 @@ defmodule GenAgentServer do
   @doc """
   The subagent primitive: start a throwaway agent (from `:persona`,
   `:backend`, `:options`), submit `prompt`, and dispose of the agent when the
-  job finishes. Returns `{:ok, job_id}`.
+  job finishes. Returns `{:ok, job_id}`. Takes `:parent_job` like `submit/3`.
   """
   def run(prompt, opts \\ []) do
     attrs = %{
@@ -531,7 +542,8 @@ defmodule GenAgentServer do
       "runner" => opts[:actor] == :runner
     }
 
-    with {:ok, agent, inc} <- GenServer.call(manager(opts), {:agent_start_run, attrs}, @call) do
+    with :ok <- check_lineage(opts),
+         {:ok, agent, inc} <- GenServer.call(manager(opts), {:agent_start_run, attrs}, @call) do
       case submit(agent, prompt, Keyword.put(opts, :ephemeral, true)) do
         {:ok, id} ->
           {:ok, id}
@@ -540,6 +552,16 @@ defmodule GenAgentServer do
           GenServer.call(manager(opts), {:agent_dispose, agent, inc}, @call)
           error
       end
+    end
+  end
+
+  # Refuse a bad parent_job before starting a throwaway agent for it.
+  defp check_lineage(opts) do
+    if Keyword.has_key?(opts, :parent_job) and not is_nil(opts[:parent_job]) do
+      meta = %{parent_job: opts[:parent_job], actor: opts[:actor]}
+      GenServer.call(jobs(opts), {:check_lineage, meta}, @call)
+    else
+      :ok
     end
   end
 

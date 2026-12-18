@@ -92,6 +92,19 @@ defmodule GenAgentServer.PublicError do
     do:
       "invalid value for label #{inspect(label(key))}: a string of at most #{GenAgentServer.Labels.max_value_bytes()} bytes without control characters"
 
+  def describe({:invalid_parent_job, :unknown}),
+    do: "parent_job is not a job this client can see (invalid_parent_job)"
+
+  def describe({:invalid_parent_job, :not_running}),
+    do: "parent_job is not running: only a running job can delegate (invalid_parent_job)"
+
+  def describe({:delegation_limit, :depth, max}),
+    do:
+      "delegation limit reached: chains of delegated jobs may be at most #{max} deep (delegation_limit)"
+
+  def describe({:delegation_limit, :children, max}),
+    do: "delegation limit reached: one job may delegate at most #{max} jobs (delegation_limit)"
+
   def describe({:invalid_message, :from}),
     do: "from must be 1 to 64 bytes of printable text without double quotes"
 
