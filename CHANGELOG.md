@@ -1,11 +1,23 @@
 # Changelog
 
-## 0.7.0 (unreleased)
+## Unreleased
 
-A new server. Versions up to 0.6.0 were an Ensemble-based server; 0.7.0
+Changes since 0.6.0, the last release. `mix.exs` says 0.7.0, but nothing
+after 0.6.0 has been tagged or published: depend on this repository by git
+ref until a release is cut.
+
+A new server. Versions up to 0.6.0 were an Ensemble-based server; this
 replaces it with the agent runner described in the README. Nothing is
 carried over: the old code is on the `archive/ensemble-server` branch and
 the `ensemble-server-final` tag.
+
+### Breaking changes
+
+- `GenAgent.stop(name)` with GenAgent's default supervisor no longer stops
+  a server agent (it returns `{:error, :not_found}`). Use
+  `GenAgentServer.stop_agent/2`, or
+  `GenAgent.stop(name, GenAgentServer.Agents)` (`MyServer.Agents` for an
+  instance named `MyServer`). (#200)
 
 ### Runner
 
@@ -45,6 +57,11 @@ the `ensemble-server-final` tag.
   running Claude agents through provider hooks (experimental).
 - Turns are refused before dispatch when the agent's working directory is
   missing.
+- Agents run under the server's own supervisor (`<name>.Agents`, with
+  prompt tasks under `<name>.AgentTasks`) and stop with the server. An
+  in-VM restart relaunches them from their saved sessions instead of
+  quarantining them as `already_started`; a crashed manager is replaced by
+  one that stops the old agents and relaunches them. (#200)
 
 ### Access
 
