@@ -1,4 +1,6 @@
 defmodule GenAgentServer.Manager do
+  # How long agents left by a previous manager get to stop before they are killed.
+  @previous_agents_shutdown_ms 5_000
   @moduledoc false
   # Owns personas and agents. Persists both through the configured store,
   # starts agents with their backend session resumed, monitors them, and
@@ -1096,16 +1098,45 @@ defmodule GenAgentServer.Manager do
 
   defp stop_previous_agents(%{agent_supervisor: nil}), do: :ok
 
+  # All at once with one deadline, as a supervisor shutdown would, rather
+  # than one terminate_child after another: each agent may take up to its
+  # shutdown timeout. An exit signal from a process other than the parent
+  # does not stop a trapping agent, so each gets a `:sys.terminate/3` (which
+  # runs its cleanup) from a helper process; the supervisor drops each
+  # temporary child as it exits. Agents still running at the deadline are
+  # killed.
   defp stop_previous_agents(%{agent_supervisor: sup}) do
-    for {_, pid, _, _} <- DynamicSupervisor.which_children(sup), is_pid(pid) do
-      names = Registry.keys(GenAgent.Registry, pid)
-      DynamicSupervisor.terminate_child(sup, pid)
-      # Registry unregistration follows the exit; wait for it so the name is
-      # free when boot launches the agent again.
-      Enum.each(names, &wait_unregistered(&1, pid))
-    end
+    pids = for {_, pid, _, _} <- DynamicSupervisor.which_children(sup), is_pid(pid), do: pid
+    mons = Map.new(pids, &{Process.monitor(&1), &1})
 
-    :ok
+    Enum.each(pids, fn pid ->
+      spawn(fn ->
+        try do
+          :sys.terminate(pid, :shutdown, :infinity)
+        catch
+          :exit, _ -> :ok
+        end
+      end)
+    end)
+
+    deadline = System.monotonic_time(:millisecond) + @previous_agents_shutdown_ms
+    await_down(mons, deadline)
+  end
+
+  defp await_down(mons, _deadline) when map_size(mons) == 0, do: :ok
+
+  defp await_down(mons, deadline) do
+    left = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {:DOWN, mon, :process, _pid, _} when is_map_key(mons, mon) ->
+        await_down(Map.delete(mons, mon), deadline)
+    after
+      left ->
+        Enum.each(mons, fn {_, pid} -> Process.exit(pid, :kill) end)
+        for {mon, _} <- mons, do: receive(do: ({:DOWN, ^mon, _, _, _} -> :ok))
+        :ok
+    end
   end
 
   defp resume_fallback?({:resume_unsupported, _backend}, _sid), do: true

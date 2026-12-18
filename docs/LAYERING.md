@@ -18,7 +18,7 @@ gen_agent_claude 0.6 and gen_agent_codex 0.9):
 
 | Former gap | Former workaround in gen_agent_server | What replaced it |
 | --- | --- | --- |
-| `resume_session/2` was a callback nothing called | `Resumable` built wrapper backend modules at runtime | `GenAgent.start_agent(..., resume: session_id)`. The server adds policy: `{:resume_unsupported, _}` logs a warning, starts fresh and saves the cleared id; invalid stored ids are cleared; other startup failures are surfaced. The bundled adapters defer the real resume to the first prompt; a missing conversation now arrives as `%GenAgent.Backend.Error{kind: :session_not_found}` (see below) |
+| `resume_session/2` was a callback nothing called | `Resumable` built wrapper backend modules at runtime | gen_agent's `resume: session_id` start option (the server starts agents with `GenAgent.child_spec/2` under its own supervisor). The server adds policy: `{:resume_unsupported, _}` logs a warning, starts fresh and saves the cleared id; invalid stored ids are cleared; other startup failures are surfaced. The bundled adapters defer the real resume to the first prompt; a missing conversation now arrives as `%GenAgent.Backend.Error{kind: :session_not_found}` (see below) |
 | Backends didn't describe their options | `Backends.@builtin` hard-coded enum/reserved keys; `MCP.References` hand-wrote option docs; validation ran through `start_session/1` | `GenAgent.Backend.options_schema/1` drives enum conversion, reserved (`internal: true`) keys and the `options_reference` tool; `GenAgent.Backend.validate_options/2` validates. The `start_session/1` probe remains for backends without a schema or `check_options/1` (a schema alone cannot express every rule), and `atom_values`/`reserved` for custom backends without a schema |
 | Usage shape differed by backend; Claude's translator dropped cache counters | `Jobs` read Claude cache tokens from the raw terminal event; `Usage` accepted legacy key aliases | Normalized usage keys (`input_tokens` inclusive of cache, `cached_input_tokens`, `cache_write_input_tokens`, ...) from every adapter; the server reads only those |
 | Session id only known on a completed result | the manager persisted it from `handle_response/3` | The `:session` event delivers it mid-turn; the server agent's `c:GenAgent.handle_stream_event/2` callback hands it to the manager at once, so a watchdog kill, interrupt or restart resumes the same conversation |
@@ -45,7 +45,8 @@ This is the `gen_agent_app` + `gen_agent_server` from the gen_agent roadmap,
 in one package with an internal boundary:
 
 - **Runtime core** (no protocol knowledge): `Manager` (named agent
-  definitions, incarnations, crash restart with session resume, store),
+  definitions, incarnations, crash restart with session resume, store; its
+  agents run under the server's own supervisor and stop with it),
   `Jobs` (invocation lifecycle, non-destructive reads, expiry, cancellation
   contract, admission limits), `Persona` (layered options, `extends`),
   `Backends` (registry, schema-driven conversion and validation), `Store`,

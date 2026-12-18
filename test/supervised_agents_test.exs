@@ -95,9 +95,52 @@ defmodule GenAgentServer.SupervisedAgentsTest do
     end)
 
     assert healthy?("a") and healthy?("b")
+    refute Process.alive?(old)
     refute GenAgent.whereis("a") in [nil, old]
     assert length(DynamicSupervisor.which_children(Module.concat(@name, Agents))) == 2
     assert {:ok, %{"status" => "completed"}} = GenAgentServer.ask("a", "hi", @opts)
+  end
+
+  @tag :tmp_dir
+  test "a manager crash mid-turn and run agents: the turn ends, the agent serves again",
+       %{tmp_dir: dir} do
+    start_supervised!(
+      {GenAgentServer, server_opts(dir) ++ [personas: %{"p" => %{}}]},
+      restart: :temporary
+    )
+
+    {:ok, _} = GenAgentServer.start_agent("a", @opts)
+    {:ok, busy} = GenAgentServer.submit("a", "slow:2500", @opts)
+    {:ok, sub} = GenAgentServer.run("slow:2500", [persona: "p"] ++ @opts)
+
+    wait_until(fn ->
+      Enum.all?([busy, sub], fn id ->
+        match?({:ok, %{"status" => "running"}}, GenAgentServer.get_job(id, @opts))
+      end)
+    end)
+
+    {:ok, %{"agent" => run_agent}} = GenAgentServer.get_job(sub, @opts)
+    assert GenAgent.whereis(run_agent)
+    agents = Module.concat(@name, Agents)
+    assert length(DynamicSupervisor.which_children(agents)) == 2
+
+    manager = Process.whereis(Module.concat(@name, Manager))
+    Process.exit(manager, :kill)
+
+    wait_until(fn ->
+      pid = Process.whereis(Module.concat(@name, Manager))
+      is_pid(pid) and pid != manager and healthy?("a")
+    end)
+
+    # The run agent is stopped and not relaunched; the persistent agent is.
+    assert GenAgent.whereis(run_agent) == nil
+    assert length(DynamicSupervisor.which_children(agents)) == 1
+    refute run_agent in Enum.map(GenAgent.list(), &elem(&1, 0))
+    assert {:ok, %{"status" => "completed"}} = GenAgentServer.ask("a", "hi", @opts)
+
+    # The in-VM restart stops every agent of the server.
+    stop_supervised!(@name)
+    assert GenAgent.whereis("a") == nil
   end
 
   @tag :tmp_dir
