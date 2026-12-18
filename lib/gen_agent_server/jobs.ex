@@ -230,9 +230,9 @@ defmodule GenAgentServer.Jobs do
 
         priv = %{
           created_by: if(meta[:actor] == :runner, do: :runner, else: :admin),
-          # The scoped principal that created the job, and its scope, checked
-          # again at dispatch. Not persisted: a queued job does not survive a
-          # restart, and the principal is not part of any response.
+          # The scoped principal that created the job (persisted by the job
+          # store, never part of a response) and its scope, checked again at
+          # dispatch (not persisted: a queued job does not survive a restart).
           principal: meta[:scope] && meta[:scope].name,
           scope: meta[:scope],
           prompt: prompt,
@@ -313,8 +313,8 @@ defmodule GenAgentServer.Jobs do
 
   # A runner may cancel only jobs of agents it can reach, decided here against
   # the current target; anything else looks like an unknown job.
-  # A scoped principal may cancel jobs on agents its scope reaches now, and its
-  # own jobs of a finished run.
+  # A scoped principal may cancel its own jobs, and jobs it can read: those of
+  # the agent launch its scope reaches now (same incarnation).
   def handle_call({:cancel, id, {:scoped, scope}}, from, s) do
     case :ets.lookup(s.table, id) do
       [{_, %{"agent" => agent, "status" => st}, priv}] ->
@@ -324,7 +324,9 @@ defmodule GenAgentServer.Jobs do
               st in @terminal and not priv.task and priv[:principal] == scope.name
 
             target ->
-              Scope.reaches?(scope, agent, target) and same_task_agent?(priv, target)
+              priv[:principal] == scope.name or
+                (Scope.reaches?(scope, agent, target) and
+                   priv.incarnation == target.incarnation)
           end
 
         if reachable?,

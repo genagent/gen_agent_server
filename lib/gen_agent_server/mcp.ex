@@ -375,7 +375,6 @@ if Code.ensure_loaded?(Snodo.Server) do
             GenAgentServer.notify(n, e,
               actor: GenAgentServer.MCP.Helpers.actor(ctx),
               scope: GenAgentServer.MCP.Helpers.scope(ctx),
-              scope: GenAgentServer.MCP.Helpers.scope(ctx),
               server: GenAgentServer.MCP.instance()
             ),
             & &1,
@@ -408,7 +407,6 @@ if Code.ensure_loaded?(Snodo.Server) do
             GenAgentServer.message(n, text,
               from: a["from"],
               actor: GenAgentServer.MCP.Helpers.actor(ctx),
-              scope: GenAgentServer.MCP.Helpers.scope(ctx),
               scope: GenAgentServer.MCP.Helpers.scope(ctx),
               server: GenAgentServer.MCP.instance()
             ),
@@ -448,7 +446,6 @@ if Code.ensure_loaded?(Snodo.Server) do
             GenAgentServer.hook_event(n, event,
               generation: a["generation"],
               actor: GenAgentServer.MCP.Helpers.actor(ctx),
-              scope: GenAgentServer.MCP.Helpers.scope(ctx),
               scope: GenAgentServer.MCP.Helpers.scope(ctx),
               server: GenAgentServer.MCP.instance()
             ),
@@ -918,7 +915,6 @@ if Code.ensure_loaded?(Snodo.Server) do
             GenAgentServer.cancel(id,
               actor: GenAgentServer.MCP.Helpers.actor(ctx),
               scope: GenAgentServer.MCP.Helpers.scope(ctx),
-              scope: GenAgentServer.MCP.Helpers.scope(ctx),
               server: GenAgentServer.MCP.instance()
             ),
             &%{"job" => GenAgentServer.MCP.Helpers.project_job(&1, ctx)},
@@ -1169,8 +1165,11 @@ if Code.ensure_loaded?(Snodo.Server) do
     # of the jobs it created.
     defp full_details?(job, ctx) do
       case scope(ctx) do
+        # Jobs of scoped principals are recorded as runner jobs, but the
+        # plain runner token sees them as metadata only.
         nil ->
-          GenAgentServer.job_created_by(job["id"], server: instance()) == :runner
+          GenAgentServer.job_created_by(job["id"], server: instance()) == :runner and
+            is_nil(GenAgentServer.job_private(job["id"], :principal, server: instance()))
 
         scope ->
           GenAgentServer.job_private(job["id"], :principal, server: instance()) == scope.name

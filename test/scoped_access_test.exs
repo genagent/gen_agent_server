@@ -84,6 +84,9 @@ defmodule GenAgentServer.ScopedAccessTest do
       assert {:error, _} = Scope.new("a", %{"personas" => [1]})
       assert {:error, _} = Scope.new("a", %{"agent_labels" => %{"bad key" => "v"}})
       assert {:error, _} = Scope.new("a", %{"session_agent" => 1})
+      # Agent names follow the agent name rules, so a typo is refused.
+      assert {:error, _} = Scope.new("a", %{"session_agent" => "Lead"})
+      assert {:error, _} = Scope.new("a", %{"agents" => ["Named"]})
       assert {:error, _} = Scope.new("a", "nope")
     end
   end
@@ -269,9 +272,46 @@ defmodule GenAgentServer.ScopedAccessTest do
       admin_summary = Enum.find(summaries, &(&1["id"] == admin_job))
       refute Map.has_key?(admin_summary, "progress")
 
-      # A runner's view of the principal's job is the existing one: runner-created.
-      assert {false, %{"job" => %{"prompt" => "mine"}}} =
-               call(ctx.runner, "job_get", %{"job_id" => own})
+      # The plain runner token sees a principal's job as metadata only.
+      assert {false, %{"job" => runner_view}} = call(ctx.runner, "job_get", %{"job_id" => own})
+      refute Map.has_key?(runner_view, "prompt")
+      refute Map.has_key?(runner_view, "result")
+    end
+
+    test "Elixir API job reads honour the scope", ctx do
+      {:ok, other_job} = GenAgentServer.submit("b-own", "hi")
+      {:ok, _} = GenAgentServer.await(other_job, 5_000)
+
+      assert {:error, {:unknown_job, ^other_job}} =
+               GenAgentServer.get_job(other_job, scope: ctx.a)
+
+      assert {:error, {:unknown_job, _}} =
+               GenAgentServer.get_job(other_job, scope: ctx.a, view: :summary)
+
+      assert {:error, {:unknown_job, _}} = GenAgentServer.await(other_job, 1_000, scope: ctx.a)
+      assert {:ok, %{"id" => ^other_job}} = GenAgentServer.get_job(other_job, scope: ctx.b)
+      assert {:ok, %{"id" => ^other_job}} = GenAgentServer.await(other_job, 1_000, scope: ctx.b)
+    end
+
+    test "cancel follows read access when an agent name is reused", ctx do
+      {:ok, _} = GenAgentServer.start_agent("x", runner_access: true, labels: %{"owner" => "b"})
+      {:ok, job} = GenAgentServer.submit("x", "hi", scope: ctx.b)
+      {:ok, _} = GenAgentServer.await(job, 5_000)
+      assert {false, _} = call(ctx.cb, "job_get", %{"job_id" => job})
+
+      :ok = GenAgentServer.delete_agent("x")
+      {:ok, _} = GenAgentServer.start_agent("x", runner_access: true, labels: %{"owner" => "a"})
+
+      # A reaches the new "x" but not the job of the old one: reads and cancel
+      # both say unknown.
+      assert {true, read} = call(ctx.ca, "job_get", %{"job_id" => job})
+      assert {true, cancel} = call(ctx.ca, "job_cancel", %{"job_id" => job})
+      assert read =~ "unknown_job" and cancel =~ "unknown_job"
+      refute cancel =~ "completed"
+
+      # B no longer reaches "x" but may still cancel (a no-op) its own job.
+      assert {false, %{"job" => %{"status" => "completed"}}} =
+               call(ctx.cb, "job_cancel", %{"job_id" => job})
     end
 
     test "tools that are not scope-aware are refused", ctx do
@@ -369,6 +409,10 @@ defmodule GenAgentServer.ScopedAccessTest do
                call(co, "run", %{"prompt" => "hi", "persona" => "p"})
 
       assert text =~ "delegation_limit"
+
+      # The refused run left no agent behind.
+      assert {false, list} = call(co, "agent_list", %{})
+      assert names(list) == ["w1", "w2"]
 
       # Stating another parent is refused.
       {:ok, other} = GenAgentServer.submit("w2", "slow:2000")

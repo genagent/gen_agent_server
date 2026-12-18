@@ -600,7 +600,9 @@ defmodule GenAgentServer do
   """
   def await(job_id, timeout \\ 300_000, opts \\ []) do
     with {:ok, view} <- job_view(opts),
-         {:ok, job} <- GenServer.call(jobs(opts), {:await, job_id, timeout}, timeout + 5_000) do
+         :ok <- scope_visible(job_id, opts),
+         {:ok, job} <- GenServer.call(jobs(opts), {:await, job_id, timeout}, timeout + 5_000),
+         :ok <- scope_visible(job_id, opts) do
       {:ok, GenAgentServer.JobView.apply(job, view)}
     end
   end
@@ -610,7 +612,8 @@ defmodule GenAgentServer do
   status, timestamps and numeric progress counters.
   """
   def get_job(job_id, opts \\ []) do
-    with {:ok, view} <- job_view(opts) do
+    with {:ok, view} <- job_view(opts),
+         :ok <- scope_visible(job_id, opts) do
       table = GenAgentServer.Jobs.table(jobs(opts))
 
       case view do
@@ -694,6 +697,21 @@ defmodule GenAgentServer do
   def job_visible_to_scope?(job_id, %Scope{} = scope, opts \\ []),
     do: scoped_jobs([%{"id" => job_id}], scope, opts) != []
 
+  # With `:scope`, a job the principal may not read is an unknown job.
+  defp scope_visible(_job_id, name) when is_atom(name), do: :ok
+
+  defp scope_visible(job_id, opts) do
+    case opts[:scope] do
+      %Scope{} = scope ->
+        if job_visible_to_scope?(job_id, scope, opts),
+          do: :ok,
+          else: {:error, {:unknown_job, job_id}}
+
+      nil ->
+        :ok
+    end
+  end
+
   defp scoped_jobs(list, scope, opts) do
     table = GenAgentServer.Jobs.table(jobs(opts))
 
@@ -704,12 +722,13 @@ defmodule GenAgentServer do
         :exit, _ -> %{}
       end
 
+    # Reads only the agent name and the private row, not the whole job.
     Enum.filter(list, fn %{"id" => id} ->
-      case :ets.lookup(table, id) do
-        [{_, job, priv}] ->
+      case :ets.select(table, [{{id, :"$1", :"$2"}, [], [{{{:map_get, "agent", :"$1"}, :"$2"}}]}]) do
+        [{agent, priv}] ->
           priv[:principal] == scope.name or
-            (is_binary(scope.session_agent) and job["agent"] == scope.session_agent) or
-            (is_binary(priv[:incarnation]) and reachable[job["agent"]] == priv.incarnation)
+            (is_binary(scope.session_agent) and agent == scope.session_agent) or
+            (is_binary(priv[:incarnation]) and reachable[agent] == priv.incarnation)
 
         [] ->
           false
@@ -718,11 +737,12 @@ defmodule GenAgentServer do
   end
 
   # The access role of a call: `{:scoped, scope}` when a scope is given,
-  # else `:role` (or `:actor`) as before.
+  # else `:role` as given, or for `:actor` (as before) `:runner` or `:admin`.
   defp role(opts, key \\ :role) do
-    case opts[:scope] do
-      %Scope{} = scope -> {:scoped, scope}
-      nil -> if(opts[key] == :runner, do: :runner, else: Keyword.get(opts, key, :admin))
+    case {opts[:scope], key} do
+      {%Scope{} = scope, _} -> {:scoped, scope}
+      {nil, :actor} -> if(opts[:actor] == :runner, do: :runner, else: :admin)
+      {nil, :role} -> Keyword.get(opts, :role, :admin)
     end
   end
 

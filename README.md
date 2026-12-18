@@ -567,9 +567,10 @@ are redacted, errors carry no backend text). The scope then narrows it:
 | `run` personas | any existing persona | only those in `personas` (none listed: no `run`) |
 | `persona_list` / `persona_get` | all, redacted | only its personas, redacted |
 | Jobs it sees | all, metadata only unless runner-created; a task's jobs only while it reaches the agent | its own, its session agent's, and jobs on agent launches it reaches now; nothing else |
-| Full job details | runner-created jobs | only the jobs it created |
-| `submit`, `agent_notify`, `job_cancel` | reachable agents | agents in scope; its own jobs of a finished `run` |
-| `agent_message`, `monitor`, `usage`, `task_get`, `task_list`, `task_update` | allowed | refused with `scope_unsupported` (not scope-aware yet) |
+| Full job details | jobs created with the runner token (not a principal's) | only the jobs it created |
+| `submit`, `agent_notify` | reachable agents | agents in scope |
+| `job_cancel` | jobs of reachable agents | its own jobs, and jobs it can read on agents in scope |
+| `agent_message`, `hook_event`, `monitor`, `usage`, `task_get`, `task_list`, `task_update` | allowed | refused with `scope_unsupported` (not scope-aware yet) |
 
 Configure them with `--principals-file PATH` (or
 `GEN_AGENT_SERVER_PRINCIPALS_FILE`); an admin token is required:
@@ -594,7 +595,10 @@ Configure them with `--principals-file PATH` (or
 - Embedding: `GenAgentServer.MCP.http_child_spec(principals: [{token, scope}])`
   with scopes from `GenAgentServer.Scope.new/2`. The Elixir API takes
   `scope:` on `list_agents`, `get_agent`, `list_personas`, `get_persona`,
-  `submit`, `run`, `notify`, `cancel` and the job reads.
+  `submit`, `run`, `notify`, `cancel`, `get_job`, `await` and `list_jobs`.
+  There the scope decides which jobs exist for the caller (others are
+  `unknown_job` or left out); the jobs it returns are full maps. Redaction
+  to metadata is done by the MCP tools.
 
 **Session agent and delegation.** Set `session_agent` to the agent whose
 session holds the principal's token (for example an agent that the host runs
@@ -607,6 +611,15 @@ top-level. The session agent's own jobs are visible to the principal as
 metadata (they are the parents of its jobs); the agent itself is reachable
 only if the scope also selects it.
 
+The server decides by whether the session agent is busy, not by which
+process called. Keep the token in the session agent's configuration only: a
+`run` agent or worker that also holds it would attach its calls to the
+session agent's job (depth 1, so only the fan-out limit binds), and once that
+job ends its calls are top-level with no limits. Under this inference,
+delegation depth is effectively 1. A `session_agent` that is not an agent
+name is refused; one that names no existing agent never runs a job, so every
+call is top-level.
+
 **Revocation and changes.** Scopes are read at start; remove a principal or
 change its scope and restart to apply. A queued job of a principal fails with
 `not_permitted` if its agent leaves the scope before dispatch (runner access
@@ -618,7 +631,10 @@ keeps full details of its jobs across restarts.
 **Limits.** Principals run as the same OS user as the server, like the runner
 token: this is defense in depth, not a hard boundary. A principal's `run`
 agents still share the runner token's reach (a plain runner can reach them),
-since the runner token is the wider of the two.
+since the runner token is the wider of the two. The runner token sees a
+principal's jobs on agents it reaches, as metadata only. The principal's
+name is its identity across restarts: a new principal given an old name gets
+full details of the old one's jobs.
 
 ### Monitoring live work
 

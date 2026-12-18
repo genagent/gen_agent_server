@@ -61,13 +61,13 @@ defmodule GenAgentServer.Scope do
 
     with :ok <- check(is_binary(name) and Regex.match?(@name_re, name), "invalid principal name"),
          [] <- Map.keys(config) -- known,
-         {:ok, agents} <- names(config["agents"], "agents"),
-         {:ok, personas} <- names(config["personas"], "personas"),
+         {:ok, agents} <- names(config["agents"], "agents", &agent_name?/1),
+         {:ok, personas} <- names(config["personas"], "personas", &is_binary/1),
          labels = config["agent_labels"] || %{},
          session_agent = config["session_agent"],
          :ok <-
            check(
-             is_nil(session_agent) or is_binary(session_agent),
+             is_nil(session_agent) or agent_name?(session_agent),
              "session_agent must be an agent name"
            ),
          :ok <-
@@ -119,15 +119,19 @@ defmodule GenAgentServer.Scope do
   defp principal(%{principal: p}), do: p
   defp principal(_), do: nil
 
-  defp names(nil, _key), do: {:ok, []}
+  defp names(nil, _key, _valid?), do: {:ok, []}
 
-  defp names(list, key) when is_list(list) do
-    if Enum.all?(list, &is_binary/1),
+  defp names(list, key, valid?) when is_list(list) do
+    if Enum.all?(list, valid?),
       do: {:ok, list},
       else: {:error, "#{key} must be a list of names"}
   end
 
-  defp names(_, key), do: {:error, "#{key} must be a list of names"}
+  defp names(_, key, _valid?), do: {:error, "#{key} must be a list of names"}
+
+  # Agent names follow the manager's rules (the same as principal names), so a
+  # misspelt name is refused instead of never matching.
+  defp agent_name?(name), do: is_binary(name) and Regex.match?(@name_re, name)
 
   defp check(true, _msg), do: :ok
   defp check(_, msg), do: {:error, msg}
