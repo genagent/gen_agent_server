@@ -1002,82 +1002,6 @@ if Code.ensure_loaded?(Snodo.Server) do
 
     def reply(result, shape, _ctx), do: reply(result, shape)
 
-    # Only errors the server produced may name an option, and only a name it
-    # took from the runner's request or the schema: those arrive wrapped as
-    # `{:server_error, reason}` (see `GenAgentServer.Backends.validate/3`).
-    # Everything a backend returned, tagged `{:backend_error, _}` or inside
-    # `:backend_start_failed`, and anything unrecognized, maps to a generic code.
-    @safe_tags [
-      :unknown_backend,
-      :unknown_persona,
-      :unknown_agent,
-      :unknown_job,
-      :admin_only,
-      :runner_forbidden_options,
-      :runner_options_without_schema,
-      :queue_full,
-      :hooks_not_enabled,
-      :delivery_failed,
-      :inbox_full,
-      :message_too_large,
-      :invalid_message,
-      :message_agent_not_running,
-      :unknown_task,
-      :invalid_task,
-      :task_store_failed,
-      :invalid_labels,
-      :invalid_parent_job,
-      :scope_unsupported,
-      :delegation_limit
-    ]
-    @safe_atoms [
-      :runner_persona_required,
-      :runner_backend_override,
-      :invalid_event,
-      :tasks_disabled,
-      :task_closed,
-      :server_unavailable,
-      :job_store_unavailable
-    ]
-
-    # Default deny: the runner formatter renders only `{:runner_safe, code,
-    # names}`, built by `runner_safe/1` from errors the server itself detected
-    # (never from backend-originated terms, which arrive as `{:backend_error,
-    # _}` or `{:backend_start_failed, _}` and become a fixed generic code).
-    defp runner_describe(reason), do: reason |> runner_safe() |> render_safe()
-
-    defp runner_safe({:server_error, {tag, _} = inner})
-         when tag in [:unknown_option, :reserved_option],
-         do: {:runner_safe, :server, inner}
-
-    defp runner_safe({:server_error, {:invalid_option, k, _value}}),
-      do: {:runner_safe, :invalid_option, PublicError.label(k)}
-
-    defp runner_safe({:backend_error, _}), do: {:runner_safe, :invalid_options, nil}
-    defp runner_safe({:backend_start_failed, _}), do: {:runner_safe, :backend_start_failed, nil}
-    defp runner_safe(r) when r in @safe_atoms, do: {:runner_safe, :server, r}
-
-    defp runner_safe(r) when is_tuple(r) and tuple_size(r) > 0 do
-      if elem(r, 0) in @safe_tags,
-        do: {:runner_safe, :server, r},
-        else: {:runner_safe, :request_failed, nil}
-    end
-
-    defp runner_safe(_), do: {:runner_safe, :request_failed, nil}
-
-    defp render_safe({:runner_safe, :server, err}), do: describe(err)
-
-    defp render_safe({:runner_safe, :invalid_option, name}),
-      do: "invalid value for option #{inspect(name)} (see options_reference)"
-
-    defp render_safe({:runner_safe, :invalid_options, _}),
-      do: "the backend rejected the options (invalid_options)"
-
-    defp render_safe({:runner_safe, :backend_start_failed, _}),
-      do: "agent could not be started (backend_start_failed)"
-
-    defp render_safe({:runner_safe, :request_failed, _}), do: "request failed (request_failed)"
-
     @doc false
     # Clients authenticated with the runner token carry `%{role: :runner}`.
     # Everything else (stdio, the admin token, no auth) is admin.
@@ -1173,11 +1097,6 @@ if Code.ensure_loaded?(Snodo.Server) do
     def read_opts(ctx),
       do: [server: GenAgentServer.MCP.instance(), role: actor(ctx), scope: scope(ctx)]
 
-    # A runner sees full details only for jobs a runner created. For other
-    # jobs it gets metadata and usage totals, no prompt, result, error,
-    # progress or session id. Admin responses are unchanged.
-    @runner_visible ~w(id label agent status submitted_at started_at finished_at usage cost_usd)
-
     @doc false
     def label_filter(filter, ctx) do
       case GenAgentServer.Labels.validate(filter) do
@@ -1186,153 +1105,28 @@ if Code.ensure_loaded?(Snodo.Server) do
       end
     end
 
-    # A runner sees a job's labels only if its agent had runner_access when
-    # the job was submitted, a scoped principal only on its own jobs, so
-    # neither learns labels it could not read. Jobs from before job labels
-    # have none to show.
-    defp runner_labels(entry, job, ctx) do
-      opts = [scope: scope(ctx), actor: :runner, server: instance()]
+    # The runner projection lives in GenAgentServer.RunnerView; these keep the
+    # adapter's ctx-based calls.
+    def project_job(job, ctx), do: GenAgentServer.RunnerView.job(job, view_opts(ctx))
+    def list_entry(job, ctx), do: GenAgentServer.RunnerView.list_entry(job, view_opts(ctx))
+    defdelegate brief(job), to: GenAgentServer.RunnerView
 
-      if GenAgentServer.job_labels_visible?(job["id"], opts),
-        do: Map.put(entry, "labels", job["labels"] || %{}),
-        else: Map.delete(entry, "labels")
-    end
-
-    # For a runner-created job a runner still never sees backend text: `error`
-    # becomes a server-defined code and `error_info` is dropped.
-    def project_job(job, ctx) do
-      cond do
-        not runner?(ctx) ->
-          job
-
-        not full_details?(job, ctx) ->
-          job |> Map.take(@runner_visible) |> runner_labels(job, ctx)
-
-        true ->
-          code = GenAgentServer.job_error_code(job["id"], server: instance())
-
-          %{job | "error" => job["error"] && (code || "backend_error"), "error_info" => nil}
-          |> runner_lineage(ctx)
-          |> runner_labels(job, ctx)
-      end
-    end
-
-    # Runners get full details of runner-created jobs; a scoped principal only
-    # of the jobs it created.
-    defp full_details?(job, ctx) do
-      case scope(ctx) do
-        # Jobs of scoped principals are recorded as runner jobs, but the
-        # plain runner token sees them as metadata only.
-        nil ->
-          GenAgentServer.job_created_by(job["id"], server: instance()) == :runner and
-            is_nil(GenAgentServer.job_private(job["id"], :principal, server: instance()))
-
-        scope ->
-          GenAgentServer.job_private(job["id"], :principal, server: instance()) == scope.name
-      end
-    end
-
-    # A runner's own job may descend from jobs a runner cannot see (a task's
-    # jobs): such a link reads as null rather than naming the hidden job.
-    defp runner_lineage(job, ctx) do
-      Enum.reduce(~w(parent_job root_job), job, fn key, job ->
-        case job[key] do
-          id when is_binary(id) ->
-            hidden? =
-              case scope(ctx) do
-                nil ->
-                  GenAgentServer.job_hidden_from_runners?(id,
-                    server: instance(),
-                    runner_reach: Map.get(ctx, :runner_reach)
-                  )
-
-                scope ->
-                  not GenAgentServer.job_visible_to_scope?(id, scope, server: instance())
-              end
-
-            if hidden?,
-              do: Map.put(job, key, nil),
-              else: job
-
-          _ ->
-            job
-        end
-      end)
-    end
-
-    # job_list entry: the metadata projection as is for admin jobs a runner
-    # views, the usual brief shape otherwise.
-    def list_entry(job, ctx) do
-      cond do
-        not runner?(ctx) ->
-          brief(job)
-
-        not full_details?(job, ctx) ->
-          job |> Map.take(@runner_visible) |> runner_labels(job, ctx)
-
-        true ->
-          job |> brief() |> runner_lineage(ctx) |> runner_labels(job, ctx)
-      end
-    end
-
-    # Keep per-event timestamps on the detail view to avoid growing every poll.
-    def brief(job) do
-      job
-      |> Map.take(
-        ~w(id agent status label labels prompt submitted_at finished_at progress parent_job root_job depth)
-      )
-      |> Map.update!("progress", &Map.take(&1, ~w(events tool_calls last_activity)))
+    defp view_opts(ctx) do
+      [
+        actor: actor(ctx),
+        scope: scope(ctx),
+        server: instance(),
+        runner_reach: Map.get(ctx, :runner_reach)
+      ]
     end
 
     defp to_map(m) when is_map(m), do: m
     defp to_map(v), do: %{"value" => v}
 
-    defp describe({:admin_only, tool}),
-      do: "#{tool} requires the admin token; this client has runner access"
+    defp describe(reason), do: GenAgentServer.RunnerView.error_text(reason, actor: :admin)
 
-    defp describe({:scope_unsupported, tool}),
-      do: "#{tool} is not available to scoped principals yet (scope_unsupported)"
-
-    defp describe({:runner_forbidden_options, keys}),
-      do:
-        "option(s) #{labels(keys)} cannot be set with runner access: only options the backend " <>
-          "describes and does not mark sensitive, internal or secret are allowed, never env, watchdog_ms, hooks or Claude's mode " <>
-          "(see options_reference)"
-
-    defp describe({:runner_options_without_schema, keys}),
-      do:
-        "option(s) #{labels(keys)} cannot be set with runner access: this backend has no option schema, " <>
-          "so runners cannot override any option"
-
-    defp describe(:runner_persona_required),
-      do: "runner access requires an existing persona; name one (see persona_list)"
-
-    defp describe(:runner_backend_override),
-      do: "runner access cannot override the backend; the persona's backend is used"
-
-    defp describe({:unknown_option, k}),
-      do:
-        "unknown option #{inspect(PublicError.label(k))} for this backend (see options_reference)"
-
-    defp describe({:invalid_option, k, _value}),
-      do: "invalid value for option #{PublicError.label(k)} (see options_reference)"
-
-    defp describe({:redacted_option_without_value, key}),
-      do: "option #{inspect(PublicError.label(key))} has no stored value to keep"
-
-    defp describe({:reserved_option, k}),
-      do: "option #{inspect(PublicError.label(k))} is managed by the server and cannot be set"
-
-    defp describe({:unknown_backend, b, known}),
-      do: "unknown backend #{inspect(PublicError.label(b))}; available: #{Enum.join(known, ", ")}"
-
-    defp describe({:invalid_descendant, name, reason}),
-      do:
-        "this change would break persona #{inspect(PublicError.label(name))}, which extends it: #{describe(reason)}"
-
-    defp describe(reason), do: PublicError.describe(reason)
-
-    defp labels(keys), do: Enum.map_join(keys, ", ", &inspect(PublicError.label(&1)))
+    defp runner_describe(reason),
+      do: GenAgentServer.RunnerView.error_text(reason, actor: :runner)
   end
 
   defmodule GenAgentServer.MCP.RequestGate do

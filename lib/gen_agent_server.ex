@@ -307,10 +307,10 @@ defmodule GenAgentServer do
 
   @doc """
   Whether the plain runner role may not see job `job_id`, under the server's
-  `:runner_job_visibility` (see Options). True for an unknown job. The MCP
-  adapter applies this to runner reads; a host that serves runners from
-  in-VM reads can use it the same way. Scoped principals use
-  `job_visible_to_scope?/3` instead.
+  `:runner_job_visibility` (see Options). True for an unknown job.
+  `get_job/2`, `await/3` and `list_jobs/1` apply it with `actor: :runner`,
+  and `GenAgentServer.RunnerView` reads jobs with it and the runner
+  projection together. Scoped principals follow the scope rules instead.
   """
   def job_hidden_from_runners?(job_id, opts \\ []),
     do: reject_hidden([%{"id" => job_id}], opts) == []
@@ -617,7 +617,11 @@ defmodule GenAgentServer do
     :exit, _ -> {:error, :manager_unavailable}
   end
 
-  @doc "Submit and wait. Returns the job (possibly still running if `timeout` passed)."
+  @doc """
+  Submit and wait. Returns the job (possibly still running if `timeout` passed).
+  `opts` go to `submit/3` and `await/3`, so `actor: :runner` or a `:scope`
+  also applies the caller's job visibility to the wait.
+  """
   def ask(agent, prompt, opts \\ []) do
     with {:ok, _view} <- job_view(opts),
          {:ok, id} <- submit(agent, prompt, opts),
@@ -686,6 +690,11 @@ defmodule GenAgentServer do
   @doc """
   Wait up to `timeout` ms for a job to finish; returns the job either way.
   Option `view: :summary` returns only id, status, timestamps and numeric progress.
+
+  With `actor: :runner` or a `:scope`, a job the caller may not see is
+  `{:error, {:unknown_job, id}}`, checked before and after the wait (access
+  can be revoked meanwhile). The job is returned as stored;
+  `GenAgentServer.RunnerView.await/3` returns what a runner may read of it.
   """
   def await(job_id, timeout \\ 300_000, opts \\ []) do
     with {:ok, view} <- job_view(opts),
@@ -699,6 +708,12 @@ defmodule GenAgentServer do
   @doc """
   Read a job without consuming it. Option `view: :summary` returns only id,
   status, timestamps and numeric progress counters.
+
+  With `actor: :runner` (the plain runner role, see
+  `job_hidden_from_runners?/2`) or a `:scope`, a job the caller may not see
+  is `{:error, {:unknown_job, id}}`. The job is returned as stored;
+  `GenAgentServer.RunnerView.get_job/2` returns what a runner may read of
+  it.
   """
   def get_job(job_id, opts \\ []) do
     with {:ok, view} <- job_view(opts),
@@ -797,9 +812,9 @@ defmodule GenAgentServer do
   submitted; with a `:scope`, only on the principal's own jobs. False for an
   unknown job.
 
-  `get_job/2` and `list_jobs/1` return jobs as stored, labels included; the
-  MCP adapter applies this rule to runner responses. A host that projects
-  jobs for runners itself can use it the same way.
+  `get_job/2` and `list_jobs/1` return jobs as stored, labels included;
+  `GenAgentServer.RunnerView` applies this rule to what it returns, as the
+  MCP adapter does for runner responses.
   """
   def job_labels_visible?(job_id, opts \\ []) do
     table = GenAgentServer.Jobs.table(jobs(opts))
@@ -855,19 +870,25 @@ defmodule GenAgentServer do
   def job_visible_to_scope?(job_id, %Scope{} = scope, opts \\ []),
     do: scoped_jobs([%{"id" => job_id}], scope, opts) != []
 
-  # With `:scope`, a job the principal may not read is an unknown job.
+  # With `:scope` or `actor: :runner`, a job the caller may not read is an
+  # unknown job.
   defp scope_visible(_job_id, name) when is_atom(name), do: :ok
 
   defp scope_visible(job_id, opts) do
-    case opts[:scope] do
-      %Scope{} = scope ->
-        if job_visible_to_scope?(job_id, scope, opts),
-          do: :ok,
-          else: {:error, {:unknown_job, job_id}}
+    visible? =
+      case {opts[:scope], opts[:actor]} do
+        {%Scope{} = scope, _} ->
+          job_visible_to_scope?(job_id, scope, opts)
 
-      nil ->
-        :ok
-    end
+        # A caller-supplied reach must not widen what a runner sees.
+        {nil, :runner} ->
+          not job_hidden_from_runners?(job_id, Keyword.delete(opts, :runner_reach))
+
+        {nil, _} ->
+          true
+      end
+
+    if visible?, do: :ok, else: {:error, {:unknown_job, job_id}}
   end
 
   defp scoped_jobs(list, scope, opts) do
