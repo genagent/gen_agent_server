@@ -283,16 +283,27 @@ agents can produce failures for unfinished work.
 
 Acceptance and settlement are acknowledged writes. A `submit` or `run`
 returns only after the acceptance record is written and synced to disk; if
-that write fails or the store does not answer within 10 s, the job is
-refused with `job_store_unavailable` and never runs (a `run` disposes of its
-agent, and the refused record is deleted in case the write landed late). A settled outcome is written and
-synced before any waiter (`await`, `job_wait`) hears of it; if that write
-fails the outcome is still delivered and the failure shows in the admin
-monitor's `job_store` health. The running record and deletions stay queued
-writes. With the file store this costs about one fsync per write on the
-job scheduler: on a local SSD under macOS, a `submit` went from about
+that write fails or the store does not answer within `:job_store_timeout_ms`
+(10 s by default, at most 12 s, measured from each caller's request), the
+job is refused with `job_store_unavailable` and never runs (a `run` disposes
+of its agent, and the refused record is deleted in case the write landed
+late). A settled outcome is written and synced before anyone hears of it:
+waiters (`await`, `job_wait`), cancellers, the change feed, and readers of
+the job, who see it as it was until then. If that write fails the outcome is
+still delivered, and the failure shows in the admin monitor's `job_store`
+health; if the store does not answer within the same timeout the outcome is
+delivered anyway. The job scheduler hands these writes to the job store's
+writer and does not wait for them, so a stalled store holds up only the
+callers whose writes are out, never the scheduler. A job whose acceptance
+write is out counts toward `:max_pending` and holds its delegation slot. A
+settled job frees its global and backend slots at once, but its agent takes
+the next job only once the outcome is announced. If the scheduler crashes
+with acceptance writes out, those records are deleted as it stops; if it is
+killed, they come back as `lost` after the restart. The running record and
+deletions stay queued writes. With the file store this costs about one
+fsync per write: on a local SSD under macOS, a `submit` went from about
 0.1 ms to 1.1 ms and an `ask` from about 0.05 ms to 1.4 to 2 ms (fake
-backend, 300 sequential calls). The scheduler does these writes in turn, so
+backend, 300 sequential calls). The writer does these writes in turn, so
 acceptance throughput is bounded by the disk's fsync rate, and settling
 many jobs at once (an agent removed with a long queue, runner access
 revoked) costs one fsync per job. An acknowledged write also waits behind

@@ -28,18 +28,12 @@ defmodule GenAgentServer.JobStore.Writer do
   def put(nil, _, _), do: :ok
   def put(name, job, priv), do: GenServer.cast(name, {:put, record(job, priv)})
 
-  # An acknowledged write: returns once the record is written (and, when the
-  # store supports it, synced to disk), after every write queued before it.
-  # Long enough for a compaction ahead of it in the mailbox, and shorter than
-  # the facade's 15 s call into Jobs, so a stalled store is refused in time.
-  @sync_timeout 10_000
-  def put_sync(nil, _, _), do: :ok
-
-  def put_sync(name, job, priv) do
-    GenServer.call(name, {:put_sync, record(job, priv)}, @sync_timeout)
-  catch
-    :exit, _ -> {:error, :job_store_unavailable}
-  end
+  # An acknowledged write, handed off: once the record is written (and, when
+  # the store supports it, synced to disk), after every write queued before
+  # it, the writer sends `{:job_store_ack, tag, :ok | :error}` to `reply_to`.
+  # The caller never waits in a call, so it stays free to serve others.
+  def put_ack(name, job, priv, reply_to, tag),
+    do: GenServer.cast(name, {:put_ack, record(job, priv), reply_to, tag})
 
   @doc false
   # Deletes a refused job's record, queued behind its acceptance write.
@@ -97,13 +91,6 @@ defmodule GenAgentServer.JobStore.Writer do
     end
   end
 
-  def handle_call({:put_sync, record}, _from, s) do
-    case write(s, s.durable, record) do
-      {:ok, s} -> {:reply, :ok, s}
-      {:error, s} -> {:reply, {:error, :job_store_write_failed}, s}
-    end
-  end
-
   @impl true
   def handle_cast({:compact, live}, %{mod: JobStore.File, lines: lines} = s)
       when lines > 2 * live do
@@ -114,6 +101,12 @@ defmodule GenAgentServer.JobStore.Writer do
   end
 
   def handle_cast({:compact, _}, s), do: {:noreply, s}
+
+  def handle_cast({:put_ack, record, reply_to, tag}, s) do
+    {result, s} = write(s, s.durable, record)
+    send(reply_to, {:job_store_ack, tag, result})
+    {:noreply, s}
+  end
 
   def handle_cast({op, value}, s) when op in [:put, :delete] do
     {_, s} = write(s, op, value)
