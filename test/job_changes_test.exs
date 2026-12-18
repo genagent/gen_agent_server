@@ -97,6 +97,25 @@ defmodule GenAgentServer.JobChangesTest do
     assert page(cursor) == %{"changes" => [], "cursor" => cursor, "has_more" => false}
   end
 
+  test "the cursor format is stable: <epoch>:<position>" do
+    %{"cursor" => start} = Server.job_changes(@opts)
+    assert start =~ ~r/\A[0-9a-f]{32}:0\z/
+    [epoch, "0"] = String.split(start, ":")
+
+    ids = for p <- ~w(a b c d), do: submit(p)
+    for id <- ids, do: assert({:ok, _} = Server.await(id, 5_000, @opts))
+
+    # Positions are decimal (12 is not 0xc) and order cursors of one epoch.
+    assert %{"changes" => changes, "cursor" => cursor} = page(start, 50)
+    assert length(changes) == 12
+    assert cursor == epoch <> ":12"
+    assert byte_size(cursor) <= 53
+
+    assert %{"changes" => tail} = page(epoch <> ":10", 50)
+    assert tail == Enum.drop(changes, 10)
+    assert page(epoch <> ":0", 50)["changes"] == changes
+  end
+
   test "rejects invalid limits, roles and malformed or future cursors" do
     %{"cursor" => cursor} = Server.job_changes(@opts)
     [epoch, "0"] = String.split(cursor, ":")
@@ -114,6 +133,7 @@ defmodule GenAgentServer.JobChangesTest do
           "junk",
           epoch <> ":1",
           epoch <> ":00",
+          String.upcase(epoch) <> ":0",
           epoch <> ":-1",
           epoch <> ":" <> String.duplicate("9", 1_000)
         ] do

@@ -962,6 +962,13 @@ defmodule GenAgentServer do
   `"has_more"` is true, more changes were available at the time of the read.
   An empty page returns the same cursor.
 
+  The cursor format is stable: `<epoch>:<position>`, where `epoch` is 32
+  lowercase hex characters and `position` a decimal integer without leading
+  zeros (at most 53 bytes, case-sensitive). Cursors of one epoch are ordered
+  by position. A cursor from an epoch the server no longer holds gets a
+  resync. Clients may store cursors durably; a cursor is valid only for the
+  server instance that issued it. Use only cursors the server returned.
+
   `:limit` bounds the active jobs sampled in a snapshot or the changes in a
   page (1–50, default 10). The feed retains the last 256 transitions in memory.
   After a restart or retention overrun, the response contains
@@ -999,7 +1006,9 @@ defmodule GenAgentServer do
       {:job_change, ref, %{"id" => id, "status" => status, "labels" => labels, "cursor" => cursor}}
 
   `"cursor"` is the feed position after that change, usable with
-  `job_changes/1` while it is within the last 256 transitions. Changes are the
+  `job_changes/1` while it is within the last 256 transitions. Snapshot and
+  change cursors have the stable format described in `job_changes/1` and
+  may be stored. Changes are the
   same as in `job_changes/1`: progress updates and removal of expired jobs send
   nothing.
 
