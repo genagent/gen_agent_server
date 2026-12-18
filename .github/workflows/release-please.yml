@@ -1,0 +1,29 @@
+name: Release Please
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One run at a time, so two quick pushes do not race on the release PR.
+concurrency:
+  group: release-please
+  cancel-in-progress: false
+
+jobs:
+  # Opens and updates the release PR, and tags the release when it merges.
+  # No publish job: there is no Hex release until milestone M2.
+  release-please:
+    name: Release PR and tag
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # release commits, tags and GitHub releases
+      issues: write # the autorelease labels on release PRs
+      pull-requests: write # opening and updating the release PR
+    steps:
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json

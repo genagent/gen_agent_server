@@ -1,0 +1,13 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "include-component-in-tag": false,
+  "last-release-sha": "2160b6d01cc76a91477637cf88cd4292bbe8d9b9",
+  "packages": {
+    ".": {
+      "release-type": "elixir",
+      "bump-minor-pre-major": true,
+      "bump-patch-for-minor-pre-major": true,
+      "extra-files": ["README.md"]
+    }
+  }
+}
