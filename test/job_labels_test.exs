@@ -142,36 +142,92 @@ defmodule GenAgentServer.JobLabelsTest do
     {false, %{"job" => seen}} = call(runner, "job_get", %{"job_id" => open_job["id"]})
     assert seen["labels"] == %{"k" => "v"}
 
-    case call(runner, "job_get", %{"job_id" => closed_job["id"]}) do
-      {false, %{"job" => hidden}} -> refute Map.has_key?(hidden, "labels")
-      {true, _} -> :ok
+    assert {false, %{"job" => hidden}} = call(runner, "job_get", %{"job_id" => closed_job["id"]})
+    refute Map.has_key?(hidden, "labels")
+
+    for tool <- ~w(job_wait job_cancel) do
+      assert {false, %{"job" => w}} = call(runner, tool, %{"job_id" => closed_job["id"]})
+      refute Map.has_key?(w, "labels")
+      assert {false, %{"job" => o}} = call(runner, tool, %{"job_id" => open_job["id"]})
+      assert o["labels"] == %{"k" => "v"}
     end
 
-    for %{"id" => id} = e <- elem(call(runner, "job_list", %{}), 1)["jobs"],
-        id == closed_job["id"],
-        do: refute(Map.has_key?(e, "labels"))
+    {false, %{"jobs" => listed}} = call(runner, "job_list", %{})
+    assert [entry] = Enum.filter(listed, &(&1["id"] == closed_job["id"]))
+    refute Map.has_key?(entry, "labels")
+
+    # The Elixir API applies the same rule in both views.
+    assert ids(GenAgentServer.list_jobs(actor: :runner, view: :summary, labels: %{"k" => "v"})) ==
+             [open_job["id"]]
+
+    # A runner's own run job shows the labels it gave.
+    {false, %{"job" => %{"id" => run_id}}} =
+      call(runner, "run", %{"persona" => "p", "prompt" => "hi", "labels" => %{"r" => "1"}})
+
+    assert {false, %{"job" => %{"labels" => %{"r" => "1"}}}} =
+             call(runner, "job_wait", %{"job_id" => run_id, "wait_seconds" => 5})
 
     # The admin sees both.
     assert Enum.sort(ids(GenAgentServer.list_jobs(labels: %{"k" => "v"}))) ==
              Enum.sort([open_job["id"], closed_job["id"]])
   end
 
-  test "a scoped principal's label filter narrows only the jobs it can see" do
+  test "a scoped principal sees and matches labels only on its own jobs" do
     boot()
 
-    for n <- ~w(mine other),
+    for n <- ~w(mine other session),
         do:
           {:ok, _} =
             GenAgentServer.start_agent(n, persona: "p", runner_access: true, labels: %{k: "v"})
 
-    {:ok, mine} = GenAgentServer.ask("mine", "one")
+    {:ok, admin_job} = GenAgentServer.ask("mine", "one")
     {:ok, _other} = GenAgentServer.ask("other", "two")
-    a = principal("a", %{"agents" => ["mine"]})
+    {:ok, session_job} = GenAgentServer.ask("session", "three")
+    config = %{"agents" => ["mine"], "personas" => ["p"], "session_agent" => "session"}
+    a = principal("a", config)
 
-    assert mcp_ids(a, %{"labels" => %{"k" => "v"}}) == [mine["id"]]
-    assert mcp_ids(a, %{"labels" => %{"k" => "v"}, "view" => "summary"}) == [mine["id"]]
-    {:ok, scope} = Scope.new("a", %{"agents" => ["mine"]})
-    assert ids(GenAgentServer.list_jobs(scope: scope, labels: %{"k" => "v"})) == [mine["id"]]
+    {false, %{"job" => own}} =
+      call(a, "submit", %{"agent" => "mine", "prompt" => "x", "wait_seconds" => 5})
+
+    {false, %{"job" => %{"id" => run_id}}} =
+      call(a, "run", %{"persona" => "p", "prompt" => "hi", "labels" => %{"k" => "v"}})
+
+    {false, _} = call(a, "job_wait", %{"job_id" => run_id, "wait_seconds" => 5})
+    own_jobs = Enum.sort([own["id"], run_id])
+
+    assert Enum.sort(mcp_ids(a, %{"labels" => %{"k" => "v"}})) == own_jobs
+    assert Enum.sort(mcp_ids(a, %{"labels" => %{"k" => "v"}, "view" => "summary"})) == own_jobs
+
+    {:ok, scope} = Scope.new("a", config)
+
+    assert Enum.sort(ids(GenAgentServer.list_jobs(scope: scope, labels: %{"k" => "v"}))) ==
+             own_jobs
+
+    # Visible jobs it did not create (an admin job on a reached agent, its
+    # session agent's job) show no labels to it.
+    for id <- [admin_job["id"], session_job["id"]] do
+      assert {false, %{"job" => seen}} = call(a, "job_get", %{"job_id" => id})
+      refute Map.has_key?(seen, "labels")
+    end
+
+    assert {false, %{"job" => %{"labels" => %{"k" => "v"}}}} =
+             call(a, "job_get", %{"job_id" => own["id"]})
+  end
+
+  test "subscribed job changes carry labels; summaries do not" do
+    boot()
+    {:ok, _} = GenAgentServer.start_agent("a", persona: "p", labels: %{team: "x"})
+    {:ok, ref, _} = GenAgentServer.subscribe_job_changes()
+    {:ok, job} = GenAgentServer.ask("a", "one")
+
+    for _ <- 1..3 do
+      assert_receive {:job_change, ^ref, %{"labels" => %{"team" => "x"}}}, 2_000
+    end
+
+    assert {:ok, summary} = GenAgentServer.get_job(job["id"], view: :summary)
+    refute Map.has_key?(summary, "labels")
+    assert [entry] = GenAgentServer.list_jobs(view: :summary, labels: %{"team" => "x"})
+    refute Map.has_key?(entry, "labels")
   end
 
   @tag :tmp_dir

@@ -1169,11 +1169,14 @@ if Code.ensure_loaded?(Snodo.Server) do
       end
     end
 
-    # Runners see a job's labels only if its agent had runner_access when the
-    # job was submitted, so they never learn labels of an agent they could
-    # not read. Jobs from before job labels have none to show.
-    defp runner_labels(entry, job) do
-      if GenAgentServer.job_private(job["id"], :runner_labels, server: instance()) == true,
+    # A runner sees a job's labels only if its agent had runner_access when
+    # the job was submitted, a scoped principal only on its own jobs, so
+    # neither learns labels it could not read. Jobs from before job labels
+    # have none to show.
+    defp runner_labels(entry, job, ctx) do
+      opts = [scope: scope(ctx), actor: :runner, server: instance()]
+
+      if GenAgentServer.job_labels_visible?(job["id"], opts),
         do: Map.put(entry, "labels", job["labels"] || %{}),
         else: Map.delete(entry, "labels")
     end
@@ -1186,14 +1189,14 @@ if Code.ensure_loaded?(Snodo.Server) do
           job
 
         not full_details?(job, ctx) ->
-          job |> Map.take(@runner_visible) |> runner_labels(job)
+          job |> Map.take(@runner_visible) |> runner_labels(job, ctx)
 
         true ->
           code = GenAgentServer.job_error_code(job["id"], server: instance())
 
           %{job | "error" => job["error"] && (code || "backend_error"), "error_info" => nil}
           |> runner_lineage(ctx)
-          |> runner_labels(job)
+          |> runner_labels(job, ctx)
       end
     end
 
@@ -1242,10 +1245,10 @@ if Code.ensure_loaded?(Snodo.Server) do
           brief(job)
 
         not full_details?(job, ctx) ->
-          job |> Map.take(@runner_visible) |> runner_labels(job)
+          job |> Map.take(@runner_visible) |> runner_labels(job, ctx)
 
         true ->
-          job |> brief() |> runner_lineage(ctx) |> runner_labels(job)
+          job |> brief() |> runner_lineage(ctx) |> runner_labels(job, ctx)
       end
     end
 

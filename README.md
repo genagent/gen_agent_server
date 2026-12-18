@@ -254,14 +254,18 @@ Jobs carry labels too:
   `labels` filter with the same rules as `agent_list`: only jobs carrying
   every given pair with exactly that value. An invalid filter is refused.
 - `job_get` and `job_list` return the labels; `job_changes` entries and
-  `subscribe_job_changes` messages carry them too. The `view: "summary"`
-  projection does not include them, but the filter works with it.
-- The filter only narrows the jobs the caller can already see. Runners and
-  scoped principals see a job's labels, and match them, only if its agent
-  had `runner_access` when the job was submitted; otherwise the labels are
-  left out of their responses.
-- Jobs recorded before job labels existed carry `labels: {}` and match only
-  an empty filter.
+  `subscribe_job_changes` messages carry them too (the snapshot those return
+  on first call or resync does not: read a job to learn its labels). The
+  `view: "summary"` projection does not include them, but the filter works
+  with it.
+- The filter only narrows the jobs the caller can already see. The plain
+  runner token sees a job's labels, and matches them, only if its agent had
+  `runner_access` when the job was submitted. A scoped principal sees and
+  matches them only on its own jobs: a snapshot can predate its reach (an
+  agent relabeled into its selector, its session agent's jobs). Otherwise
+  the labels are left out of their responses.
+- Jobs recorded before job labels existed carry `labels: {}` for admins (no
+  `labels` key for runners) and match only an empty filter.
 
 ### Stores
 
@@ -566,7 +570,7 @@ gets full details (prompt preview, result, error, progress, session id) only
 for jobs a runner created. For admin-created jobs `job_get`, `job_wait`,
 `job_list` and `job_cancel` return metadata only: id, label, agent, status,
 timestamps, usage totals, and the job's labels when its agent had
-`runner_access` at submission. Job errors a runner sees, including on its own
+`runner_access` at submission (a scoped principal: only on its own jobs). Job errors a runner sees, including on its own
 jobs, are server-defined codes only (`backend_error`, `timeout`, `watchdog`,
 `cancelled`, `not_permitted`, `invalid_options`, ...), never backend text. Only
 errors the server itself generated may name options, from the runner's request
@@ -742,7 +746,8 @@ page = GenAgentServer.job_changes(cursor: cursor, limit: 20)
 
 Over MCP, call `bin/gas job_changes` and pass the returned cursor back in
 `bin/gas job_changes '{"cursor":"…","limit":20}'`. Treat the cursor as opaque.
-Each change contains only a job ID, status and the job's labels. A job can appear several
+Each change contains only a job ID, status and the job's labels; the
+snapshot does not carry labels. A job can appear several
 times in order as it moves from queued to running to a terminal state.
 Advance to the returned cursor after processing each page. Drain pages
 while `has_more` is true, then pause before polling again. Reusing an old

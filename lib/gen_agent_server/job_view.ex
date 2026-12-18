@@ -42,7 +42,15 @@ defmodule GenAgentServer.JobView do
             ]
           end)
 
-        priv = if role == :admin, do: %{}, else: %{runner_labels: true}
+        # As GenAgentServer.labels_visible?/2: a scoped principal matches only
+        # its own jobs, the plain runner only jobs of runner_access agents.
+        priv =
+          case {role, opts[:scope]} do
+            {:admin, _} -> %{}
+            {_, %{name: name}} -> %{principal: name}
+            {_, nil} -> %{runner_labels: true}
+          end
+
         {Map.put(head, "labels", labels), guards ++ label_guards, priv}
       end
 

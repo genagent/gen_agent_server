@@ -640,7 +640,13 @@ defmodule GenAgentServer.Jobs do
 
   defp record_change(s, id, status) do
     # The job's label snapshot, so a host can route a change without a read.
-    labels = (lookup(s, id) || %{})["labels"] || %{}
+    # Selected, not looked up: copies only the labels, not the job row.
+    labels =
+      case :ets.select(s.table, [{{id, %{"labels" => :"$1"}, :_}, [], [:"$1"]}]) do
+        [labels] -> labels
+        [] -> %{}
+      end
+
     s = %{s | changes: JobChanges.record(s.changes, id, status, labels)}
 
     if map_size(s.subscribers) > 0 do
