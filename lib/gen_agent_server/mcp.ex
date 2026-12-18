@@ -658,7 +658,7 @@ if Code.ensure_loaded?(Snodo.Server) do
       description: "Admin only. Take a job snapshot or page through recent lifecycle changes." do
       argument("cursor", :string,
         description:
-          "The cursor from the last response, <epoch>:<position>; omit for a snapshot. Safe to store."
+          "The cursor from the last response (<epoch>:<position>); omit for a snapshot. Safe to store; valid only for this server."
       )
 
       argument("limit", :integer, minimum: 1, maximum: 50)

@@ -102,18 +102,17 @@ defmodule GenAgentServer.JobChangesTest do
     assert start =~ ~r/\A[0-9a-f]{32}:0\z/
     [epoch, "0"] = String.split(start, ":")
 
-    ids = for p <- ["a", "b"], do: submit(p)
+    ids = for p <- ~w(a b c d), do: submit(p)
     for id <- ids, do: assert({:ok, _} = Server.await(id, 5_000, @opts))
 
-    # The position counts transitions recorded in this epoch.
+    # Positions are decimal (12 is not 0xc) and order cursors of one epoch.
     assert %{"changes" => changes, "cursor" => cursor} = page(start, 50)
-    assert cursor == epoch <> ":" <> Integer.to_string(length(changes))
-    assert length(changes) == 6
+    assert length(changes) == 12
+    assert cursor == epoch <> ":12"
+    assert byte_size(cursor) <= 53
 
-    # Positions of one epoch order cursors; a cursor built from a position
-    # reads from there while it is retained.
-    assert %{"changes" => tail} = page(epoch <> ":4", 50)
-    assert tail == Enum.drop(changes, 4)
+    assert %{"changes" => tail} = page(epoch <> ":10", 50)
+    assert tail == Enum.drop(changes, 10)
     assert page(epoch <> ":0", 50)["changes"] == changes
   end
 
@@ -134,6 +133,7 @@ defmodule GenAgentServer.JobChangesTest do
           "junk",
           epoch <> ":1",
           epoch <> ":00",
+          String.upcase(epoch) <> ":0",
           epoch <> ":-1",
           epoch <> ":" <> String.duplicate("9", 1_000)
         ] do
