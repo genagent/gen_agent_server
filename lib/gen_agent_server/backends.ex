@@ -175,15 +175,13 @@ defmodule GenAgentServer.Backends do
     schema = schema(spec) || []
 
     Enum.reduce_while(map, {:ok, []}, fn {k, v}, {:ok, acc} ->
-      cond do
-        k in reserved ->
-          {:halt, {:error, {:reserved_option, k}}}
-
-        true ->
-          case existing_atom(k) do
-            {:ok, key} -> {:cont, {:ok, [{key, value(spec, schema[key], k, v)} | acc]}}
-            :error -> {:halt, {:error, {:unknown_option, k}}}
-          end
+      if k in reserved do
+        {:halt, {:error, {:reserved_option, k}}}
+      else
+        case existing_atom(k) do
+          {:ok, key} -> {:cont, {:ok, [{key, value(spec, schema[key], k, v)} | acc]}}
+          :error -> {:halt, {:error, {:unknown_option, k}}}
+        end
       end
     end)
   end

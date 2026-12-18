@@ -554,16 +554,18 @@ if Code.ensure_loaded?(Snodo.Server) do
         do: {:ok, Snodo.Result.error("invalid wait_seconds: expected an integer")}
 
       def call(%{"job_id" => id} = a, ctx) do
-        with {:ok, view} <- GenAgentServer.MCP.Helpers.view(a) do
-          GenAgentServer.MCP.Helpers.wait_job(
-            {:ok, id},
-            Map.get(a, "wait_seconds", 60),
-            GenAgentServer.MCP.instance(),
-            ctx,
-            view
-          )
-        else
-          {:error, reply} -> {:ok, reply}
+        case GenAgentServer.MCP.Helpers.view(a) do
+          {:ok, view} ->
+            GenAgentServer.MCP.Helpers.wait_job(
+              {:ok, id},
+              Map.get(a, "wait_seconds", 60),
+              GenAgentServer.MCP.instance(),
+              ctx,
+              view
+            )
+
+          {:error, reply} ->
+            {:ok, reply}
         end
       end
     end
@@ -575,16 +577,18 @@ if Code.ensure_loaded?(Snodo.Server) do
       argument("view", :string, enum: ["full", "summary"])
       @impl true
       def call(%{"job_id" => id} = a, ctx) do
-        with {:ok, view} <- GenAgentServer.MCP.Helpers.view(a) do
-          GenAgentServer.MCP.Helpers.wait_job(
-            {:ok, id},
-            0,
-            GenAgentServer.MCP.instance(),
-            ctx,
-            view
-          )
-        else
-          {:error, reply} -> {:ok, reply}
+        case GenAgentServer.MCP.Helpers.view(a) do
+          {:ok, view} ->
+            GenAgentServer.MCP.Helpers.wait_job(
+              {:ok, id},
+              0,
+              GenAgentServer.MCP.instance(),
+              ctx,
+              view
+            )
+
+          {:error, reply} ->
+            {:ok, reply}
         end
       end
     end
@@ -1352,6 +1356,8 @@ if Code.ensure_loaded?(Snodo.Server) do
     tokens (the runner token would be admin), and a port that is not fixed
     (Host cannot be pinned to an ephemeral port).
     """
+    # One check per listener option.
+    # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
     def validate!(opts) do
       token = opts[:token]
       runner = opts[:runner_token]

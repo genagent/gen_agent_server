@@ -240,32 +240,30 @@ defmodule GenAgentServer.Manager do
   # its new labels and stays quarantined.
   def handle_call({:agent_update, n, %{"labels" => changes} = all}, _f, s)
       when map_size(all) == 1 and not is_nil(changes) do
-    cond do
-      is_map_key(s.quarantined, n) ->
-        definition = s.quarantined[n].definition
+    if is_map_key(s.quarantined, n) do
+      definition = s.quarantined[n].definition
 
-        with true <- is_map(definition) || {:error, :agent_spec_must_be_an_object},
-             {:ok, labels} <- Labels.merge(definition["labels"], changes) do
-          s = put_in(s.quarantined[n].definition, Map.put(definition, "labels", labels))
-          # The reason stays until the agent is reactivated: other parts of
-          # the definition may still be invalid.
-          {:reply, save(s, {:ok, invalid_summary(n, s.quarantined[n], :admin)}), s}
-        else
-          e -> {:reply, e, s}
-        end
-
-      true ->
-        with {:ok, spec} <- fetch_spec(s, n),
-             {:ok, labels} <- Labels.merge(spec["labels"], changes) do
-          spec = Map.put(spec, "labels", labels)
-          s = store_spec(s, n, spec)
-          reply = {:ok, describe(s, n, spec)}
-          reply = if Map.has_key?(s.agents, n), do: save(s, reply), else: reply
-          # Jobs holds the labels in its target, for scopes that select by them.
-          {:reply, reply, notify(s, n)}
-        else
-          e -> {:reply, e, s}
-        end
+      with true <- is_map(definition) || {:error, :agent_spec_must_be_an_object},
+           {:ok, labels} <- Labels.merge(definition["labels"], changes) do
+        s = put_in(s.quarantined[n].definition, Map.put(definition, "labels", labels))
+        # The reason stays until the agent is reactivated: other parts of
+        # the definition may still be invalid.
+        {:reply, save(s, {:ok, invalid_summary(n, s.quarantined[n], :admin)}), s}
+      else
+        e -> {:reply, e, s}
+      end
+    else
+      with {:ok, spec} <- fetch_spec(s, n),
+           {:ok, labels} <- Labels.merge(spec["labels"], changes) do
+        spec = Map.put(spec, "labels", labels)
+        s = store_spec(s, n, spec)
+        reply = {:ok, describe(s, n, spec)}
+        reply = save_if_kept(s, n, reply)
+        # Jobs holds the labels in its target, for scopes that select by them.
+        {:reply, reply, notify(s, n)}
+      else
+        e -> {:reply, e, s}
+      end
     end
   end
 
@@ -352,7 +350,7 @@ defmodule GenAgentServer.Manager do
               s = %{s | revisions: Map.update(s.revisions, n, 1, &(&1 + 1))}
               s = store_spec(s, n, new)
               reply = {:ok, describe(s, n, new)}
-              reply = if Map.has_key?(s.agents, n), do: save(s, reply), else: reply
+              reply = save_if_kept(s, n, reply)
               {:reply, reply, notify(s, n)}
 
             {:error, _} = e ->
@@ -1492,6 +1490,10 @@ defmodule GenAgentServer.Manager do
   defp object(m) when is_map(m), do: :ok
   defp object(_), do: {:error, :options_must_be_an_object}
   defp random_id(bytes), do: :crypto.strong_rand_bytes(bytes) |> Base.encode16(case: :lower)
+
+  # Saves only for an agent that is kept (not a throwaway run agent).
+  defp save_if_kept(s, n, reply),
+    do: if(Map.has_key?(s.agents, n), do: save(s, reply), else: reply)
 
   defp save(s, reply) do
     case save(s) do

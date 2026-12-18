@@ -89,6 +89,8 @@ defmodule GenAgentServer.MCP.References do
     end
   end
 
+  # Reference text with quoted option names.
+  # credo:disable-for-lines:20 Credo.Check.Readability.StringSigils
   def layering do
     "Agents resolve base options <- base per-backend defaults <- persona.options <- agent.options (later wins; null unsets a key). " <>
       "\"backend\" is a top-level persona/agent field, not an option. Switching backend starts a new session. " <>

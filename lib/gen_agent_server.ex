@@ -713,8 +713,10 @@ defmodule GenAgentServer do
           job_labels_match?(job, priv, opts)
         end)
         |> Enum.map(&elem(&1, 1))
-        |> Enum.filter(&(is_nil(opts[:agent]) or &1["agent"] == opts[:agent]))
-        |> Enum.filter(&(is_nil(opts[:status]) or &1["status"] == opts[:status]))
+        |> Enum.filter(
+          &((is_nil(opts[:agent]) or &1["agent"] == opts[:agent]) and
+              (is_nil(opts[:status]) or &1["status"] == opts[:status]))
+        )
         |> visible_jobs(opts, if(opts[:scope], do: :runner, else: opts[:actor]))
         |> take_recent_jobs(opts)
     end

@@ -83,7 +83,7 @@ defmodule GenAgentServer.HTTPTest do
     # survive the HTTP mirror check intact and reach the tool lookup.
     assert %{
              "error" => %{
-               "code" => -32020,
+               "code" => -32_020,
                "message" => "Missing or repeated required header: mcp-protocol-version"
              }
            } =
@@ -92,7 +92,7 @@ defmodule GenAgentServer.HTTPTest do
     name = "unknown\r\nx-injected: yes"
     expected = "Unknown tool: " <> name
 
-    assert %{"error" => %{"code" => -32602, "message" => ^expected}} =
+    assert %{"error" => %{"code" => -32_602, "message" => ^expected}} =
              call.(5, "tools/call", %{"name" => name})
 
     Port.close(port)

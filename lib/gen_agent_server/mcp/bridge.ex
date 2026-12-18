@@ -167,7 +167,7 @@ defmodule GenAgentServer.MCP.Bridge do
     reply = %{
       "jsonrpc" => "2.0",
       "id" => id,
-      "error" => %{"code" => -32603, "message" => message}
+      "error" => %{"code" => -32_603, "message" => message}
     }
 
     send(ctx.writer, {:line, JSON.encode!(reply)})
@@ -176,8 +176,8 @@ defmodule GenAgentServer.MCP.Bridge do
   defp error_reply(_ctx, _msg, message), do: Logger.error(message)
 
   defp remember(ctx, headers, msg, body) do
-    if sid = Enum.find_value(headers, fn {k, v} -> k == "mcp-session-id" && v end),
-      do: :ets.insert(ctx.state, {:session, sid})
+    sid = Enum.find_value(headers, fn {k, v} -> k == "mcp-session-id" && v end)
+    if sid, do: :ets.insert(ctx.state, {:session, sid})
 
     if msg["method"] == "initialize" do
       case JSON.decode(body) do

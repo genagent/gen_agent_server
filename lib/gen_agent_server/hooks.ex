@@ -300,37 +300,41 @@ defmodule GenAgentServer.Hooks do
   end
 
   def handle_call({:message, n, text, from, role}, _f, s) do
-    with {:ok, entry} <- reachable(s, n, role) do
-      cond do
-        not running?(entry) ->
-          {:reply, {:error, {:message_agent_not_running, n}}, s}
+    case reachable(s, n, role) do
+      {:ok, entry} ->
+        cond do
+          not running?(entry) ->
+            {:reply, {:error, {:message_agent_not_running, n}}, s}
 
-        :queue.len(entry.inbox) >= @max_messages ->
-          {:reply, {:error, {:inbox_full, @max_messages}}, s}
+          :queue.len(entry.inbox) >= @max_messages ->
+            {:reply, {:error, {:inbox_full, @max_messages}}, s}
 
-        true ->
-          # Copied: a value decoded from a request can reference the whole
-          # request body, which the inbox bounds do not cover.
-          inbox = :queue.in({:binary.copy(from), :binary.copy(text)}, entry.inbox)
-          {:reply, {:ok, :queue.len(inbox)}, Map.put(s, n, %{entry | inbox: inbox})}
-      end
-    else
-      e -> {:reply, e, s}
+          true ->
+            # Copied: a value decoded from a request can reference the whole
+            # request body, which the inbox bounds do not cover.
+            inbox = :queue.in({:binary.copy(from), :binary.copy(text)}, entry.inbox)
+            {:reply, {:ok, :queue.len(inbox)}, Map.put(s, n, %{entry | inbox: inbox})}
+        end
+
+      e ->
+        {:reply, e, s}
     end
   end
 
   def handle_call({:event, n, event, generation, role}, _f, s) do
-    with {:ok, entry} <- reachable(s, n, role) do
-      if generation == entry.generation and running?(entry) do
-        {output, entry} = record(entry, event)
-        {:reply, {:ok, output}, Map.put(s, n, entry)}
-      else
-        # A callback from a superseded launch, or one arriving while the
-        # agent is not running, must not consume the current inbox.
-        {:reply, {:ok, nil}, s}
-      end
-    else
-      e -> {:reply, e, s}
+    case reachable(s, n, role) do
+      {:ok, entry} ->
+        if generation == entry.generation and running?(entry) do
+          {output, entry} = record(entry, event)
+          {:reply, {:ok, output}, Map.put(s, n, entry)}
+        else
+          # A callback from a superseded launch, or one arriving while the
+          # agent is not running, must not consume the current inbox.
+          {:reply, {:ok, nil}, s}
+        end
+
+      e ->
+        {:reply, e, s}
     end
   end
 

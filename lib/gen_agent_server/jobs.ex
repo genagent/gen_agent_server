@@ -29,8 +29,8 @@ defmodule GenAgentServer.Jobs do
   use GenServer
 
   alias GenAgent.Client
-  alias GenAgentServer.JobStore.Writer
   alias GenAgentServer.{JobChanges, Scope, Usage}
+  alias GenAgentServer.JobStore.Writer
 
   @terminal ~w(completed failed cancelled interrupted lost)
   @sweep_ms 30_000
@@ -180,6 +180,8 @@ defmodule GenAgentServer.Jobs do
   # For an agent we have no target for, the caller looks it up in the manager
   # and resubmits with it (meta.target); it is applied only if newer than
   # what we know.
+  # Each refusal reason is one cond clause, checked in order.
+  # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
   def handle_call({:submit, agent, prompt, meta}, from, s) do
     looked_up = meta[:target]
     s = if looked_up, do: apply_target(s, agent, looked_up), else: s
@@ -439,18 +441,7 @@ defmodule GenAgentServer.Jobs do
         # job settles.
         me = self()
 
-        spawn(fn ->
-          result =
-            case safe(fn -> Client.cancel_request(pid, ref) end) do
-              {:error, :current} ->
-                {:interrupt, safe(fn -> Client.interrupt_request(pid, ref) end)}
-
-              other ->
-                other
-            end
-
-          send(me, {:cancel_result, id, ref, from, result})
-        end)
+        spawn(fn -> send(me, {:cancel_result, id, ref, from, cancel_in_agent(pid, ref)}) end)
 
         {:noreply, %{s | cancelling: Map.update(s.cancelling, id, [from], &[from | &1])}}
     end
@@ -1031,6 +1022,13 @@ defmodule GenAgentServer.Jobs do
     end
   end
 
+  defp cancel_in_agent(pid, ref) do
+    case safe(fn -> Client.cancel_request(pid, ref) end) do
+      {:error, :current} -> {:interrupt, safe(fn -> Client.interrupt_request(pid, ref) end)}
+      other -> other
+    end
+  end
+
   # At most 12 s, well inside the facade's 15 s call into Jobs (leaving room
   # for a busy mailbox and the reply), so a refusal arrives as
   # job_store_unavailable rather than an exit.
@@ -1069,6 +1067,8 @@ defmodule GenAgentServer.Jobs do
   # Walk the queue in FIFO order, dispatching every job whose agent is free
   # and whose backend and the global limit have room. Jobs that cannot go yet
   # keep their place.
+  # One clause per dispatch outcome; splitting it would scatter the order.
+  # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
   defp dispatch_pending(s) do
     # `held` collects agents with an earlier job still waiting, so later jobs
     # of the same agent keep their place behind it.
@@ -1205,6 +1205,20 @@ defmodule GenAgentServer.Jobs do
     }
   end
 
+  # Records a settlement (store and usage) unless the VM is stopping and the
+  # job did not complete. True when its write is out to the store.
+  defp settle_record(s, id, job, priv) do
+    skip? = not is_nil(s.writer) and job["status"] != "completed" and s.vm_stopping?.()
+    written? = not skip? and not is_nil(s.writer)
+
+    unless skip? do
+      if written?, do: Writer.put_ack(s.writer, job, priv, self(), {:settle, id})
+      :ok = Usage.record(s.usage, job, if(priv.task, do: priv.incarnation))
+    end
+
+    written?
+  end
+
   defp finish(s, id, status, result, error) do
     [{_, job, priv}] = :ets.lookup(s.table, id)
 
@@ -1244,13 +1258,7 @@ defmodule GenAgentServer.Jobs do
     # Settlement is an acknowledged write, handed to the writer; complete/5
     # announces the outcome once it is written. A failed write is reported by
     # the store health; the outcome stands.
-    skip? = not is_nil(s.writer) and status != "completed" and s.vm_stopping?.()
-    written? = not skip? and not is_nil(s.writer)
-
-    unless skip? do
-      if written?, do: Writer.put_ack(s.writer, job, priv, self(), {:settle, id})
-      :ok = Usage.record(s.usage, job, if(priv.task, do: priv.incarnation))
-    end
+    written? = settle_record(s, id, job, priv)
 
     # A written outcome enters the table when its write is acknowledged
     # (announce/2): until then readers see the job as it was.

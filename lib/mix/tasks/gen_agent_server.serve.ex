@@ -138,6 +138,8 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
     end
   end
 
+  # One branch per command-line option.
+  # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
   defp serve_http(opts) do
     state =
       opts[:state] || env("GEN_AGENT_SERVER_STATE") ||
@@ -214,6 +216,8 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
     Process.sleep(:infinity)
   end
 
+  # One branch per command-line option.
+  # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
   defp start_runner(opts, state_path, hooks \\ []) do
     config = load_config(opts[:config] || env("GEN_AGENT_SERVER_CONFIG"))
     workdir = Path.expand(opts[:workdir] || env("GEN_AGENT_SERVER_WORKDIR") || File.cwd!())

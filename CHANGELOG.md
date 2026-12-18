@@ -95,3 +95,8 @@ the `ensemble-server-final` tag.
 ### Tasks (experimental)
 
 - Durable task records with MCP tools and events, behind `--task-state`.
+
+### Development
+
+- credo (`mix credo --strict`) and Dialyzer (`mix dialyzer`) run clean;
+  `.credo.exs` is committed. (#207)
