@@ -720,10 +720,17 @@ defmodule GenAgentServer do
     end
   end
 
-  @doc false
-  # The job's labels visibility for `:scope` / `actor: :runner`, reading only
-  # the two private fields.
-  def job_labels_visible?(job_id, opts) do
+  @doc """
+  Whether a caller may see job `job_id`'s labels: always for an admin; with
+  `actor: :runner`, only if the agent had `runner_access` when the job was
+  submitted; with a `:scope`, only on the principal's own jobs. False for an
+  unknown job.
+
+  `get_job/2` and `list_jobs/1` return jobs as stored, labels included; the
+  MCP adapter applies this rule to runner responses. A host that projects
+  jobs for runners itself can use it the same way.
+  """
+  def job_labels_visible?(job_id, opts \\ []) do
     table = GenAgentServer.Jobs.table(jobs(opts))
     spec = [{{job_id, :_, %{principal: :"$1", runner_labels: :"$2"}}, [], [{{:"$1", :"$2"}}]}]
 

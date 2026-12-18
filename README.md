@@ -263,7 +263,10 @@ Jobs carry labels too:
   `runner_access` when the job was submitted. A scoped principal sees and
   matches them only on its own jobs: a snapshot can predate its reach (an
   agent relabeled into its selector, its session agent's jobs). Otherwise
-  the labels are left out of their responses.
+  the labels are left out of their responses. This projection is applied to
+  MCP responses; in-VM `get_job/2` and `list_jobs/1` return jobs as stored
+  (only label matching follows the rule), so a host that projects jobs for
+  runners itself checks `GenAgentServer.job_labels_visible?/2`.
 - Jobs recorded before job labels existed carry `labels: {}` for admins (no
   `labels` key for runners) and match only an empty filter.
 

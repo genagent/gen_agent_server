@@ -156,6 +156,12 @@ defmodule GenAgentServer.JobLabelsTest do
     assert [entry] = Enum.filter(listed, &(&1["id"] == closed_job["id"]))
     refute Map.has_key?(entry, "labels")
 
+    # The rule, for hosts that project in-VM reads themselves.
+    assert GenAgentServer.job_labels_visible?(open_job["id"], actor: :runner)
+    refute GenAgentServer.job_labels_visible?(closed_job["id"], actor: :runner)
+    assert GenAgentServer.job_labels_visible?(closed_job["id"])
+    refute GenAgentServer.job_labels_visible?("job_unknown")
+
     # The Elixir API applies the same rule in both views.
     assert ids(GenAgentServer.list_jobs(actor: :runner, view: :summary, labels: %{"k" => "v"})) ==
              [open_job["id"]]
