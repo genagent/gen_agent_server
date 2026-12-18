@@ -29,8 +29,8 @@ defmodule GenAgentServer.Scope do
     * **Tools that are not scope-aware yet** (`agent_message`, `monitor`,
       `usage`, the `task_*` tools) are refused.
 
-  Built from configuration with `new/2`; see the README section "Scoped
-  principals".
+  Built from configuration with `new/2`; see "Scoped principals" in the
+  [MCP server guide](mcp-server.md#scoped-principals).
   """
 
   @enforce_keys [:name]

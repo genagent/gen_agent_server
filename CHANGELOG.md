@@ -100,3 +100,6 @@ the `ensemble-server-final` tag.
 
 - credo (`mix credo --strict`) and Dialyzer (`mix dialyzer`) run clean;
   `.credo.exs` is committed. (#207)
+- `mix quality` and `mix quality.types` gates, CI split into test, types
+  and docs jobs with SHA-pinned actions, actionlint and zizmor, dependabot,
+  `AGENTS.md`, and the long README sections moved into `guides/`. (#208)

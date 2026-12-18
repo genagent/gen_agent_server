@@ -4,3 +4,7 @@
 erl_crash.dump
 *.ez
 /tmp/
+/cover/
+gen_agent_server-*.tar
+.claude/settings.local.json
+.claude/worktrees/

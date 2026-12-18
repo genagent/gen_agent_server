@@ -12,7 +12,7 @@ defmodule Mix.Tasks.GenAgentServer.Init do
   The default starts a private stdio server. For a shared loopback service,
   supply the runner token file. Only its absolute path goes into the plugin.
   Run again from the same checkout after upgrades. Restart the clients after
-  installation. See the README for removal and the older Claude marketplace.
+  installation. See the plugins guide for removal and the older Claude marketplace.
   """
 
   @market "gen-agent-server-local"
