@@ -478,6 +478,13 @@ if Code.ensure_loaded?(Snodo.Server) do
       argument("wait_seconds", :integer, minimum: 0, maximum: 600)
       argument("label", :string, description: "Short label to recognize the job later.")
 
+      argument("labels", %{
+        "type" => "object",
+        "additionalProperties" => %{"type" => "string"},
+        "description" =>
+          "String labels for the throwaway agent, as on agent_start (at most 32; keys 1-63 of A-Z a-z 0-9 . _ : / -, values up to 256 bytes). Returned by agent_get/agent_list and matched by the agent_list filter while the agent exists. They do not place the agent in a scoped principal's label selector."
+      })
+
       argument("parent_job", :string,
         description:
           "The running job this call is made from, when delegating from inside a job. Recorded as parent_job/root_job/depth on the new job; delegation depth and fan-out limits apply."
@@ -493,6 +500,7 @@ if Code.ensure_loaded?(Snodo.Server) do
             backend: a["backend"],
             options: a["options"] || %{},
             label: a["label"],
+            labels: a["labels"],
             parent_job: a["parent_job"],
             actor: GenAgentServer.MCP.Helpers.actor(ctx),
             scope: GenAgentServer.MCP.Helpers.scope(ctx),

@@ -104,6 +104,11 @@ defmodule GenAgentServer.Scope do
 
   defp labels_match?(%{agent_labels: selector}, _spec) when map_size(selector) == 0, do: false
 
+  # A run agent's labels were chosen by whoever ran it, so they never place
+  # it in a scope; the scope reaches its own run agents by principal.
+  defp labels_match?(_scope, %{"run" => true}), do: false
+  defp labels_match?(_scope, %{run: true}), do: false
+
   defp labels_match?(%{agent_labels: selector}, spec),
     do: GenAgentServer.Labels.matches?(labels(spec), selector)
 

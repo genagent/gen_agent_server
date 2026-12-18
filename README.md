@@ -233,6 +233,12 @@ GenAgentServer.update_agent("rev", %{"labels" => %{"team" => nil, "tier" => "2"}
   stays until reactivation); an empty `agent_update` then reactivates it.
 - Labels are not secret: runners see them on the agents they can reach, and
   can filter by them, but cannot set them.
+- `run` takes `labels` too (MCP and `GenAgentServer.run/2`), for runners and
+  scoped principals as well as admins, with the same validation. The
+  throwaway agent returns them in `agent_get` and `agent_list` and matches
+  the `labels` filter while it exists. A scoped principal's `agent_labels`
+  selector never matches a run agent, whoever ran it: its labels were chosen
+  by its caller, so they cannot hand it to another principal.
 
 ### Stores
 
@@ -592,7 +598,7 @@ are redacted, errors carry no backend text). The scope then narrows it:
 
 | | Runner token | Scoped principal |
 |---|---|---|
-| Agents it reaches | every agent with `runner_access: true`, and every runner's `run` agents | agents with `runner_access: true` that are named in `agents` or carry every label in `agent_labels`, plus its own `run` agents |
+| Agents it reaches | every agent with `runner_access: true`, and every runner's `run` agents | agents with `runner_access: true` that are named in `agents` or carry every label in `agent_labels` (persistent agents only), plus its own `run` agents |
 | `run` personas | any existing persona | only those in `personas` (none listed: no `run`) |
 | `persona_list` / `persona_get` | all, redacted | only its personas, redacted |
 | Jobs it sees | all, metadata only unless runner-created; a task's jobs only while it reaches the agent | its own, its session agent's, and jobs on agent launches it reaches now; nothing else |

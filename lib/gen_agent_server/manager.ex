@@ -213,7 +213,7 @@ defmodule GenAgentServer.Manager do
            normalize_spec(
              n,
              attrs
-             |> Map.take(["persona", "backend", "options", "labels", "principal"])
+             |> Map.take(["persona", "backend", "options", "labels", "principal", "run"])
              |> Map.reject(fn {k, v} -> k == "labels" and is_nil(v) end)
              |> Map.put("runner_access", attrs["runner_access"] == true)
              |> Map.merge(if task, do: %{"task" => true}, else: %{})
@@ -547,6 +547,9 @@ defmodule GenAgentServer.Manager do
     attrs = if runner? == true, do: Map.put(attrs, "runner_access", true), else: attrs
     # A scoped principal's run agent is reachable by that principal only.
     attrs = if scope, do: Map.put(attrs, "principal", scope.name), else: attrs
+    # Marks a run agent, whose labels a scope's label selector must not match:
+    # its caller chose them, so they cannot grant another principal reach.
+    attrs = Map.put(attrs, "run", true)
 
     start = fn ->
       with :ok <- if(runner? == true, do: runner_policy(s, attrs), else: :ok),
@@ -1013,6 +1016,7 @@ defmodule GenAgentServer.Manager do
       runner_access: runner_access?(spec),
       labels: Labels.of(spec),
       principal: spec["principal"],
+      run: spec["run"] == true,
       task: spec["task"] == true,
       seq: s.seq
     }
