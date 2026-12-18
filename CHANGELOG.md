@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.7.0](https://github.com/genagent/gen_agent_server/compare/v0.6.0...v0.7.0) (2026-12-18)
+
+
+### ⚠ BREAKING CHANGES
+
+* **runner:** runners no longer see jobs of agents closed to them, of agents since closed or recreated, or, with the in-memory agent store, of seeded agents from before a server restart.
+
+### Features
+
+* **runner:** hide jobs of agents closed to runners from the runner role ([#205](https://github.com/genagent/gen_agent_server/issues/205)) ([75389bc](https://github.com/genagent/gen_agent_server/commit/75389bcb77f5aa6571f05e5a2868ed7d36bd13e9))
+
+
+### Miscellaneous Chores
+
+* release with release-please, starting at 0.7.0 ([#210](https://github.com/genagent/gen_agent_server/issues/210)) ([7874fe4](https://github.com/genagent/gen_agent_server/commit/7874fe4cc0de11a1a14e33c0dbf830f0151cfc5d))
+
 ## 0.7.0: changes before release-please
 
 Written by hand, covering everything merged after 0.6.0 up to the switch to
