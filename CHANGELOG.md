@@ -27,6 +27,9 @@ the `ensemble-server-final` tag.
 - A bounded, scoped `monitor` of active jobs and scheduler capacity, with its
   result schema published as a versioned MCP resource.
 - `job_changes`: page through job lifecycle changes from an atomic snapshot.
+- `subscribe_job_changes`: an in-VM push form of `job_changes`. The snapshot
+  and cursor are taken with the subscription, then each change arrives as a
+  message. (#199)
 - Job outcomes kept across restarts with a job store; work in flight at a
   restart is marked `lost`.
 - Delegation lineage: `parent_job` on `submit` and `run` records
