@@ -239,7 +239,12 @@ defmodule GenAgentServer.JobLabelsTest do
   @tag :tmp_dir
   test "labels persist with the job; jobs from before job labels carry none", %{tmp_dir: dir} do
     path = Path.join(dir, "jobs.jsonl")
-    store = [job_store: {GenAgentServer.JobStore.File, path: path}]
+    # The agent is saved too, so it is still open to runners after the restart.
+    store = [
+      job_store: {GenAgentServer.JobStore.File, path: path},
+      store: {GenAgentServer.Store.File, path: Path.join(dir, "agents.json")}
+    ]
+
     boot(store)
 
     {:ok, _} =

@@ -22,8 +22,9 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
       (or set `GEN_AGENT_SERVER_TASK_STATE`; needs the optional `:exqlite`
       dependency). Disabled by default.
     * `--config PATH` — JSON with `base`, `personas`, `agents` and optional
-      `delegation` limits (`max_depth`, `max_children`) (defaults to the
-      bundled `priv/default_config.json`).
+      `delegation` limits (`max_depth`, `max_children`) and
+      `runner_job_visibility` (`"reachable"`, the default, or `"all"`)
+      (defaults to the bundled `priv/default_config.json`).
     * `--workdir PATH` — base working directory for agents (default
       `$GEN_AGENT_SERVER_WORKDIR` or the current directory).
     * `--token-file PATH` — bearer token for HTTP (served and bridged). Default
@@ -257,9 +258,19 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
             agents: config["agents"] || %{},
             scrub_env: scrub_env(opts),
             hooks: hooks
-          ] ++ delegation_limits(config["delegation"])
+          ] ++
+          delegation_limits(config["delegation"]) ++
+          runner_job_visibility(config["runner_job_visibility"])
       )
   end
+
+  # Optional "runner_job_visibility": "reachable" | "all" in the config file.
+  defp runner_job_visibility(nil), do: []
+  defp runner_job_visibility("reachable"), do: [runner_job_visibility: :reachable]
+  defp runner_job_visibility("all"), do: [runner_job_visibility: :all]
+
+  defp runner_job_visibility(_),
+    do: Mix.raise(~s(config runner_job_visibility must be "reachable" or "all"))
 
   # Optional "delegation": {"max_depth": N, "max_children": N} in the config
   # file. Absent keys leave that limit off.

@@ -371,8 +371,8 @@ the job when a job store is configured.
   same rule as `job_cancel`). Any other parent is refused like an unknown
   one. Runners see lineage on the jobs they get full details for (jobs a
   runner created); the metadata-only view of admin-created jobs is unchanged
-  and leaves it out. A link to a job runners cannot see (a task's job) reads
-  as `null` for runners.
+  and leaves it out. A link to a job runners cannot see (a task's job, or a
+  job of an agent closed to runners) reads as `null` for runners.
 - Limits, off unless configured: `max_delegation_depth` (how deep a chain
   may go; `0` turns delegation off) and `max_delegation_children` (how many
   jobs one job may delegate, counted while the server runs). Library options

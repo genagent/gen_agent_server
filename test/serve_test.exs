@@ -334,6 +334,18 @@ defmodule GenAgentServer.ServeTest do
     end
   end
 
+  @tag :tmp_dir
+  test "an invalid runner_job_visibility in the config is refused", %{tmp_dir: dir} do
+    for bad <- [~s({"runner_job_visibility": "some"}), ~s({"runner_job_visibility": true})] do
+      cfg = Path.join(dir, "config.json")
+      File.write!(cfg, bad)
+
+      assert_raise Mix.Error, ~r/runner_job_visibility/, fn ->
+        Serve.run(["--config", cfg, "--state", Path.join(dir, "s"), "--no-token"])
+      end
+    end
+  end
+
   defp serve(dir, token, extra) do
     cfg = Path.join(dir, "config.json")
     File.write!(cfg, "{}")
