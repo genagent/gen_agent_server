@@ -1,54 +1,117 @@
 defmodule GenAgentServer.RunnerView do
   @moduledoc """
-  What a runner may see of a job or an error: the projection the MCP adapter
+  What a runner may see of jobs and errors: the rules the MCP adapter
   applies to runner responses, public for hosts that serve runners from
-  in-VM reads instead of MCP.
+  in-VM reads (a web UI, a chat bot) instead of MCP.
 
-  Every function takes `:actor` (`:admin`, the default, or `:runner`), an
-  optional `:scope` (a `GenAgentServer.Scope` for a scoped principal, which
-  implies the runner role) and `:server` (the instance, default
-  `GenAgentServer`). With the admin role jobs and errors come back as they
-  are.
+  Read jobs with `get_job/2`, `await/3` and `list_jobs/1`: each checks
+  which jobs the caller may see and projects what it may read of them, so
+  the two steps cannot be split. Render an error with `error_text/2`.
+
+      opts = [actor: :runner]
+
+      case GenAgentServer.RunnerView.get_job(id, opts) do
+        {:ok, job} -> {:ok, job}
+        {:error, reason} -> {:error, GenAgentServer.RunnerView.error_text(reason, opts)}
+      end
+
+  Options, for every function:
+
+    * `:actor`: `:runner` (the default here) for the plain runner token, or
+      `:admin` to get jobs and errors as an admin would.
+    * `:scope`: a `GenAgentServer.Scope` for a scoped principal; it implies
+      the runner role.
+    * `:server`: the instance (default `GenAgentServer`).
+    * `:view` (reads only): `:full` (default) or `:summary`. The summary is
+      taken of the projected job, so it never shows more.
+
+  Anything other than `:admin` or `:runner` for `:actor`, or a `:role` key
+  (the name the agent read functions use), raises `ArgumentError` rather
+  than fall back to a wider view.
 
   For the runner role:
 
-    * `job/2` keeps full details only for jobs the caller created (the plain
+    * Visibility: a job the caller may not see reads as
+      `{:error, {:unknown_job, id}}` or is left out of a list (see
+      `GenAgentServer.job_hidden_from_runners?/2` and the scope rules).
+    * `job/2`: full details only for jobs the caller created (the plain
       runner token: jobs created with the runner role and no principal; a
       scoped principal: its own jobs). Their `error` becomes a
       server-defined code (`"backend_error"` when none applies) and
       `error_info` is dropped; lineage links to jobs the caller cannot see
-      read as `nil`. Any other job is reduced to metadata (`id`, `label`, `agent`, `status`, the three timestamps, `usage`, `cost_usd`).
-      Labels appear only where `GenAgentServer.job_labels_visible?/2`
-      allows.
-    * `list_entry/2` is the same rule over the compact `brief/1` shape used
-      for lists.
-    * `error_text/2` renders an error as text safe for a runner: only errors
-      the server itself produced are described; backend errors become
-      fixed codes, and anything unrecognized reads
+      read as `nil`. Any other job is reduced to metadata (`id`, `label`,
+      `agent`, `status`, the three timestamps, `usage`, `cost_usd`). Labels
+      appear only where `GenAgentServer.job_labels_visible?/2` allows.
+    * `list_entry/2`: the same rule over the compact `brief/1` shape.
+    * `error_text/2`: only errors the server itself produced are described;
+      backend errors become fixed codes, and anything unrecognized reads
       `"request failed (request_failed)"`.
 
-  These functions project a job the caller may see. Whether it may see the
-  job at all is `GenAgentServer.job_hidden_from_runners?/2` (plain runner)
-  or the scope rules, which `GenAgentServer.get_job/2`, `await/3` and
-  `list_jobs/1` apply when given the same `:actor` or `:scope`:
-
-      opts = [actor: :runner]
-
-      with {:ok, job} <- GenAgentServer.get_job(id, opts) do
-        {:ok, GenAgentServer.RunnerView.job(job, opts)}
-      end
+  `job/2` and `list_entry/2` project a job without checking that the caller
+  may see it; prefer the read functions, which do.
   """
 
   alias GenAgentServer.{PublicError, Scope}
 
   @runner_visible ~w(id label agent status submitted_at started_at finished_at usage cost_usd)
 
-  @typedoc "Options: `:actor`, `:scope`, `:server`."
+  @typedoc "Options: `:actor`, `:scope`, `:server`, and `:view` for reads (see the module doc)."
   @type opts :: keyword()
+
+  @doc """
+  Read a job as the caller may see it: `GenAgentServer.get_job/2` with the
+  caller's visibility, then `job/2`, then the `:view`.
+  """
+  @spec get_job(String.t(), opts()) :: {:ok, map()} | {:error, term()}
+  def get_job(job_id, opts \\ []) do
+    with {:ok, opts, view} <- read_opts(opts),
+         {:ok, job} <- GenAgentServer.get_job(job_id, facade_opts(opts)) do
+      {:ok, project(job, opts, view)}
+    end
+  end
+
+  @doc """
+  Wait up to `timeout` ms for a job, as `GenAgentServer.await/3`, and return
+  it as the caller may see it. Visibility is checked before and after the
+  wait.
+  """
+  @spec await(String.t(), non_neg_integer(), opts()) :: {:ok, map()} | {:error, term()}
+  def await(job_id, timeout \\ 300_000, opts \\ []) do
+    with {:ok, opts, view} <- read_opts(opts),
+         {:ok, job} <- GenAgentServer.await(job_id, timeout, facade_opts(opts)) do
+      {:ok, project(job, opts, view)}
+    end
+  end
+
+  @doc """
+  List jobs as the caller may see them: `GenAgentServer.list_jobs/1`
+  (filters `:agent`, `:status`, `:labels`, `:limit`) with the caller's
+  visibility, each entry as `list_entry/2` gives it, or with
+  `view: :summary` the compact summaries runners get from `job_list`.
+  Returns `{:error, :invalid_view}` or `{:error, {:invalid_labels, _}}`
+  for a bad option.
+  """
+  @spec list_jobs(opts()) :: [map()] | {:error, term()}
+  def list_jobs(opts \\ []) do
+    with {:ok, opts, view} <- read_opts(opts),
+         jobs when is_list(jobs) <-
+           GenAgentServer.list_jobs(Keyword.put(facade_opts(opts), :view, view)) do
+      case view do
+        :summary ->
+          jobs
+
+        :full ->
+          opts = with_reach(opts)
+          Enum.map(jobs, &list_entry(&1, opts))
+      end
+    end
+  end
 
   @doc "A job as the caller may see it (see the module doc)."
   @spec job(map(), opts()) :: map()
   def job(job, opts \\ []) do
+    opts = check!(opts)
+
     cond do
       not runner?(opts) ->
         job
@@ -59,7 +122,9 @@ defmodule GenAgentServer.RunnerView do
       true ->
         code = GenAgentServer.job_error_code(job["id"], server: server(opts))
 
-        %{job | "error" => job["error"] && (code || "backend_error"), "error_info" => nil}
+        job
+        |> Map.replace("error", job["error"] && (code || "backend_error"))
+        |> Map.replace("error_info", nil)
         |> runner_lineage(opts)
         |> runner_labels(job, opts)
     end
@@ -68,6 +133,8 @@ defmodule GenAgentServer.RunnerView do
   @doc "A list entry as the caller may see it: `job/2`'s rule over `brief/1`."
   @spec list_entry(map(), opts()) :: map()
   def list_entry(job, opts \\ []) do
+    opts = check!(opts)
+
     cond do
       not runner?(opts) ->
         brief(job)
@@ -100,12 +167,48 @@ defmodule GenAgentServer.RunnerView do
   """
   @spec error_text(term(), opts()) :: String.t()
   def error_text(reason, opts \\ []) do
-    if runner?(opts),
+    if runner?(check!(opts)),
       do: reason |> runner_safe() |> render_safe(),
       else: describe(reason)
   end
 
   defp runner?(opts), do: opts[:actor] == :runner or match?(%Scope{}, opts[:scope])
+
+  # Never widen the view on a misnamed or unknown option.
+  defp check!(opts) do
+    if Keyword.has_key?(opts, :role),
+      do: raise(ArgumentError, "RunnerView takes :actor (:admin or :runner), not :role")
+
+    case Keyword.get(opts, :actor, :runner) do
+      actor when actor in [:admin, :runner] ->
+        Keyword.put(opts, :actor, actor)
+
+      other ->
+        raise ArgumentError, "invalid :actor #{inspect(other)} (expected :admin or :runner)"
+    end
+  end
+
+  # Reads compute their own reach; one supplied by the caller is ignored.
+  defp read_opts(opts) do
+    opts = opts |> check!() |> Keyword.delete(:runner_reach)
+
+    case Keyword.get(opts, :view, :full) do
+      view when view in [:full, :summary] -> {:ok, Keyword.delete(opts, :view), view}
+      _ -> {:error, :invalid_view}
+    end
+  end
+
+  defp facade_opts(opts), do: Keyword.put(opts, :view, :full)
+
+  defp project(job, opts, view), do: job |> job(opts) |> GenAgentServer.JobView.apply(view)
+
+  # One reach lookup for a whole list's lineage checks (plain runner only).
+  defp with_reach(opts) do
+    if opts[:actor] == :runner and is_nil(opts[:scope]),
+      do: Keyword.put(opts, :runner_reach, GenAgentServer.runner_reach(server: server(opts))),
+      else: opts
+  end
+
   defp server(opts), do: Keyword.get(opts, :server, GenAgentServer)
 
   # A runner sees a job's labels only if its agent had runner_access when
