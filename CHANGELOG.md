@@ -61,7 +61,7 @@ the `ensemble-server-final` tag.
   store, a submit no longer queues behind other writes past the 15 s call
   timeout (an exit instead of `job_store_unavailable`, and a late
   acceptance that could leave a `run` job on an agent already disposed of).
-  A pending child holds its delegation slot until refused. (#PRNUM)
+  A pending child holds its delegation slot until refused. (#206)
 - Delegation lineage: `parent_job` on `submit` and `run` records
   `parent_job`, `root_job` and `depth`, with optional depth and fan-out
   limits (`max_delegation_depth`, `max_delegation_children`, or
