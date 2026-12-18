@@ -57,7 +57,7 @@ defmodule GenAgentServer do
     * `:max_concurrent_per_backend` — e.g. `%{"codex" => 2}`.
     * `:max_agents` (32 persistent), `:max_ephemeral` (256 `run` agents),
       `:job_ttl_ms` (1h), `:max_jobs` (1000 retained), `:max_pending` (1000 queued).
-    * `:job_store_timeout_ms` (10000, at most 14000) — how long a submit
+    * `:job_store_timeout_ms` (10000, at most 12000) — how long a submit
       waits for its acceptance write before it is refused with
       `job_store_unavailable`, measured from the caller's request, and how
       long a settled job waits for its outcome write before it is announced

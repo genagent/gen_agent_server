@@ -569,8 +569,126 @@ defmodule GenAgentServer.JobStoreTest do
     assert {:ok, %{"status" => "completed"}} = Server.get_job(first)
   end
 
+  defp stalled(opts, path, ms) do
+    on_exit(fn -> :persistent_term.erase({Stalling, :stalled}) end)
+    boot(Keyword.merge(opts, job_store: {Stalling, path: path}, job_store_timeout_ms: ms))
+  end
+
+  defp stall, do: :persistent_term.put({Stalling, :stalled}, self())
+
+  defp unstall(writer) do
+    :persistent_term.erase({Stalling, :stalled})
+    send(writer, :go)
+    drain()
+  end
+
+  test "the acceptance deadline is measured from the caller's request", %{opts: opts, path: path} do
+    stalled(opts, path, 500)
+    stall()
+    :sys.suspend(Server.Jobs)
+    sent = System.monotonic_time(:millisecond)
+    task = Task.async(fn -> Server.submit(@agent, "late") end)
+    Process.sleep(400)
+    :sys.resume(Server.Jobs)
+
+    capture_log(fn ->
+      assert Task.await(task, 3000) == {:error, :job_store_unavailable}
+      elapsed = System.monotonic_time(:millisecond) - sent
+      assert elapsed >= 450 and elapsed < 900
+      # Jobs itself answers while the store is stuck.
+      assert %{"queued" => 0} = Server.capacity()
+      assert_receive {:saving, writer}, 2000
+      unstall(writer)
+    end)
+
+    assert Server.list_jobs() == []
+  end
+
+  test "an outcome is announced once, when the deadline passes before the write", %{
+    opts: opts,
+    path: path
+  } do
+    stalled(opts, path, 300)
+    %{"cursor" => cursor} = Server.job_changes()
+    {:ok, id} = Server.submit(@agent, "hi")
+    # Running record, then the outcome; hold the store on whichever comes first.
+    stall()
+    assert_receive {:saving, writer}, 2000
+    assert {:ok, %{"status" => "completed"}} = Server.await(id, 3000)
+
+    capture_log(fn -> unstall(writer) end)
+    %{"changes" => changes} = Server.job_changes(cursor: cursor, limit: 50)
+    assert ["queued", "running", "completed"] == for(c <- changes, c["id"] == id, do: c["status"])
+  end
+
+  test "while an outcome write is out, cancels wait for it and the job is no parent", %{
+    opts: opts,
+    path: path
+  } do
+    stalled(opts, path, 5000)
+    {:ok, _} = Server.start_agent("child")
+    {:ok, parent} = Server.submit(@agent, "slow:200")
+    wait_until(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(parent)) end)
+    stall()
+    assert_receive {:saving, writer}, 2000
+    # The parent's turn has ended; its outcome write is held.
+    Process.sleep(300)
+
+    assert {:error, {:invalid_parent_job, :not_running}} =
+             Server.submit("child", "x", parent_job: parent)
+
+    admin = Task.async(fn -> Server.cancel(parent) end)
+    runner = Task.async(fn -> Server.cancel(parent, actor: :runner) end)
+    assert Task.yield(admin, 100) == nil
+    unstall(writer)
+    assert {:ok, %{"status" => "completed"}} = Task.await(admin)
+    assert {:ok, %{"status" => "completed"}} = Task.await(runner)
+  end
+
+  test "a refusal at the deadline frees the delegation slot", %{opts: opts, path: path} do
+    stalled(Keyword.put(opts, :max_delegation_children, 1), path, 300)
+    {:ok, _} = Server.start_agent("child")
+    {:ok, parent} = Server.submit(@agent, "slow:3000")
+    wait_until(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(parent)) end)
+    stall()
+
+    capture_log(fn ->
+      assert {:error, :job_store_unavailable} = Server.submit("child", "x", parent_job: parent)
+      assert_receive {:saving, writer}, 2000
+      unstall(writer)
+    end)
+
+    assert {:ok, _} = Server.submit("child", "x", parent_job: parent)
+  end
+
+  test "a Jobs crash with an acceptance write out leaves no lost job", %{opts: opts, path: path} do
+    stalled(opts, path, 5000)
+    stall()
+
+    capture_log(fn ->
+      Task.start(fn -> Server.submit(@agent, "orphan") end)
+      assert_receive {:saving, writer}, 2000
+      old = Process.whereis(Server.Jobs)
+      mon = Process.monitor(old)
+      catch_exit(GenServer.call(Server.Jobs, :not_a_request))
+      assert_receive {:DOWN, ^mon, _, _, _}, 2000
+      unstall(writer)
+      await_replacement(old, 1000)
+    end)
+
+    assert Server.list_jobs() == []
+  end
+
+  defp wait_until(fun, tries \\ 100) do
+    cond do
+      fun.() -> :ok
+      tries == 0 -> flunk("condition not met")
+      true -> Process.sleep(20) && wait_until(fun, tries - 1)
+    end
+  end
+
   test "job_store_timeout_ms is checked at start", %{opts: opts} do
-    for bad <- [0, 15_000, "1"] do
+    for bad <- [0, 13_000, "1"] do
       assert {:error, _} =
                start_supervised({Server, Keyword.put(opts, :job_store_timeout_ms, bad)})
     end
