@@ -697,6 +697,31 @@ events and expiry do not generate transitions. A job may already have
 expired when you try to fetch it. Runners can still use `monitor` for their
 own scope.
 
+An Elixir process in the same VM can subscribe instead of polling. The
+snapshot and cursor are taken together with the subscription, then each
+change arrives as a message with the feed cursor after it:
+
+```elixir
+{:ok, ref, %{"snapshot" => snapshot, "cursor" => cursor}} =
+  GenAgentServer.subscribe_job_changes()
+
+receive do
+  {:job_change, ^ref, %{"id" => id, "status" => status, "cursor" => cursor}} -> ...
+  {:DOWN, ^ref, :process, _pid, _reason} -> # the server stopped or restarted
+end
+
+:ok = GenAgentServer.unsubscribe_job_changes(ref)
+```
+
+`ref` is also the subscriber's monitor of the scheduler, so a server stop
+or restart ends the subscription with a `:DOWN` under the same ref; subscribe
+again once the server is back. A cursor from a message pages with
+`job_changes` while it is within the last 256 transitions. No message
+arrives after `unsubscribe_job_changes` returns. The subscription is admin
+only and has no MCP tool: MCP clients keep paging `job_changes`. Messages
+queue in the subscriber's mailbox without limit, so a subscriber that cannot
+keep up should page instead.
+
 ### Polling without loading results
 
 Use `"view":"summary"` on `job_list`, `job_get` and `job_wait` to read job
