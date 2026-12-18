@@ -170,6 +170,40 @@ success the agent is validated, started and moved back to the active agents.
 If you fixed its persona instead, an empty `agent_update` reactivates it.
 A failed repair leaves it invalid and unchanged. `agent_stop` removes it.
 
+### Labels
+
+An agent can carry labels: a small map of string keys and string values that
+the server stores with its definition, persists, and returns in `agent_get`
+and `agent_list`. The server gives them no meaning. A host uses them to tag
+agents with whatever it tracks (for example `{"team": "infra"}`), and to find
+them again with a filter.
+
+```elixir
+{:ok, _} = GenAgentServer.start_agent("rev", persona: "reviewer", labels: %{"team" => "infra"})
+GenAgentServer.list_agents(labels: %{"team" => "infra"})             # exact match on every pair
+GenAgentServer.update_agent("rev", %{"labels" => %{"team" => nil, "tier" => "2"}})
+```
+
+- Set them with `labels` on `agent_start` or `agent_update` (admin only). On
+  `agent_update` they are merged into the stored labels, and a key set to
+  `null` is removed.
+- An `agent_update` that changes only `labels` does not restart the agent,
+  keeps its revision (queued runner jobs stay valid), and works while the
+  agent is busy. Combined with other changes, labels apply with the restart,
+  and a failed update leaves them unchanged.
+- `agent_list` takes a `labels` filter and returns only agents that carry
+  every given pair with exactly that value. An empty filter matches all.
+- Limits: at most 32 labels per agent. A key is 1 to 63 characters of
+  `A-Z a-z 0-9 . _ : / -`, starting with a letter or digit. A value is a string
+  of at most 256 bytes without control characters. Invalid labels are refused
+  with an error that names the key and never echoes the value.
+- A seed or stored definition with invalid labels is quarantined like any
+  other invalid definition and shows `labels: {}`. A labels-only
+  `agent_update` (for example removing the bad key) fixes the labels and
+  keeps it quarantined; an empty `agent_update` then reactivates it.
+- Labels are not secret: runners see them on the agents they can reach, and
+  can filter by them, but cannot set them.
+
 ### Stores
 
 `GenAgentServer.Store.File` (JSON file, atomic writes, mode 0600) and

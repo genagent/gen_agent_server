@@ -76,6 +76,22 @@ defmodule GenAgentServer.PublicError do
 
   def describe({:invalid_message, :text}), do: "message text must be non-empty UTF-8"
 
+  def describe({:invalid_labels, :not_an_object}),
+    do: "labels must be an object of string keys and string values"
+
+  def describe({:invalid_labels, :too_many}),
+    do: "too many labels: an agent carries at most #{GenAgentServer.Labels.max_labels()}"
+
+  def describe({:invalid_labels, {:key, key}}) when is_binary(key),
+    do:
+      "invalid label key #{inspect(label(key))}: 1 to 63 of A-Z a-z 0-9 . _ : / -, starting with a letter or digit"
+
+  def describe({:invalid_labels, {:key, _key}}), do: "label keys must be strings"
+
+  def describe({:invalid_labels, {:value, key}}),
+    do:
+      "invalid value for label #{inspect(label(key))}: a string of at most #{GenAgentServer.Labels.max_value_bytes()} bytes without control characters"
+
   def describe({:invalid_message, :from}),
     do: "from must be 1 to 64 bytes of printable text without double quotes"
 

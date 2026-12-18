@@ -6,7 +6,7 @@ defmodule GenAgentServer.Manager do
   use GenServer
   require Logger
 
-  alias GenAgentServer.{Backends, Persona}
+  alias GenAgentServer.{Backends, Labels, Persona}
 
   @name_re ~r/^[a-z][a-z0-9_-]{0,47}$/
   @restart_window_ms 60_000
@@ -91,6 +91,7 @@ defmodule GenAgentServer.Manager do
     s =
       Enum.reduce(definitions, s, fn {name, attrs}, acc ->
         with {:ok, spec} <- normalize_spec(name, attrs),
+             :ok <- valid_labels(spec),
              spec = migrate_agent(acc, name, spec),
              {:ok, running, spec} <-
                launch(
@@ -200,10 +201,12 @@ defmodule GenAgentServer.Manager do
            normalize_spec(
              n,
              attrs
-             |> Map.take(["persona", "backend", "options"])
+             |> Map.take(["persona", "backend", "options", "labels"])
+             |> Map.reject(fn {k, v} -> k == "labels" and is_nil(v) end)
              |> Map.put("runner_access", attrs["runner_access"] == true)
              |> Map.merge(if task, do: %{"task" => true}, else: %{})
            ),
+         :ok <- valid_labels(spec),
          :ok <- if(known?(s, n), do: {:error, {:already_exists, n}}, else: :ok),
          :ok <- capacity(s, ephemeral?),
          {:ok, s, spec} <-
@@ -213,6 +216,37 @@ defmodule GenAgentServer.Manager do
       {:reply, reply, notify(s, n)}
     else
       e -> {:reply, e, s}
+    end
+  end
+
+  # Changing only labels touches no running state: the agent is not restarted,
+  # its revision is kept, and it may be busy. A quarantined definition keeps
+  # its new labels and stays quarantined.
+  def handle_call({:agent_update, n, %{"labels" => changes} = all}, _f, s)
+      when map_size(all) == 1 do
+    cond do
+      is_map_key(s.quarantined, n) ->
+        definition = s.quarantined[n].definition
+
+        with true <- is_map(definition) || {:error, :agent_spec_must_be_an_object},
+             {:ok, labels} <- Labels.merge(definition["labels"], changes) do
+          s = put_in(s.quarantined[n].definition, Map.put(definition, "labels", labels))
+          {:reply, save(s, {:ok, invalid_summary(n, s.quarantined[n], :admin)}), s}
+        else
+          e -> {:reply, e, s}
+        end
+
+      true ->
+        with {:ok, spec} <- fetch_spec(s, n),
+             {:ok, labels} <- Labels.merge(spec["labels"], changes) do
+          spec = Map.put(spec, "labels", labels)
+          s = store_spec(s, n, spec)
+          reply = {:ok, describe(s, n, spec)}
+          reply = if Map.has_key?(s.agents, n), do: save(s, reply), else: reply
+          {:reply, reply, s}
+        else
+          e -> {:reply, e, s}
+        end
     end
   end
 
@@ -232,8 +266,8 @@ defmodule GenAgentServer.Manager do
     with {:ok, spec} <- normalize_spec(n, definition),
          :ok <- valid_flag(changes),
          :ok <- object(changes["options"] || %{}),
-         {:ok, incoming} <- restore_redacted(changes["options"] || %{}, spec["options"]) do
-      new = apply_changes(spec, changes, incoming)
+         {:ok, incoming} <- restore_redacted(changes["options"] || %{}, spec["options"]),
+         {:ok, new} <- apply_changes(spec, changes, incoming) do
       new = if changes["reset_session"] == true, do: %{new | "session_id" => nil}, else: new
 
       case launch(n, new, put_in(s.incarnations[n], s.incarnations[n] || random_id(6))) do
@@ -267,9 +301,8 @@ defmodule GenAgentServer.Manager do
          :ok <- object(changes["options"] || %{}),
          {:ok, incoming} <- restore_redacted(changes["options"] || %{}, spec["options"]),
          :ok <- valid_flag(changes),
+         {:ok, new} <- apply_changes(spec, changes, incoming),
          :ok <- idle_or_forced(s, n, changes["force"]) do
-      new = apply_changes(spec, changes, incoming)
-
       # `launch` drops a session issued by another backend. An agent that has not
       # launched since backends were recorded gets its current one as the issuer.
       {old_backend, _} = resolve(s, spec)
@@ -404,10 +437,14 @@ defmodule GenAgentServer.Manager do
     end
   end
 
-  def handle_call(:agent_list, f, s), do: handle_call({:agent_list, :admin}, f, s)
+  def handle_call(:agent_list, f, s), do: handle_call({:agent_list, :admin, %{}}, f, s)
+  def handle_call({:agent_list, role}, f, s), do: handle_call({:agent_list, role, %{}}, f, s)
 
-  def handle_call({:agent_list, role}, _f, s) do
-    visible? = fn spec -> role != :runner or runner_access?(spec) end
+  def handle_call({:agent_list, role, filter}, _f, s) do
+    visible? = fn spec ->
+      (role != :runner or runner_access?(spec)) and Labels.matches?(Labels.of(spec), filter)
+    end
+
     all = Map.merge(s.agents, s.ephemeral)
 
     active =
@@ -699,7 +736,20 @@ defmodule GenAgentServer.Manager do
         "options" => opts
     }
     |> Map.put("runner_access", Map.get(changes, "runner_access", spec["runner_access"]) == true)
+    |> with_labels(spec, changes)
   end
+
+  defp with_labels(new, spec, %{"labels" => changes}) when not is_nil(changes) do
+    case Labels.merge(spec["labels"], changes) do
+      {:ok, labels} -> {:ok, Map.put(new, "labels", labels)}
+      e -> e
+    end
+  end
+
+  defp with_labels(new, _spec, _changes), do: {:ok, new}
+
+  defp valid_labels(%{"labels" => labels}), do: Labels.validate(labels)
+  defp valid_labels(_spec), do: :ok
 
   defp restart_crashed(n, reason, s) do
     s = drain_sessions(s, n)
@@ -1188,6 +1238,7 @@ defmodule GenAgentServer.Manager do
       "turns" => (is_map(status) && status.agent_state[:turns]) || 0,
       "cwd_exists" => GenAgentServer.Agent.cwd_exists(working_dir),
       "runner_access" => runner_access?(spec),
+      "labels" => Labels.of(spec),
       "has_session" => is_binary(spec["session_id"])
     }
   end
@@ -1222,11 +1273,22 @@ defmodule GenAgentServer.Manager do
     do: Enum.sort(for({n, persona} <- s.personas, persona["extends"] == p, do: n))
 
   # Runners get a stable status only: the reason can carry backend text.
-  defp invalid_summary(name, _entry, :runner),
-    do: %{"name" => name, "state" => "invalid", "status" => "invalid"}
+  defp invalid_summary(name, entry, :runner),
+    do: %{
+      "name" => name,
+      "state" => "invalid",
+      "status" => "invalid",
+      "labels" => Labels.of(entry.definition)
+    }
 
   defp invalid_summary(name, entry, _role),
-    do: %{"name" => name, "state" => "invalid", "status" => "invalid", "reason" => entry.reason}
+    do: %{
+      "name" => name,
+      "state" => "invalid",
+      "status" => "invalid",
+      "reason" => entry.reason,
+      "labels" => Labels.of(entry.definition)
+    }
 
   defp runner_access?(%{"runner_access" => true}), do: true
   defp runner_access?(_), do: false
