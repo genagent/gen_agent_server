@@ -21,7 +21,10 @@ defmodule GenAgentServer.JobStoreTest do
       end
     end
 
-    def delete(_, _), do: {:error, :full}
+    def delete(test, ids) do
+      send(test, {:deleted, ids})
+      {:error, :full}
+    end
   end
 
   setup %{tmp_dir: dir} do
@@ -409,6 +412,8 @@ defmodule GenAgentServer.JobStoreTest do
         send(writer, :release)
         assert Task.await(refused) == {:error, :job_store_unavailable}
         assert Server.list_jobs() == []
+        # Its record is deleted behind the write, in case that write landed.
+        assert_receive {:deleted, [_]}, 2000
 
         accepted = Task.async(fn -> Server.submit(@agent, "private") end)
         assert_receive {:saving, ^writer}, 2000
@@ -467,7 +472,7 @@ defmodule GenAgentServer.JobStoreTest do
            )
   end
 
-  test "a run whose acceptance fails starts no agent", %{opts: opts} do
+  test "a run whose acceptance fails disposes of its agent", %{opts: opts} do
     boot(
       Keyword.merge(opts,
         job_store: {Broken, test: self()},
@@ -485,5 +490,59 @@ defmodule GenAgentServer.JobStoreTest do
     end)
 
     assert length(GenAgent.list()) == before
+  end
+
+  # Answers every save still asked for, so the writer can stop.
+  defp answer_saves do
+    receive do
+      {:saving, writer} ->
+        send(writer, :success)
+        answer_saves()
+    after
+      300 -> :ok
+    end
+  end
+
+  test "a child refused by the store does not use a delegation slot", %{opts: opts} do
+    boot(Keyword.merge(opts, job_store: {Broken, test: self()}, max_delegation_children: 1))
+    {:ok, _} = Server.start_agent("child")
+
+    parent = Task.async(fn -> Server.submit(@agent, "slow:2000") end)
+    assert_receive {:saving, writer}, 2000
+    send(writer, :success)
+    {:ok, parent_id} = Task.await(parent)
+    assert_receive {:saving, ^writer}, 2000
+    send(writer, :success)
+
+    capture_log(fn ->
+      refused = Task.async(fn -> Server.submit("child", "hi", parent_job: parent_id) end)
+      assert_receive {:saving, ^writer}, 2000
+      send(writer, :release)
+      assert Task.await(refused) == {:error, :job_store_unavailable}
+    end)
+
+    accepted = Task.async(fn -> Server.submit("child", "hi", parent_job: parent_id) end)
+    assert_receive {:saving, ^writer}, 2000
+    send(writer, :success)
+    assert {:ok, _} = Task.await(accepted)
+    answer_saves()
+  end
+
+  test "a waiter registered before settlement hears only after the write", %{opts: opts} do
+    boot(Keyword.merge(opts, job_store: {Broken, test: self()}))
+
+    accepted = Task.async(fn -> Server.submit(@agent, "slow:300") end)
+    assert_receive {:saving, writer}, 2000
+    send(writer, :success)
+    {:ok, id} = Task.await(accepted)
+    assert_receive {:saving, ^writer}, 2000
+    send(writer, :success)
+
+    waiting = Task.async(fn -> Server.await(id, 5000) end)
+    assert_receive {:saving, ^writer}, 3000
+    assert Task.yield(waiting, 200) == nil
+    send(writer, :success)
+    assert {:ok, %{"status" => "completed"}} = Task.await(waiting)
+    answer_saves()
   end
 end

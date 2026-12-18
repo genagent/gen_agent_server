@@ -30,8 +30,9 @@ defmodule GenAgentServer.JobStore.Writer do
 
   # An acknowledged write: returns once the record is written (and, when the
   # store supports it, synced to disk), after every write queued before it.
-  # Long enough for a compaction ahead of it in the mailbox.
-  @sync_timeout 15_000
+  # Long enough for a compaction ahead of it in the mailbox, and shorter than
+  # the facade's 15 s call into Jobs, so a stalled store is refused in time.
+  @sync_timeout 10_000
   def put_sync(nil, _, _), do: :ok
 
   def put_sync(name, job, priv) do
@@ -39,6 +40,11 @@ defmodule GenAgentServer.JobStore.Writer do
   catch
     :exit, _ -> {:error, :job_store_unavailable}
   end
+
+  @doc false
+  # Deletes a refused job's record, queued behind its acceptance write.
+  def forget(nil, _id), do: :ok
+  def forget(name, id), do: GenServer.cast(name, {:delete, [id]})
 
   defp record(job, priv) do
     %{
@@ -74,8 +80,12 @@ defmodule GenAgentServer.JobStore.Writer do
     :ets.insert(table, {:health, %{@healthy | "kind" => kind}})
 
     case mod.init(args) do
-      {:ok, ref} -> {:ok, %{mod: mod, ref: ref, table: table, lines: 0}}
-      {:error, reason} -> {:stop, {:job_store_init_failed, reason}}
+      {:ok, ref} ->
+        durable = if function_exported?(mod, :put_durable, 2), do: :put_durable, else: :put
+        {:ok, %{mod: mod, ref: ref, table: table, lines: 0, durable: durable}}
+
+      {:error, reason} ->
+        {:stop, {:job_store_init_failed, reason}}
     end
   end
 
@@ -88,9 +98,7 @@ defmodule GenAgentServer.JobStore.Writer do
   end
 
   def handle_call({:put_sync, record}, _from, s) do
-    op = if function_exported?(s.mod, :put_durable, 2), do: :put_durable, else: :put
-
-    case write(s, op, record) do
+    case write(s, s.durable, record) do
       {:ok, s} -> {:reply, :ok, s}
       {:error, s} -> {:reply, {:error, :job_store_write_failed}, s}
     end

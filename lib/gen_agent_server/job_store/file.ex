@@ -102,7 +102,11 @@ defmodule GenAgentServer.JobStore.File do
              {:ok, offset} <- :file.position(io, :eof) do
           case :file.write(io, line) do
             :ok when sync? ->
-              :file.datasync(io)
+              # A failed sync reports failure; roll the line back with it.
+              with {:error, _} = error <- :file.datasync(io) do
+                with {:ok, _} <- :file.position(io, offset), do: :file.truncate(io)
+                error
+              end
 
             :ok ->
               :ok

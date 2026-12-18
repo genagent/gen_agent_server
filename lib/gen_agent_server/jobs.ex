@@ -205,7 +205,6 @@ defmodule GenAgentServer.Jobs do
 
       true ->
         {:ok, lineage} = checked
-        s = count_child(s, lineage)
         id = "job_" <> (:crypto.strong_rand_bytes(6) |> Base.encode16(case: :lower))
 
         job = %{
@@ -271,6 +270,7 @@ defmodule GenAgentServer.Jobs do
         # when we deliberately skip saving the failure, so this comes first.
         case Writer.put_sync(s.writer, job, priv) do
           :ok ->
+            s = count_child(s, lineage)
             :ets.insert(s.table, {id, job, priv})
             emit(:submitted, job, %{system_time: System.system_time()})
             s = record_change(s, id, "queued")
@@ -278,6 +278,10 @@ defmodule GenAgentServer.Jobs do
             {:reply, {:ok, id}, s}
 
           {:error, _} ->
+            # A timed-out write may still land, or a failed sync left the
+            # line: delete it, queued behind it, so no refused job is
+            # recovered as lost.
+            Writer.forget(s.writer, id)
             {:reply, {:error, :job_store_unavailable}, s}
         end
     end
