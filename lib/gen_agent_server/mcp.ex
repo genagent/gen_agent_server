@@ -208,12 +208,25 @@ if Code.ensure_loaded?(Snodo.Server) do
 
     # ---------------------------------------------------------------- agents
     tool "agent_list",
-      description: "Persistent and ephemeral agents: persona, backend, state, queue, turns." do
+      description:
+        "Persistent and ephemeral agents: persona, backend, state, queue, turns, labels." do
+      argument("labels", %{
+        "type" => "object",
+        "additionalProperties" => %{"type" => "string"},
+        "description" =>
+          "Only agents carrying every given label with exactly that value (string keys and values)."
+      })
+
       @impl true
-      def call(_args, ctx),
-        do:
-          {:ok,
-           %{"agents" => GenAgentServer.list_agents(GenAgentServer.MCP.Helpers.read_opts(ctx))}}
+      def call(args, ctx) do
+        opts = GenAgentServer.MCP.Helpers.read_opts(ctx)
+        opts = if args["labels"], do: [{:labels, args["labels"]} | opts], else: opts
+
+        case GenAgentServer.list_agents(opts) do
+          {:error, _} = e -> GenAgentServer.MCP.Helpers.reply(e, & &1, ctx)
+          agents -> {:ok, %{"agents" => agents}}
+        end
+      end
     end
 
     tool "agent_get",
@@ -245,6 +258,13 @@ if Code.ensure_loaded?(Snodo.Server) do
           "Let runner clients submit to and notify this agent (default false). It then shares its conversation with every runner and admin who submits to it."
       )
 
+      argument("labels", %{
+        "type" => "object",
+        "additionalProperties" => %{"type" => "string"},
+        "description" =>
+          "String labels stored with the agent and returned in reads (at most 32; keys 1-63 of A-Z a-z 0-9 . _ : / -, values up to 256 bytes). Filter agent_list by them."
+      })
+
       @impl true
       def call(%{"agent" => n} = a, ctx) do
         GenAgentServer.MCP.Helpers.admin(ctx, "agent_start", fn ->
@@ -256,6 +276,7 @@ if Code.ensure_loaded?(Snodo.Server) do
                   persona: a["persona"],
                   backend: a["backend"],
                   options: a["options"] || %{},
+                  labels: a["labels"],
                   server: GenAgentServer.MCP.instance()
                 ],
                 # Absent: the manager defaults it to false. Present: it must be a boolean.
@@ -291,6 +312,13 @@ if Code.ensure_loaded?(Snodo.Server) do
       argument("runner_access", :boolean,
         description: "Allow or revoke runner clients' access (submit, notify, job_cancel)."
       )
+
+      argument("labels", %{
+        "type" => "object",
+        "additionalProperties" => %{"type" => ["string", "null"]},
+        "description" =>
+          "Merged into the agent's labels; a key set to null is removed. An update of only labels does not restart the agent."
+      })
 
       argument("reset_session", :boolean, description: "Start a fresh conversation.")
       argument("force", :boolean, description: "Interrupt an in-flight turn if busy.")
@@ -908,7 +936,8 @@ if Code.ensure_loaded?(Snodo.Server) do
       :message_agent_not_running,
       :unknown_task,
       :invalid_task,
-      :task_store_failed
+      :task_store_failed,
+      :invalid_labels
     ]
     @safe_atoms [
       :runner_persona_required,

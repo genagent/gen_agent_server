@@ -158,7 +158,8 @@ defmodule GenAgentServer do
 
   @doc """
   Start a persistent agent. Options: `:persona`, `:backend`, `:options`
-  (string-keyed overrides on top of the persona).
+  (string-keyed overrides on top of the persona), `:runner_access` and
+  `:labels` (a map of string keys and values, see `GenAgentServer.Labels`).
   """
   def start_agent(name, opts \\ []) do
     attrs = %{
@@ -173,6 +174,11 @@ defmodule GenAgentServer do
         do: Map.put(attrs, "runner_access", opts[:runner_access]),
         else: attrs
 
+    attrs =
+      if is_nil(opts[:labels]),
+        do: attrs,
+        else: Map.put(attrs, "labels", string_keys(opts[:labels]))
+
     # Internal: set by tasks, see `GenAgentServer.Tasks`.
     attrs =
       if opts[:incarnation],
@@ -185,8 +191,10 @@ defmodule GenAgentServer do
   @doc """
   Change an agent's definition and restart it, keeping its conversation.
   `changes`: `"persona"`, `"backend"`, `"options"` (merged; null unsets),
-  `"replace_options"`, `"reset_session"`, `"force"` (interrupt if busy).
-  Switching backend always starts a new session.
+  `"replace_options"`, `"reset_session"`, `"force"` (interrupt if busy),
+  `"runner_access"`, `"labels"` (merged; a key set to null is removed).
+  Switching backend always starts a new session. An update that changes only
+  `"labels"` does not restart the agent and works while it is busy.
   """
   def update_agent(name, changes, opts \\ []),
     do: GenServer.call(manager(opts), {:agent_update, name, stringify(changes)}, @call)
@@ -208,8 +216,18 @@ defmodule GenAgentServer do
   def get_agent(name, opts \\ []),
     do: GenServer.call(manager(opts), {:agent_get, name, Keyword.get(opts, :role, :admin)})
 
-  def list_agents(opts \\ []),
-    do: GenServer.call(manager(opts), {:agent_list, Keyword.get(opts, :role, :admin)})
+  @doc """
+  List agents. `:labels` filters by labels: only agents carrying every given
+  pair with exactly that value are returned. An invalid filter returns
+  `{:error, {:invalid_labels, reason}}`.
+  """
+  def list_agents(opts \\ []) do
+    filter = string_keys(opts[:labels] || %{})
+
+    with :ok <- GenAgentServer.Labels.validate(filter) do
+      GenServer.call(manager(opts), {:agent_list, Keyword.get(opts, :role, :admin), filter})
+    end
+  end
 
   @doc false
   def agent_incarnation(name, opts \\ []),
@@ -807,4 +825,11 @@ defmodule GenAgentServer do
 
   defp stringify(list) when is_list(list), do: Enum.map(list, &stringify/1)
   defp stringify(v), do: v
+
+  # Label maps from Elixir callers may use atom keys, as `update_agent/3`
+  # already accepts through `stringify/1`.
+  defp string_keys(labels) when is_map(labels),
+    do: Map.new(labels, fn {k, v} -> {if(is_atom(k), do: Atom.to_string(k), else: k), v} end)
+
+  defp string_keys(labels), do: labels
 end

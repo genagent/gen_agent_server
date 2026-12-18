@@ -160,7 +160,14 @@ defmodule GenAgentServer.RunnerAccessTest do
   test "runners get a stable status for invalid agents and no backend text", ctx do
     assert {false, %{"agents" => agents}} = call(ctx.runner, "agent_list", %{})
     broken = Enum.find(agents, &(&1["name"] == "broken"))
-    assert broken == %{"name" => "broken", "state" => "invalid", "status" => "invalid"}
+    # Labels are host metadata, not diagnostics; the reason stays admin-only.
+    assert broken == %{
+             "name" => "broken",
+             "state" => "invalid",
+             "status" => "invalid",
+             "labels" => %{}
+           }
+
     refute Enum.any?(agents, &(&1["name"] == "broken-closed"))
 
     assert {false, ^broken} = call(ctx.runner, "agent_get", %{"agent" => "broken"}) |> drop_ok()
