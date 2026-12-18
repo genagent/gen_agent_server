@@ -301,5 +301,5 @@ defmodule GenAgentServer.JobChangesTest do
   end
 
   defp page(cursor, limit \\ 10), do: Server.job_changes(@opts ++ [cursor: cursor, limit: limit])
-  defp change(id, status), do: %{"id" => id, "status" => status}
+  defp change(id, status), do: %{"id" => id, "status" => status, "labels" => %{}}
 end

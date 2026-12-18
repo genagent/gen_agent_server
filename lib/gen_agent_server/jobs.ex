@@ -91,8 +91,14 @@ defmodule GenAgentServer.Jobs do
   end
 
   defp recover(record, s) do
-    # Records written before lineage existed are top-level jobs.
-    job = Map.merge(%{"parent_job" => nil, "root_job" => nil, "depth" => 0}, record["job"])
+    # Records written before lineage existed are top-level jobs; before job
+    # labels, they carry none.
+    job =
+      Map.merge(
+        %{"parent_job" => nil, "root_job" => nil, "depth" => 0, "labels" => %{}},
+        record["job"]
+      )
+
     id = job["id"]
 
     priv = %{
@@ -104,6 +110,7 @@ defmodule GenAgentServer.Jobs do
       task: record["task"] == true,
       task_id: record["task_id"],
       principal: record["principal"],
+      runner_labels: record["runner_labels"] == true,
       last_event: nil,
       submitted: nil,
       dispatched: nil
@@ -210,6 +217,9 @@ defmodule GenAgentServer.Jobs do
           "prompt" => preview(prompt),
           "ephemeral" => target.ephemeral or meta[:ephemeral] == true,
           "label" => meta[:label],
+          # The agent's labels when the job was submitted: a snapshot, kept
+          # after the agent changes or is gone (run agents are disposed).
+          "labels" => target[:labels] || %{},
           "parent_job" => lineage.parent_job,
           "root_job" => lineage.root_job,
           "depth" => lineage.depth,
@@ -237,6 +247,9 @@ defmodule GenAgentServer.Jobs do
           # dispatch (not persisted: a queued job does not survive a restart).
           principal: meta[:scope] && meta[:scope].name,
           scope: meta[:scope],
+          # Whether runners may see and filter the job's labels: they could
+          # read the agent's labels when the job was submitted.
+          runner_labels: target[:runner_access] == true,
           prompt: prompt,
           incarnation: target.incarnation,
           target_ephemeral: target.ephemeral,
@@ -626,10 +639,24 @@ defmodule GenAgentServer.Jobs do
   end
 
   defp record_change(s, id, status) do
-    s = %{s | changes: JobChanges.record(s.changes, id, status)}
+    # The job's label snapshot, so a host can route a change without a read.
+    # Selected, not looked up: copies only the labels, not the job row.
+    labels =
+      case :ets.select(s.table, [{{id, %{"labels" => :"$1"}, :_}, [], [:"$1"]}]) do
+        [labels] -> labels
+        [] -> %{}
+      end
+
+    s = %{s | changes: JobChanges.record(s.changes, id, status, labels)}
 
     if map_size(s.subscribers) > 0 do
-      change = %{"id" => id, "status" => status, "cursor" => JobChanges.cursor(s.changes)}
+      change = %{
+        "id" => id,
+        "status" => status,
+        "labels" => labels,
+        "cursor" => JobChanges.cursor(s.changes)
+      }
+
       Enum.each(s.subscribers, fn {_, {_pid, ref}} -> send(ref, {:job_change, ref, change}) end)
     end
 

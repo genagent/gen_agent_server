@@ -596,15 +596,24 @@ if Code.ensure_loaded?(Snodo.Server) do
         enum: ["queued", "running", "completed", "failed", "cancelled", "interrupted", "lost"]
       )
 
+      argument("labels", %{
+        "type" => "object",
+        "additionalProperties" => %{"type" => "string"},
+        "description" =>
+          "Only jobs whose labels (a snapshot of the agent's labels when the job was submitted) carry every given pair with exactly that value. Narrows the jobs the caller can already see."
+      })
+
       argument("limit", :integer, minimum: 1, maximum: 200)
       argument("view", :string, enum: ["full", "summary"])
       @impl true
       def call(a, ctx) do
         with {:ok, view} <- GenAgentServer.MCP.Helpers.view(a),
-             :ok <- GenAgentServer.MCP.Helpers.summary_limit(a, view) do
+             :ok <- GenAgentServer.MCP.Helpers.summary_limit(a, view),
+             :ok <- GenAgentServer.MCP.Helpers.label_filter(a["labels"] || %{}, ctx) do
           opts = [
             agent: a["agent"],
             status: a["status"],
+            labels: a["labels"] || %{},
             limit: a["limit"] || 20,
             scope: GenAgentServer.MCP.Helpers.scope(ctx),
             server: GenAgentServer.MCP.instance()
@@ -1151,6 +1160,27 @@ if Code.ensure_loaded?(Snodo.Server) do
     # jobs it gets metadata and usage totals, no prompt, result, error,
     # progress or session id. Admin responses are unchanged.
     @runner_visible ~w(id label agent status submitted_at started_at finished_at usage cost_usd)
+
+    @doc false
+    def label_filter(filter, ctx) do
+      case GenAgentServer.Labels.validate(filter) do
+        :ok -> :ok
+        {:error, _} = e -> {:error, elem(reply(e, & &1, ctx), 1)}
+      end
+    end
+
+    # A runner sees a job's labels only if its agent had runner_access when
+    # the job was submitted, a scoped principal only on its own jobs, so
+    # neither learns labels it could not read. Jobs from before job labels
+    # have none to show.
+    defp runner_labels(entry, job, ctx) do
+      opts = [scope: scope(ctx), actor: :runner, server: instance()]
+
+      if GenAgentServer.job_labels_visible?(job["id"], opts),
+        do: Map.put(entry, "labels", job["labels"] || %{}),
+        else: Map.delete(entry, "labels")
+    end
+
     # For a runner-created job a runner still never sees backend text: `error`
     # becomes a server-defined code and `error_info` is dropped.
     def project_job(job, ctx) do
@@ -1159,13 +1189,14 @@ if Code.ensure_loaded?(Snodo.Server) do
           job
 
         not full_details?(job, ctx) ->
-          Map.take(job, @runner_visible)
+          job |> Map.take(@runner_visible) |> runner_labels(job, ctx)
 
         true ->
           code = GenAgentServer.job_error_code(job["id"], server: instance())
 
           %{job | "error" => job["error"] && (code || "backend_error"), "error_info" => nil}
           |> runner_lineage(ctx)
+          |> runner_labels(job, ctx)
       end
     end
 
@@ -1214,10 +1245,10 @@ if Code.ensure_loaded?(Snodo.Server) do
           brief(job)
 
         not full_details?(job, ctx) ->
-          Map.take(job, @runner_visible)
+          job |> Map.take(@runner_visible) |> runner_labels(job, ctx)
 
         true ->
-          job |> brief() |> runner_lineage(ctx)
+          job |> brief() |> runner_lineage(ctx) |> runner_labels(job, ctx)
       end
     end
 
@@ -1225,7 +1256,7 @@ if Code.ensure_loaded?(Snodo.Server) do
     def brief(job) do
       job
       |> Map.take(
-        ~w(id agent status label prompt submitted_at finished_at progress parent_job root_job depth)
+        ~w(id agent status label labels prompt submitted_at finished_at progress parent_job root_job depth)
       )
       |> Map.update!("progress", &Map.take(&1, ~w(events tool_calls last_activity)))
     end

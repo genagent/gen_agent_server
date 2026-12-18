@@ -39,6 +39,12 @@ the `ensemble-server-final` tag.
 - A bounded, scoped `monitor` of active jobs and scheduler capacity, with its
   result schema published as a versioned MCP resource.
 - `job_changes`: page through job lifecycle changes from an atomic snapshot.
+- Job labels: each job keeps a snapshot of its agent's labels from
+  submission, saved with the job, returned by `job_get`, `job_list` and
+  `job_changes`, with a `labels` filter on `job_list`. The filter only
+  narrows jobs the caller can already see; the runner token sees and
+  matches labels only if the agent had `runner_access` at submission, a
+  scoped principal only on its own jobs. Older jobs carry none. (#203)
 - `subscribe_job_changes`: an in-VM push form of `job_changes`. The snapshot
   and cursor are taken with the subscription, then each change arrives as a
   message. (#199)

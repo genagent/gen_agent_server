@@ -650,11 +650,29 @@ defmodule GenAgentServer do
   end
 
   @doc """
-  List jobs, newest first. Filters: `:agent`, `:status`, `:limit` (50).
-  Option `view: :summary` returns compact entries (raises `ArgumentError` for
-  an unknown view).
+  List jobs, newest first. Filters: `:agent`, `:status`, `:labels`,
+  `:limit` (50). Option `view: :summary` returns compact entries (raises
+  `ArgumentError` for an unknown view).
+
+  `:labels` matches the job's `"labels"`: a snapshot of its agent's labels
+  taken when the job was submitted. Only jobs carrying every given pair with
+  exactly that value are returned; an empty filter matches all. An invalid
+  filter returns `{:error, {:invalid_labels, reason}}`. With `actor: :runner`
+  or a `:scope`, the filter only narrows the jobs the caller can already see:
+  for `actor: :runner` it matches only jobs whose agent had `runner_access`
+  when the job was submitted, for a `:scope` only the principal's own jobs.
   """
   def list_jobs(opts \\ []) do
+    filter = string_keys(opts[:labels] || %{})
+
+    with :ok <- GenAgentServer.Labels.validate(filter) do
+      do_list_jobs(Keyword.put(opts, :labels, filter))
+    end
+  end
+
+  defp do_list_jobs(opts) do
+    runner? = not is_nil(opts[:scope]) or opts[:actor] == :runner
+
     view =
       case job_view(opts) do
         {:ok, v} ->
@@ -666,11 +684,14 @@ defmodule GenAgentServer do
 
     case view do
       :summary ->
-        list_job_summaries(opts, :admin)
+        list_job_summaries(opts, if(runner?, do: :runner, else: :admin))
 
       :full ->
         GenAgentServer.Jobs.table(jobs(opts))
         |> :ets.tab2list()
+        |> Enum.filter(fn {_, job, priv} ->
+          job_labels_match?(job, priv, opts)
+        end)
         |> Enum.map(&elem(&1, 1))
         |> Enum.filter(&(is_nil(opts[:agent]) or &1["agent"] == opts[:agent]))
         |> Enum.filter(&(is_nil(opts[:status]) or &1["status"] == opts[:status]))
@@ -679,8 +700,54 @@ defmodule GenAgentServer do
     end
   end
 
+  defp job_labels_match?(job, priv, opts) do
+    filter = opts[:labels]
+
+    map_size(filter) == 0 or
+      (labels_visible?(priv, opts) and
+         GenAgentServer.Labels.matches?(job["labels"] || %{}, filter))
+  end
+
+  # Who sees and may match a job's labels: an admin always; the plain runner
+  # if the agent had runner_access when the job was submitted (it could read
+  # the agent's labels then); a scoped principal only on its own jobs, since
+  # a snapshot may predate its reach (a relabel, its session agent).
+  defp labels_visible?(priv, opts) do
+    case {opts[:scope], opts[:actor] == :runner} do
+      {%Scope{name: name}, _} -> priv[:principal] == name
+      {nil, true} -> priv[:runner_labels] == true
+      {nil, false} -> true
+    end
+  end
+
+  @doc """
+  Whether a caller may see job `job_id`'s labels: always for an admin; with
+  `actor: :runner`, only if the agent had `runner_access` when the job was
+  submitted; with a `:scope`, only on the principal's own jobs. False for an
+  unknown job.
+
+  `get_job/2` and `list_jobs/1` return jobs as stored, labels included; the
+  MCP adapter applies this rule to runner responses. A host that projects
+  jobs for runners itself can use it the same way.
+  """
+  def job_labels_visible?(job_id, opts \\ []) do
+    table = GenAgentServer.Jobs.table(jobs(opts))
+    spec = [{{job_id, :_, %{principal: :"$1", runner_labels: :"$2"}}, [], [{{:"$1", :"$2"}}]}]
+
+    case :ets.select(table, spec) do
+      [{principal, runner_labels}] ->
+        labels_visible?(%{principal: principal, runner_labels: runner_labels}, opts)
+
+      [] ->
+        false
+    end
+  end
+
   @doc false
+  # `:labels` must already be validated (the MCP adapter does it).
   def list_job_summaries(opts, role) when role in [:admin, :runner] do
+    opts = Keyword.put(opts, :labels, string_keys(opts[:labels] || %{}))
+
     case opts[:scope] do
       %Scope{} = scope ->
         GenAgentServer.Jobs.table(jobs(opts))
@@ -798,7 +865,8 @@ defmodule GenAgentServer do
 
   Omit `:cursor` to get an admin monitor snapshot and a cursor captured together.
   Pass that cursor back to get `"changes"` in transition order, each with only
-  `"id"` and `"status"`. Use the returned `"cursor"` to continue. When
+  `"id"`, `"status"` and the job's `"labels"`. The snapshot carries no labels:
+  after a resync, read a job to learn its labels. Use the returned `"cursor"` to continue. When
   `"has_more"` is true, more changes were available at the time of the read.
   An empty page returns the same cursor.
 
@@ -831,7 +899,7 @@ defmodule GenAgentServer do
   them. After that the caller receives one message per change, in transition
   order:
 
-      {:job_change, ref, %{"id" => id, "status" => status, "cursor" => cursor}}
+      {:job_change, ref, %{"id" => id, "status" => status, "labels" => labels, "cursor" => cursor}}
 
   `"cursor"` is the feed position after that change, usable with
   `job_changes/1` while it is within the last 256 transitions. Changes are the

@@ -9,8 +9,8 @@ defmodule GenAgentServer.JobChanges do
     %__MODULE__{epoch: Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)}
   end
 
-  def record(log, id, status) do
-    entries = :queue.in(%{"id" => id, "status" => status}, log.entries)
+  def record(log, id, status, labels) do
+    entries = :queue.in(%{"id" => id, "status" => status, "labels" => labels}, log.entries)
     entries = if log.position >= @retention, do: :queue.drop(entries), else: entries
     %{log | position: log.position + 1, entries: entries}
   end

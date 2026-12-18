@@ -12,6 +12,8 @@ defmodule GenAgentServer.Scope do
       label in `agent_labels` (a non-empty selector; labels never match a
       `run` agent), or is a throwaway `run` agent this principal started. Other runners' `run` agents are out of
       reach.
+    * **Job labels.** It sees, and can filter by, a job's labels only on the
+      jobs it created: a snapshot can predate its reach.
     * **Personas.** `run` may use only the personas in `personas`; with none
       listed, the principal cannot `run`. `persona_list` and `persona_get`
       show only those personas.
