@@ -269,6 +269,25 @@ defmodule GenAgentServer.JobStoreTest do
     assert Server.usage()["total"]["jobs"] == %{}
   end
 
+  test "jobs recovered as lost are the first changes of the run, read with from: :oldest", %{
+    opts: opts
+  } do
+    boot(opts)
+    {:ok, id} = Server.submit(@agent, "slow:15000")
+    wait_until(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(id)) end)
+    crash_jobs()
+
+    lost = %{"id" => id, "status" => "lost", "labels" => %{}}
+    # A fresh snapshot's cursor is already past them.
+    %{"cursor" => cursor} = Server.job_changes()
+    assert Server.job_changes(cursor: cursor)["changes"] == []
+
+    assert %{"changes" => [^lost], "complete" => true} = Server.job_changes(from: :oldest)
+
+    assert {:ok, _ref, %{"changes" => [^lost], "complete" => true}} =
+             Server.subscribe_job_changes(from: :oldest)
+  end
+
   def cancelled(_, _, %{ref: ref}, test), do: send(test, {:cancelled, ref})
 
   test "whole server crash restores each outcome and creator projections", %{

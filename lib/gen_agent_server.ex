@@ -975,9 +975,19 @@ defmodule GenAgentServer do
   `"resync_required" => true` and a fresh snapshot and cursor. Progress updates
   and removal of expired jobs do not produce changes.
 
+  Pass `from: :oldest` instead of a cursor to read from the oldest
+  transition the server still keeps in the current run: a page like any
+  other (`"changes"`, `"cursor"`, `"has_more"`) plus `"complete"`, true when
+  nothing has been dropped yet, so the page starts at the run's first
+  transition (including jobs recovered as `"lost"`). Continue with the
+  returned cursor. When `"complete"` is false, earlier transitions are gone:
+  reconcile with `get_job/2` on the jobs you track and `list_jobs/1`.
+
   Returns `{:error, :invalid_limit}` for invalid limits,
-  `{:error, :invalid_cursor}` for malformed or future cursors, and
-  `{:error, :invalid_role}` for roles other than the default `:admin`.
+  `{:error, :invalid_cursor}` for malformed or future cursors,
+  `{:error, :invalid_from}` for a `:from` other than `:oldest` or one given
+  with `:cursor`, and `{:error, :invalid_role}` for roles other than the
+  default `:admin`.
   """
   def job_changes(opts \\ []) do
     limit = Keyword.get(opts, :limit, 10)
@@ -989,8 +999,13 @@ defmodule GenAgentServer do
       not is_integer(limit) or limit not in 1..50 ->
         {:error, :invalid_limit}
 
+      Keyword.has_key?(opts, :from) and
+          (opts[:from] != :oldest or Keyword.has_key?(opts, :cursor)) ->
+        {:error, :invalid_from}
+
       true ->
-        GenServer.call(jobs(opts), {:job_changes, Keyword.fetch(opts, :cursor), limit}, @call)
+        start = if opts[:from] == :oldest, do: :oldest, else: Keyword.fetch(opts, :cursor)
+        GenServer.call(jobs(opts), {:job_changes, start, limit}, @call)
     end
   end
 
@@ -1022,10 +1037,18 @@ defmodule GenAgentServer do
   The server monitors the caller and drops the subscription when it exits.
   Messages queue in the caller's mailbox without limit; none are dropped.
 
+  With `from: :oldest`, the reply also carries `"changes"`, every transition
+  the server still keeps in the current run (at most 256), oldest first and
+  ending at `"cursor"`, and `"complete"`, true when they start at the run's
+  first transition. With the messages that follow, the caller holds one
+  unbroken chain from the earliest point still kept. Without `:from`, the
+  chain starts at the snapshot.
+
   `:limit` bounds the active jobs in the snapshot (1-50, default 10).
-  Returns `{:error, :invalid_limit}`, or `{:error, :invalid_role}` for roles
-  other than the default `:admin`. Exits with `{:noproc, _}` when the server
-  is not running, like other calls.
+  Returns `{:error, :invalid_limit}`, `{:error, :invalid_from}` for a
+  `:from` other than `:oldest`, or `{:error, :invalid_role}` for roles other
+  than the default `:admin`. Exits with `{:noproc, _}` when the server is
+  not running, like other calls.
   """
   def subscribe_job_changes(opts \\ []) do
     limit = Keyword.get(opts, :limit, 10)
@@ -1038,12 +1061,19 @@ defmodule GenAgentServer do
       not is_integer(limit) or limit not in 1..50 ->
         {:error, :invalid_limit}
 
+      Keyword.has_key?(opts, :from) and opts[:from] != :oldest ->
+        {:error, :invalid_from}
+
       pid = GenServer.whereis(name) ->
         # The alias makes messages stop as soon as the monitor is removed.
         ref = Process.monitor(pid, alias: :demonitor)
 
         try do
-          GenServer.call(pid, {:subscribe_changes, self(), ref, limit}, @call)
+          GenServer.call(
+            pid,
+            {:subscribe_changes, self(), ref, limit, Keyword.get(opts, :from, :now)},
+            @call
+          )
         catch
           :exit, reason ->
             # The call may still be handled after a timeout: drop the

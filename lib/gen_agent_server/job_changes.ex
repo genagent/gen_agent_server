@@ -17,8 +17,23 @@ defmodule GenAgentServer.JobChanges do
 
   def cursor(log), do: encode(log.epoch, log.position)
 
+  # The oldest retained transitions of this epoch, as a page with a cursor
+  # after them. `complete` says whether nothing has been dropped yet, so the
+  # page starts at the first transition of the run.
+  def oldest(log, limit) do
+    first = first_retained(log)
+    log |> changes(first, 0, limit) |> Map.put("complete", first == 0)
+  end
+
+  # Every retained transition, oldest first, with whether it reaches the start
+  # of the run. The cursor after them is `cursor/1`.
+  def retained(log), do: {:queue.to_list(log.entries), first_retained(log) == 0}
+
+  # The position of the oldest transition still kept.
+  defp first_retained(log), do: max(log.position - @retention, 0)
+
   def page(log, cursor, limit) do
-    oldest = max(log.position - @retention, 0)
+    oldest = first_retained(log)
 
     with {:ok, epoch, position} <- decode(cursor) do
       cond do

@@ -141,6 +141,161 @@ defmodule GenAgentServer.JobChangesTest do
     end
   end
 
+  describe "from: :oldest" do
+    test "reads the run from its first transition and continues with the cursor" do
+      ids =
+        for p <- ~w(a b) do
+          id = submit(p)
+          assert {:ok, _} = Server.await(id, 5_000, @opts)
+          id
+        end
+
+      assert %{"changes" => first, "cursor" => cursor, "has_more" => true, "complete" => true} =
+               Server.job_changes(@opts ++ [from: :oldest, limit: 4])
+
+      assert first == [
+               change(hd(ids), "queued"),
+               change(hd(ids), "running"),
+               change(hd(ids), "completed"),
+               change(List.last(ids), "queued")
+             ]
+
+      assert %{"changes" => rest, "has_more" => false} = page(cursor, 50)
+      assert length(rest) == 2
+    end
+
+    @tag max_concurrent: 0
+    test "after more than the retained transitions, starts at the oldest kept one" do
+      first = submit("first")
+      retained = for _ <- 1..256, do: submit("queued")
+
+      assert %{"changes" => changes, "cursor" => cursor, "complete" => false, "has_more" => true} =
+               Server.job_changes(@opts ++ [from: :oldest, limit: 3])
+
+      refute change(first, "queued") in changes
+      assert changes == Enum.map(Enum.take(retained, 3), &change(&1, "queued"))
+      # The cursor continues from the oldest kept position, not offset 0.
+      assert page(cursor, 3)["changes"] ==
+               Enum.map(Enum.slice(retained, 3, 3), &change(&1, "queued"))
+
+      assert {:ok, _, %{"changes" => kept, "complete" => false}} =
+               Server.subscribe_job_changes(@opts ++ [from: :oldest])
+
+      assert length(kept) == 256
+      assert hd(kept) == change(hd(retained), "queued")
+    end
+
+    @tag max_concurrent: 0
+    test "exactly the retained transitions still read as complete" do
+      ids = for _ <- 1..256, do: submit("queued")
+
+      assert %{"complete" => true, "changes" => [first | _]} =
+               Server.job_changes(@opts ++ [from: :oldest])
+
+      assert first == change(hd(ids), "queued")
+
+      assert {:ok, _, %{"changes" => kept, "complete" => true}} =
+               Server.subscribe_job_changes(@opts ++ [from: :oldest])
+
+      assert length(kept) == 256
+    end
+
+    test "an empty run reads as complete with nothing to read" do
+      %{"cursor" => cursor} = Server.job_changes(@opts)
+
+      assert Server.job_changes(@opts ++ [from: :oldest]) == %{
+               "changes" => [],
+               "cursor" => cursor,
+               "has_more" => false,
+               "complete" => true
+             }
+    end
+
+    test "is refused with a cursor or another value" do
+      %{"cursor" => cursor} = Server.job_changes(@opts)
+
+      assert {:error, :invalid_from} =
+               Server.job_changes(@opts ++ [from: :oldest, cursor: cursor])
+
+      assert {:error, :invalid_from} = Server.job_changes(@opts ++ [from: :start])
+      assert {:error, :invalid_from} = Server.job_changes(@opts ++ [from: "oldest"])
+      assert {:error, :invalid_role} = Server.job_changes(@opts ++ [from: :oldest, role: :runner])
+    end
+
+    test "over MCP, and refused for runners" do
+      previous = Server.MCP.instance()
+      Server.MCP.put_instance(__MODULE__)
+      on_exit(fn -> Server.MCP.put_instance(previous) end)
+      {:ok, admin} = Snodo.Client.direct(Server.MCP.runtime())
+
+      {:ok, runner} =
+        Snodo.Client.direct(Server.MCP.runtime(), auth: %{role: :runner, subject: "r"})
+
+      id = submit("x")
+      assert {:ok, _} = Server.await(id, 5_000, @opts)
+
+      assert {:ok,
+              %{
+                "isError" => false,
+                "structuredContent" => %{"changes" => changes, "complete" => true}
+              }} =
+               Snodo.Client.call_tool(admin, "job_changes", %{"from" => "oldest", "limit" => 50})
+
+      assert hd(changes) == change(id, "queued")
+
+      %{"cursor" => valid} = Server.job_changes(@opts)
+
+      assert {:ok, %{"isError" => true, "content" => [%{"text" => text}]}} =
+               Snodo.Client.call_tool(admin, "job_changes", %{
+                 "from" => "oldest",
+                 "cursor" => valid
+               })
+
+      assert text =~ "from must be"
+
+      assert {:ok, %{"isError" => true}} =
+               Snodo.Client.call_tool(runner, "job_changes", %{"from" => "oldest"})
+    end
+
+    test "subscribe hands over every retained change, then pushes the rest" do
+      done = submit("before")
+      assert {:ok, _} = Server.await(done, 5_000, @opts)
+
+      assert {:ok, ref, %{"changes" => retained, "cursor" => cursor, "complete" => true}} =
+               Server.subscribe_job_changes(@opts ++ [from: :oldest])
+
+      assert retained == [
+               change(done, "queued"),
+               change(done, "running"),
+               change(done, "completed")
+             ]
+
+      assert page(cursor) == %{"changes" => [], "cursor" => cursor, "has_more" => false}
+
+      later = submit("after")
+
+      assert_receive {:job_change, ^ref, %{"id" => ^later, "status" => "queued", "cursor" => c2}},
+                     2_000
+
+      # The first push is the next transition after the retained chain.
+      assert %{"changes" => [next | _]} = page(cursor)
+      assert next == change(later, "queued")
+
+      assert page(cursor, 1) == %{
+               "changes" => [next],
+               "cursor" => c2,
+               "has_more" => page(cursor, 1)["has_more"]
+             }
+
+      assert {:error, :invalid_from} = Server.subscribe_job_changes(@opts ++ [from: :start])
+      assert {:error, :invalid_from} = Server.subscribe_job_changes(@opts ++ [from: :now])
+
+      # The default start carries no retained changes.
+      assert {:ok, _, reply} = Server.subscribe_job_changes(@opts)
+      refute Map.has_key?(reply, "changes")
+    end
+  end
+
   test "MCP uses trusted roles for snapshots and pages" do
     previous = Server.MCP.instance()
     Server.MCP.put_instance(__MODULE__)

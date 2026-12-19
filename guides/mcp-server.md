@@ -385,6 +385,16 @@ events and expiry do not generate transitions. A job may already have
 expired when you try to fetch it. Runners can still use `monitor` for their
 own scope.
 
+To replay what the server still keeps, pass `from: :oldest` instead of a
+cursor (`bin/gas job_changes '{"from":"oldest","limit":50}'`). The page starts at the oldest
+transition retained in the current run and carries `"complete"`: true when
+nothing has been dropped yet, so it starts at the run's first transition
+(the jobs recovered as `lost` included). Continue with the returned cursor
+as usual. `from` cannot be combined with `cursor`. When `"complete"` is
+false, earlier transitions are gone: `job_get` the jobs you track and list
+retained jobs (`job_list`, compare `submitted_at` and `finished_at`) for
+the ones you never saw. Jobs that already expired cannot be recovered.
+
 An Elixir process in the same VM can subscribe instead of polling. The
 snapshot and cursor are taken together with the subscription, then each
 change arrives as a message with the feed cursor after it:
@@ -400,6 +410,12 @@ end
 
 :ok = GenAgentServer.unsubscribe_job_changes(ref)
 ```
+
+`subscribe_job_changes(from: :oldest)` also returns `"changes"`, every
+transition retained in the current run, oldest first and ending at
+`"cursor"`, and `"complete"` (as in `job_changes`). With the messages that follow, that is one
+unbroken chain from the earliest point still kept, which a subscriber that
+resubscribes after a restart can use to see the jobs lost at its start.
 
 `ref` is also the subscriber's monitor of the scheduler, so a server stop
 or restart ends the subscription with a `:DOWN` under the same ref; subscribe
