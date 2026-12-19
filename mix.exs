@@ -1,7 +1,7 @@
 defmodule GenAgentServer.MixProject do
   use Mix.Project
 
-  @version "0.7.0"
+  @version "0.7.1"
   @source_url "https://github.com/genagent/gen_agent_server"
 
   def project do

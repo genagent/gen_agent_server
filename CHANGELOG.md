@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.7.1](https://github.com/genagent/gen_agent_server/compare/v0.7.0...v0.7.1) (2026-12-19)
+
+
+### Features
+
+* **jobs:** replay job_changes from the oldest retained transition ([#219](https://github.com/genagent/gen_agent_server/issues/219)) ([9bd6bc0](https://github.com/genagent/gen_agent_server/commit/9bd6bc0037026b105045d6ed8255d93403119d3b)), refs [#217](https://github.com/genagent/gen_agent_server/issues/217)
+* **runner:** public RunnerView reads and projection, actor: :runner on get_job and await ([#212](https://github.com/genagent/gen_agent_server/issues/212)) ([5c205ec](https://github.com/genagent/gen_agent_server/commit/5c205eca7fd91e2d3e7d3c7c8abfffba0e32bef5))
+
+
+### Bug Fixes
+
+* **jobs:** decide acceptance in the job store writer and bound cancel by its deadline ([#216](https://github.com/genagent/gen_agent_server/issues/216)) ([acce041](https://github.com/genagent/gen_agent_server/commit/acce041ee0604061cbc7097f39948ac204c769a8)), refs [#209](https://github.com/genagent/gen_agent_server/issues/209)
+
 ## [0.7.0](https://github.com/genagent/gen_agent_server/compare/v0.6.0...v0.7.0) (2026-12-18)
 
 
