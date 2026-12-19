@@ -1082,7 +1082,9 @@ defmodule GenAgentServer do
         role -> {:cancel, job_id, role}
       end
 
-    GenServer.call(jobs(opts), msg, @call)
+    # Sent with its time: Jobs answers by the job store deadline measured from
+    # here, inside this call's timeout.
+    GenServer.call(jobs(opts), {:cancel_at, msg, System.monotonic_time(:millisecond)}, @call)
   end
 
   @doc """

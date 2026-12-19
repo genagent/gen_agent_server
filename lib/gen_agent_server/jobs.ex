@@ -44,7 +44,9 @@ defmodule GenAgentServer.Jobs do
   @impl true
   def init(opts) do
     name = Keyword.fetch!(opts, :name)
-    table = :ets.new(table(name), [:named_table, :set, :protected, read_concurrency: true])
+    # Public so the job store writer can put an accepted job's row in before
+    # it answers the caller (#209). Only Jobs and that writer write to it.
+    table = :ets.new(table(name), [:named_table, :set, :public, read_concurrency: true])
     Process.send_after(self(), :sweep, @sweep_ms)
     manager = Keyword.fetch!(opts, :manager)
 
@@ -53,6 +55,9 @@ defmodule GenAgentServer.Jobs do
       vm_stopping?:
         Keyword.get(opts, :vm_stopping?, fn -> match?({:stopping, _}, :init.get_status()) end),
       table: table,
+      # This incarnation's table by id: the writer's insert into it fails once
+      # this process is gone, even if a successor made a table of the same name.
+      table_id: :ets.whereis(table),
       manager: manager,
       usage: Keyword.fetch!(opts, :usage),
       # The task process, told about finished jobs when tasks are enabled.
@@ -84,8 +89,9 @@ defmodule GenAgentServer.Jobs do
       # Our monitor ref => {pid, subscription ref} for job change subscribers.
       subscribers: %{},
       waiters: %{},
-      # Submits whose acceptance write is out: id => %{from, job, priv,
-      # lineage, timer}. Not in the table until the write is acknowledged.
+      # Submits whose acceptance the writer is deciding: id => %{job, priv,
+      # lineage}. The writer or the deadline answers the caller; we hear which
+      # and only then queue the job (or release its delegation slot).
       accepting: %{},
       # Settled jobs whose outcome write is out: id => {deadline timer, job,
       # priv, agent held busy?}. The table keeps the job as it was, and
@@ -277,11 +283,11 @@ defmodule GenAgentServer.Jobs do
         }
 
         # Acceptance is an acknowledged write: a job the caller is told about
-        # is on disk first. The write is handed to the writer and this process
-        # moves on; the reply comes with the acknowledgement, or a refusal at
-        # the caller's deadline. Dispatch can fail immediately during
-        # shutdown, when we deliberately skip saving the failure, so the
-        # acceptance write always comes first.
+        # is on disk first. The writer decides it and answers the caller
+        # itself, or a deadline process refuses it at the caller's deadline,
+        # so the answer never waits on this process's mailbox (#209). Dispatch
+        # can fail immediately during shutdown, when we deliberately skip
+        # saving the failure, so the acceptance write always comes first.
         now = System.monotonic_time(:millisecond)
         wait = (meta[:sent_at] || now) + s.store_timeout - now
 
@@ -297,9 +303,20 @@ defmodule GenAgentServer.Jobs do
             # The delegation slot is reserved now, so concurrent submits
             # cannot overrun the limit; released if the write is refused.
             s = count_child(s, lineage)
-            Writer.put_ack(s.writer, job, priv, self(), {:accept, id})
-            timer = Process.send_after(self(), {:accept_deadline, id}, wait)
-            entry = %{from: from, job: job, priv: priv, lineage: lineage, timer: timer}
+            arbiter = Writer.start_arbiter(s.writer, id, from, self(), wait)
+
+            Writer.accept(s.writer, %{
+              id: id,
+              job: job,
+              priv: priv,
+              from: from,
+              row: {id, job, priv},
+              table: s.table_id,
+              jobs: self(),
+              arbiter: arbiter
+            })
+
+            entry = %{job: job, priv: priv, lineage: lineage}
             {:noreply, %{s | accepting: Map.put(s.accepting, id, entry)}}
         end
     end
@@ -364,6 +381,16 @@ defmodule GenAgentServer.Jobs do
         {:noreply,
          %{s | waiters: Map.update(s.waiters, id, [{from, timer}], &[{from, timer} | &1])}}
     end
+  end
+
+  # A cancel from the facade, with when it was sent (#209). A cancel can wait
+  # on the agent (cancel_request, interrupt_request) and then on the outcome
+  # write; at the caller's deadline it hears the job as it stands instead, so
+  # it gets a reply inside the facade's call timeout.
+  def handle_call({:cancel_at, msg, sent_at}, from, s) when elem(msg, 0) == :cancel do
+    wait = max(sent_at + s.store_timeout - System.monotonic_time(:millisecond), 0)
+    Process.send_after(self(), {:cancel_deadline, elem(msg, 1), from}, wait)
+    handle_call(msg, from, s)
   end
 
   # A runner may cancel only jobs of agents it can reach, decided here against
@@ -544,33 +571,51 @@ defmodule GenAgentServer.Jobs do
     end
   end
 
-  def handle_info({:job_store_ack, {:accept, id}, result}, s) do
+  # A cancel still waiting at its deadline hears the job as it stands: an
+  # interrupt in progress reads "cancelling". Already answered: nothing to do.
+  def handle_info({:cancel_deadline, id, from}, s) do
+    waiting = Map.get(s.cancelling, id, [])
+
+    if from in waiting do
+      reply =
+        case lookup(s, id) do
+          nil -> {:error, {:unknown_job, id}}
+          %{"status" => st} = job when st in @terminal -> {:ok, job}
+          job -> {:ok, %{job | "status" => "cancelling"}}
+        end
+
+      GenServer.reply(from, reply)
+
+      cancelling =
+        case List.delete(waiting, from) do
+          [] -> Map.delete(s.cancelling, id)
+          rest -> Map.put(s.cancelling, id, rest)
+        end
+
+      {:noreply, %{s | cancelling: cancelling}}
+    else
+      {:noreply, s}
+    end
+  end
+
+  # The writer accepted the job and answered its caller (#209); its row is
+  # already in the table. Queue it.
+  def handle_info({:accepted, id}, s) do
     case Map.pop(s.accepting, id) do
-      # Refused at its deadline: the forget queued then deletes the record.
       {nil, _} ->
         {:noreply, s}
 
       {entry, accepting} ->
-        Process.cancel_timer(entry.timer)
-        s = %{s | accepting: accepting}
-
-        case result do
-          :ok ->
-            # Into the table first: the caller reads it without asking us.
-            s = accept(s, id, entry.job, entry.priv)
-            GenServer.reply(entry.from, {:ok, id})
-            {:noreply, s}
-
-          :error ->
-            {:noreply, refuse(s, id, entry)}
-        end
+        {:noreply, accept(%{s | accepting: accepting}, id, entry.job, entry.priv)}
     end
   end
 
-  def handle_info({:accept_deadline, id}, s) do
+  # The caller heard job_store_unavailable and the record is deleted: release
+  # the delegation slot.
+  def handle_info({:accept_refused, id}, s) do
     case Map.pop(s.accepting, id) do
       {nil, _} -> {:noreply, s}
-      {entry, accepting} -> {:noreply, refuse(%{s | accepting: accepting}, id, entry)}
+      {entry, accepting} -> {:noreply, uncount_child(%{s | accepting: accepting}, entry.lineage)}
     end
   end
 
@@ -693,14 +738,6 @@ defmodule GenAgentServer.Jobs do
 
   def handle_info(_msg, s), do: {:noreply, s}
 
-  # A crash with acceptance writes out (not a kill) deletes them behind the
-  # writes, so they do not come back as lost: their callers got exits.
-  @impl true
-  def terminate(_reason, s) do
-    if s.writer, do: Enum.each(Map.keys(s.accepting), &Writer.forget(s.writer, &1))
-    :ok
-  end
-
   # ----------------------------------------------------------------- helpers
   defp change_snapshot(s, limit) do
     %{
@@ -809,21 +846,13 @@ defmodule GenAgentServer.Jobs do
     end
   end
 
-  # An acknowledged acceptance: the job enters the table and the queue.
+  # An acknowledged acceptance: the job enters the table (the writer may
+  # have put it there already) and the queue.
   defp accept(s, id, job, priv) do
     :ets.insert(s.table, {id, job, priv})
     emit(:submitted, job, %{system_time: System.system_time()})
     s = record_change(s, id, "queued")
     dispatch_pending(%{s | pending: s.pending ++ [id]})
-  end
-
-  # A refused acceptance: the caller hears job_store_unavailable, the
-  # delegation slot is released, and the record is deleted behind its write
-  # (which may still land), so the job never runs or comes back as lost.
-  defp refuse(s, id, entry) do
-    Writer.forget(s.writer, id)
-    GenServer.reply(entry.from, {:error, :job_store_unavailable})
-    uncount_child(s, entry.lineage)
   end
 
   # Terminal bookkeeping shared by dispatched and never-dispatched jobs.
