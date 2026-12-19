@@ -377,6 +377,16 @@ running as `lost` before the first snapshot, so the resync's cursor is
 already past those changes. After a resync, `job_get` the jobs you were
 tracking to learn their outcome.
 
+To replay what the server still keeps, pass `from: :oldest` (over MCP
+`{"from": "oldest"}`) instead of a cursor. The page starts at the oldest
+transition retained in the current run and carries `"complete"`: true when
+nothing has been dropped yet, so it starts at the run's first transition
+(the jobs recovered as `lost` included). Continue with the returned cursor
+as usual. `from` cannot be combined with `cursor`. When `"complete"` is
+false, earlier transitions are gone: `job_get` the jobs you track and list
+retained jobs (`job_list`, compare `submitted_at` and `finished_at`) for
+the ones you never saw. Jobs that already expired cannot be recovered.
+
 The scheduler keeps 256 transitions in memory. If it restarts or the reader
 falls behind, `resync_required: true` comes with a fresh snapshot and cursor
 in place of a page. Rebuild from that snapshot and check
@@ -400,6 +410,12 @@ end
 
 :ok = GenAgentServer.unsubscribe_job_changes(ref)
 ```
+
+`subscribe_job_changes(from: :oldest)` also returns `"changes"`, every
+transition retained in the current run, oldest first and ending at
+`"cursor"`, and `"complete"`. With the messages that follow, that is one
+unbroken chain from the earliest point still kept, which a subscriber that
+resubscribes after a restart can use to see the jobs lost at its start.
 
 `ref` is also the subscriber's monitor of the scheduler, so a server stop
 or restart ends the subscription with a `:DOWN` under the same ref; subscribe

@@ -661,6 +661,12 @@ if Code.ensure_loaded?(Snodo.Server) do
           "The cursor from the last response (<epoch>:<position>); omit for a snapshot. Safe to store; valid only for this server."
       )
 
+      argument("from", :string,
+        enum: ["oldest"],
+        description:
+          "\"oldest\": read from the oldest change still kept in this run instead of a cursor; the reply's complete flag says whether that is the run's start."
+      )
+
       argument("limit", :integer, minimum: 1, maximum: 50)
 
       @impl true
@@ -671,6 +677,13 @@ if Code.ensure_loaded?(Snodo.Server) do
                 {:ok, value} <- [Map.fetch(args, Atom.to_string(key))],
                 do: {key, value}
 
+          opts =
+            case Map.fetch(args, "from") do
+              {:ok, "oldest"} -> [{:from, :oldest} | opts]
+              {:ok, other} -> [{:from, other} | opts]
+              :error -> opts
+            end
+
           opts = opts ++ GenAgentServer.MCP.Helpers.read_opts(ctx)
 
           case GenAgentServer.job_changes(opts) do
@@ -679,6 +692,10 @@ if Code.ensure_loaded?(Snodo.Server) do
 
             {:error, :invalid_cursor} ->
               {:ok, Snodo.Result.error("invalid job changes cursor")}
+
+            {:error, :invalid_from} ->
+              {:ok,
+               Snodo.Result.error("from must be \"oldest\", and cannot be given with cursor")}
 
             result ->
               {:ok, result}

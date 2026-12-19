@@ -346,6 +346,7 @@ defmodule GenAgentServer.Jobs do
     result =
       case cursor do
         :error -> change_snapshot(s, limit)
+        :oldest -> JobChanges.oldest(s.changes, limit)
         {:ok, cursor} -> JobChanges.page(s.changes, cursor, limit)
       end
 
@@ -361,10 +362,27 @@ defmodule GenAgentServer.Jobs do
   # `ref` is the subscriber's own monitor of this process, created with an
   # alias: changes are sent to the alias, so they stop the moment the
   # subscriber demonitors, and a restart and the changes share one ref.
-  def handle_call({:subscribe_changes, pid, ref, limit}, _from, s) do
+  def handle_call({:subscribe_changes, pid, ref, limit}, from, s),
+    do: handle_call({:subscribe_changes, pid, ref, limit, :now}, from, s)
+
+  # With `:oldest`, every retained transition comes with the snapshot, so the
+  # caller holds one unbroken chain from the earliest point still kept.
+  def handle_call({:subscribe_changes, pid, ref, limit, start}, _from, s) do
     mon = Process.monitor(pid)
     s = %{s | subscribers: Map.put(s.subscribers, mon, {pid, ref})}
-    {:reply, {:ok, ref, change_snapshot(s, limit)}, s}
+    reply = change_snapshot(s, limit)
+
+    reply =
+      case start do
+        :now ->
+          reply
+
+        :oldest ->
+          {changes, complete} = JobChanges.retained(s.changes)
+          Map.merge(reply, %{"changes" => changes, "complete" => complete})
+      end
+
+    {:reply, {:ok, ref, reply}, s}
   end
 
   def handle_call({:unsubscribe_changes, pid, ref}, _from, s),
