@@ -655,7 +655,8 @@ if Code.ensure_loaded?(Snodo.Server) do
     end
 
     tool "job_changes",
-      description: "Admin only. Take a job snapshot or page through recent lifecycle changes." do
+      description:
+        "Admin only. Take a job snapshot, page through recent lifecycle changes, or replay from the oldest retained change." do
       argument("cursor", :string,
         description:
           "The cursor from the last response (<epoch>:<position>); omit for a snapshot. Safe to store; valid only for this server."

@@ -1041,13 +1041,14 @@ defmodule GenAgentServer do
   the server still keeps in the current run (at most 256), oldest first and
   ending at `"cursor"`, and `"complete"`, true when they start at the run's
   first transition. With the messages that follow, the caller holds one
-  unbroken chain from the earliest point still kept. The default,
-  `from: :now`, starts at the snapshot.
+  unbroken chain from the earliest point still kept. Without `:from`, the
+  chain starts at the snapshot.
 
   `:limit` bounds the active jobs in the snapshot (1-50, default 10).
-  Returns `{:error, :invalid_limit}`, `{:error, :invalid_from}`, or
-  `{:error, :invalid_role}` for roles other than the default `:admin`. Exits with `{:noproc, _}` when the server
-  is not running, like other calls.
+  Returns `{:error, :invalid_limit}`, `{:error, :invalid_from}` for a
+  `:from` other than `:oldest`, or `{:error, :invalid_role}` for roles other
+  than the default `:admin`. Exits with `{:noproc, _}` when the server is
+  not running, like other calls.
   """
   def subscribe_job_changes(opts \\ []) do
     limit = Keyword.get(opts, :limit, 10)
@@ -1060,7 +1061,7 @@ defmodule GenAgentServer do
       not is_integer(limit) or limit not in 1..50 ->
         {:error, :invalid_limit}
 
-      Keyword.get(opts, :from, :now) not in [:now, :oldest] ->
+      Keyword.has_key?(opts, :from) and opts[:from] != :oldest ->
         {:error, :invalid_from}
 
       pid = GenServer.whereis(name) ->
