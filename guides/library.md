@@ -318,12 +318,14 @@ that write fails or the store does not answer within `:job_store_timeout_ms`
 (10 s by default, at most 12 s, measured from each caller's request), the
 job is refused with `job_store_unavailable` and never runs (a `run` disposes
 of its agent, and a refused record that lands late is deleted before the
-writer does anything else). The job store's writer decides each acceptance
-and answers the caller itself, or a deadline process of its own refuses it,
-so the answer never waits on the scheduler: however far behind the
-scheduler is, a submit is never accepted after its caller's deadline. The
-accepted job is readable as soon as `submit` returns; the scheduler queues
-it when it catches up. A settled outcome is written and synced before anyone hears of it:
+writer does anything else). Once the scheduler takes the submit, the job
+store's writer decides the acceptance and answers the caller itself, or a
+deadline process of its own refuses it, so the answer no longer waits on
+the scheduler and a submit is never accepted after its caller's deadline.
+The accepted job is readable as soon as `submit` returns; the scheduler
+queues it when it catches up. The delete of a refused record is a plain
+write, not synced: after an OS crash, or if that delete fails, the record
+can come back as `lost`. A settled outcome is written and synced before anyone hears of it:
 waiters (`await`, `job_wait`), cancellers, the change feed, and readers of
 the job, who see it as it was until then. If that write fails the outcome is
 still delivered, and the failure shows in the admin monitor's `job_store`
@@ -336,10 +338,12 @@ settled job frees its global and backend slots at once, but its agent takes
 the next job only once the outcome is announced. If the scheduler stops
 (crashed or killed) with acceptance writes out, the writer refuses those
 jobs and deletes their records, so they do not come back as `lost`: their
-callers saw an exit. A `cancel` answers by the same deadline, measured from
-its request: if the agent has not answered the interrupt, or the outcome
-write is still out, the caller gets the job as it stands, with status
-`"cancelling"` while it is still running. The running record and
+callers saw an exit. Narrow exceptions: the scheduler dying in the instant
+between the writer's accept and its reply, a writer killed or not drained
+within its shutdown, and a failed delete. A `cancel` answers by the same
+deadline, measured from its request: if the agent has not answered the
+interrupt, or the outcome write is still out, the caller gets the job as it
+stands, with status `"cancelling"` while an interrupt is out to the agent. The running record and
 deletions stay queued writes. With the file store this costs about one
 fsync per write: on a local SSD under macOS, a `submit` went from about
 0.1 ms to 1.1 ms and an `ask` from about 0.05 ms to 1.4 to 2 ms (fake

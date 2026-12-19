@@ -54,9 +54,8 @@ defmodule GenAgentServer.JobStore.Writer do
   @doc false
   # The deadline side of an acceptance: a process of its own, so neither a
   # busy Jobs nor a stalled store delays the caller's refusal.
-  def start_arbiter(name, id, from, jobs, wait) do
-    claims = claims(name)
-
+  # `claims` is the claims table by id, taken when Jobs started.
+  def start_arbiter(claims, id, from, jobs, wait) do
     spawn(fn ->
       receive do
         :done -> forget_claim(claims, id)

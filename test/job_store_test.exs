@@ -577,6 +577,8 @@ defmodule GenAgentServer.JobStoreTest do
 
   defp stall, do: :persistent_term.put({Stalling, :stalled}, self())
 
+  defp writer_name, do: Module.concat(Server, JobStore.Writer)
+
   # Release the store without asking Jobs anything (it may be suspended).
   defp release(writer) do
     :persistent_term.erase({Stalling, :stalled})
@@ -738,6 +740,8 @@ defmodule GenAgentServer.JobStoreTest do
     # Reloaded from the store, it does not come back as lost.
     crash_jobs()
     assert Server.list_jobs() == []
+    assert :ets.info(GenAgentServer.JobStore.Writer.claims(writer_name()), :size) == 0
+    assert :sys.get_state(Server.Jobs).accepting == %{}
   end
 
   test "a Jobs kill during an acceptance write leaves no lost job", %{opts: opts, path: path} do
@@ -760,6 +764,54 @@ defmodule GenAgentServer.JobStoreTest do
     assert Server.list_jobs() == []
     crash_jobs()
     assert Server.list_jobs() == []
+  end
+
+  test "a cancel that reaches Jobs before it hears the writer accepted holds", %{
+    opts: opts,
+    path: path
+  } do
+    stalled(opts, path, 5000)
+    stall()
+    submitter = Task.async(fn -> Server.submit(@agent, "slow:200") end)
+    assert_receive {:saving, writer}, 2000
+    [id] = Map.keys(:sys.get_state(Server.Jobs).accepting)
+    jobs = Process.whereis(Server.Jobs)
+    :sys.suspend(jobs)
+    # The cancel is ahead of the writer's {:accepted} in Jobs' mailbox.
+    canceller = Task.async(fn -> Server.cancel(id) end)
+    wait_until(fn -> Process.info(jobs, :message_queue_len) |> elem(1) >= 1 end)
+    release(writer)
+    assert {:ok, ^id} = Task.await(submitter, 2000)
+    :sys.resume(jobs)
+
+    # Jobs queues the job first (and may dispatch it), then cancels it.
+    assert {:ok, %{"status" => st}} = Task.await(canceller)
+    assert st in ["cancelled", "cancelling", "interrupted"]
+    assert {:ok, %{"status" => final}} = Server.await(id, 2000)
+    assert final in ["cancelled", "interrupted"]
+    # The late {:accepted} does not bring it back.
+    Process.sleep(400)
+    assert {:ok, %{"status" => ^final}} = Server.get_job(id)
+    assert Process.whereis(Server.Jobs) == jobs
+    assert :sys.get_state(jobs).accepting == %{}
+    assert :ets.info(GenAgentServer.JobStore.Writer.claims(writer_name()), :size) == 0
+  end
+
+  test "a cancel waiting on an outcome write answers by its deadline with the job as it stands",
+       %{opts: opts, path: path} do
+    stalled(opts, path, 300)
+    {:ok, id} = Server.submit(@agent, "slow:200")
+    wait_until(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(id)) end)
+    stall()
+    assert_receive {:saving, writer}, 2000
+
+    capture_log(fn ->
+      assert {:ok, %{"status" => st}} = Server.cancel(id)
+      assert st in ["running", "completed"]
+      release(writer)
+    end)
+
+    assert {:ok, %{"status" => "completed"}} = Server.await(id, 3000)
   end
 
   test "a cancel answers by its deadline while the agent does not respond", %{

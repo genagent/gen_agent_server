@@ -58,6 +58,9 @@ defmodule GenAgentServer.Jobs do
       # This incarnation's table by id: the writer's insert into it fails once
       # this process is gone, even if a successor made a table of the same name.
       table_id: :ets.whereis(table),
+      # The writer's claims table by id, for the same reason: an arbiter
+      # started for an earlier writer must not claim in its successor's.
+      claims_id: claims_id(Keyword.fetch!(opts, :writer)),
       manager: manager,
       usage: Keyword.fetch!(opts, :usage),
       # The task process, told about finished jobs when tasks are enabled.
@@ -303,7 +306,7 @@ defmodule GenAgentServer.Jobs do
             # The delegation slot is reserved now, so concurrent submits
             # cannot overrun the limit; released if the write is refused.
             s = count_child(s, lineage)
-            arbiter = Writer.start_arbiter(s.writer, id, from, self(), wait)
+            arbiter = Writer.start_arbiter(s.claims_id, id, from, self(), wait)
 
             Writer.accept(s.writer, %{
               id: id,
@@ -391,6 +394,21 @@ defmodule GenAgentServer.Jobs do
     wait = max(sent_at + s.store_timeout - System.monotonic_time(:millisecond), 0)
     Process.send_after(self(), {:cancel_deadline, elem(msg, 1), from}, wait)
     handle_call(msg, from, s)
+  end
+
+  # A job the writer has accepted (its row is in the table) but whose
+  # `{:accepted}` we have not handled yet is queued before a cancel acts on
+  # it, so the cancel cannot be undone by the late `{:accepted}`. A job still
+  # being decided is not known to anyone yet.
+  def handle_call(msg, from, s)
+      when is_tuple(msg) and tuple_size(msg) in 2..3 and elem(msg, 0) == :cancel and
+             is_map_key(s.accepting, elem(msg, 1)) do
+    id = elem(msg, 1)
+    s = promote(s, id)
+
+    if is_map_key(s.accepting, id),
+      do: {:reply, {:error, {:unknown_job, id}}, s},
+      else: handle_call(msg, from, s)
   end
 
   # A runner may cancel only jobs of agents it can reach, decided here against
@@ -577,11 +595,18 @@ defmodule GenAgentServer.Jobs do
     waiting = Map.get(s.cancelling, id, [])
 
     if from in waiting do
+      # "cancelling" only while an interrupt is out to the agent; a job whose
+      # outcome write is out reads as it stands until that outcome is announced.
       reply =
-        case lookup(s, id) do
-          nil -> {:error, {:unknown_job, id}}
-          %{"status" => st} = job when st in @terminal -> {:ok, job}
-          job -> {:ok, %{job | "status" => "cancelling"}}
+        case :ets.lookup(s.table, id) do
+          [] ->
+            {:error, {:unknown_job, id}}
+
+          [{_, %{"status" => st} = job, priv}] ->
+            interrupting? =
+              st not in @terminal and not is_nil(priv.ref) and not is_map_key(s.settling, id)
+
+            if interrupting?, do: {:ok, %{job | "status" => "cancelling"}}, else: {:ok, job}
         end
 
       GenServer.reply(from, reply)
@@ -600,15 +625,7 @@ defmodule GenAgentServer.Jobs do
 
   # The writer accepted the job and answered its caller (#209); its row is
   # already in the table. Queue it.
-  def handle_info({:accepted, id}, s) do
-    case Map.pop(s.accepting, id) do
-      {nil, _} ->
-        {:noreply, s}
-
-      {entry, accepting} ->
-        {:noreply, accept(%{s | accepting: accepting}, id, entry.job, entry.priv)}
-    end
-  end
+  def handle_info({:accepted, id}, s), do: {:noreply, promote(s, id)}
 
   # The caller heard job_store_unavailable and the record is deleted: release
   # the delegation slot.
@@ -843,6 +860,25 @@ defmodule GenAgentServer.Jobs do
     case Map.pop(s.refs, ref) do
       {nil, _} -> s
       {id, refs} -> %{s | refs: refs} |> complete(id, status, result, error) |> dispatch_pending()
+    end
+  end
+
+  defp claims_id(nil), do: nil
+  defp claims_id(writer), do: :ets.whereis(Writer.claims(writer))
+
+  # Queue a job the writer accepted, once: its row is in the table. A row
+  # something here already settled (it was read and acted on before we
+  # heard) stays as it is and is not queued again.
+  defp promote(s, id) do
+    with %{} = entry <- s.accepting[id],
+         [{_, job, _}] <- :ets.lookup(s.table, id) do
+      s = %{s | accepting: Map.delete(s.accepting, id)}
+
+      if job["status"] in @terminal,
+        do: s,
+        else: accept(s, id, entry.job, entry.priv)
+    else
+      _ -> s
     end
   end
 
