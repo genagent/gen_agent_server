@@ -138,7 +138,8 @@ defmodule GenAgentServer.JobStoreTest do
     target = GenServer.call(Server.Manager, {:job_target, @agent})
     send(Server.Jobs, {:agent_target, @agent, %{target | pid: nil, seq: target.seq + 1}})
     assert {:ok, id} = Server.submit(@agent, "never sent")
-    assert {:ok, %{"status" => "failed", "started_at" => nil}} = Server.get_job(id)
+    # The writer answers the submit; the failed dispatch follows in Jobs.
+    assert {:ok, %{"status" => "failed", "started_at" => nil}} = Server.await(id, 1_000)
     crash_jobs()
     assert {:ok, %{"status" => "lost", "started_at" => nil}} = Server.get_job(id)
   end
@@ -576,6 +577,14 @@ defmodule GenAgentServer.JobStoreTest do
 
   defp stall, do: :persistent_term.put({Stalling, :stalled}, self())
 
+  defp writer_name, do: Module.concat(Server, JobStore.Writer)
+
+  # Release the store without asking Jobs anything (it may be suspended).
+  defp release(writer) do
+    :persistent_term.erase({Stalling, :stalled})
+    send(writer, :go)
+  end
+
   defp unstall(writer) do
     :persistent_term.erase({Stalling, :stalled})
     send(writer, :go)
@@ -677,6 +686,155 @@ defmodule GenAgentServer.JobStoreTest do
     end)
 
     assert Server.list_jobs() == []
+  end
+
+  # #209: acceptance is decided outside Jobs, so its mailbox cannot delay or
+  # overturn the caller's answer.
+  test "a write that lands in time answers the caller while Jobs is suspended", %{
+    opts: opts,
+    path: path
+  } do
+    stalled(opts, path, 5000)
+    stall()
+    task = Task.async(fn -> Server.submit(@agent, "hi") end)
+    assert_receive {:saving, writer}, 2000
+    :sys.suspend(Server.Jobs)
+
+    id =
+      try do
+        release(writer)
+        assert {:ok, id} = Task.await(task, 2000)
+        # The row is readable before Jobs has caught up.
+        assert {:ok, %{"status" => "queued"}} = Server.get_job(id)
+        id
+      after
+        :sys.resume(Server.Jobs)
+      end
+
+    assert {:ok, %{"status" => "completed"}} = Server.await(id, 3000)
+  end
+
+  test "the deadline refuses while Jobs is suspended, and the late record is deleted", %{
+    opts: opts,
+    path: path
+  } do
+    stalled(opts, path, 300)
+    stall()
+    sent = System.monotonic_time(:millisecond)
+    task = Task.async(fn -> Server.submit(@agent, "late") end)
+    assert_receive {:saving, writer}, 2000
+    :sys.suspend(Server.Jobs)
+
+    capture_log(fn ->
+      try do
+        assert Task.await(task, 2000) == {:error, :job_store_unavailable}
+        assert System.monotonic_time(:millisecond) - sent < 900
+        # The write lands after the refusal; the writer deletes it at once.
+        release(writer)
+      after
+        :sys.resume(Server.Jobs)
+      end
+    end)
+
+    assert Server.list_jobs() == []
+    # Reloaded from the store, it does not come back as lost.
+    crash_jobs()
+    assert Server.list_jobs() == []
+    assert :ets.info(GenAgentServer.JobStore.Writer.claims(writer_name()), :size) == 0
+    assert :sys.get_state(Server.Jobs).accepting == %{}
+  end
+
+  test "a Jobs kill during an acceptance write leaves no lost job", %{opts: opts, path: path} do
+    stalled(opts, path, 5000)
+    stall()
+    caller = Task.async(fn -> catch_exit(Server.submit(@agent, "orphan")) end)
+    assert_receive {:saving, writer}, 2000
+
+    capture_log(fn ->
+      old = Process.whereis(Server.Jobs)
+      mon = Process.monitor(old)
+      Process.exit(old, :kill)
+      assert_receive {:DOWN, ^mon, _, _, _}, 2000
+      # The caller saw an exit; the write then lands for a Jobs that is gone.
+      assert {:killed, _} = Task.await(caller)
+      unstall(writer)
+      await_replacement(old, 1000)
+    end)
+
+    assert Server.list_jobs() == []
+    crash_jobs()
+    assert Server.list_jobs() == []
+  end
+
+  test "a cancel that reaches Jobs before it hears the writer accepted holds", %{
+    opts: opts,
+    path: path
+  } do
+    stalled(opts, path, 5000)
+    stall()
+    submitter = Task.async(fn -> Server.submit(@agent, "slow:200") end)
+    assert_receive {:saving, writer}, 2000
+    [id] = Map.keys(:sys.get_state(Server.Jobs).accepting)
+    jobs = Process.whereis(Server.Jobs)
+    :sys.suspend(jobs)
+    # The cancel is ahead of the writer's {:accepted} in Jobs' mailbox.
+    canceller = Task.async(fn -> Server.cancel(id) end)
+    wait_until(fn -> Process.info(jobs, :message_queue_len) |> elem(1) >= 1 end)
+    release(writer)
+    assert {:ok, ^id} = Task.await(submitter, 2000)
+    :sys.resume(jobs)
+
+    # Jobs queues the job first (and may dispatch it), then cancels it.
+    assert {:ok, %{"status" => st}} = Task.await(canceller)
+    assert st in ["cancelled", "cancelling", "interrupted"]
+    assert {:ok, %{"status" => final}} = Server.await(id, 2000)
+    assert final in ["cancelled", "interrupted"]
+    # The late {:accepted} does not bring it back.
+    Process.sleep(400)
+    assert {:ok, %{"status" => ^final}} = Server.get_job(id)
+    assert Process.whereis(Server.Jobs) == jobs
+    assert :sys.get_state(jobs).accepting == %{}
+    assert :ets.info(GenAgentServer.JobStore.Writer.claims(writer_name()), :size) == 0
+  end
+
+  test "a cancel waiting on an outcome write answers by its deadline with the job as it stands",
+       %{opts: opts, path: path} do
+    stalled(opts, path, 300)
+    {:ok, id} = Server.submit(@agent, "slow:200")
+    wait_until(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(id)) end)
+    stall()
+    assert_receive {:saving, writer}, 2000
+
+    capture_log(fn ->
+      assert {:ok, %{"status" => st}} = Server.cancel(id)
+      assert st in ["running", "completed"]
+      release(writer)
+    end)
+
+    assert {:ok, %{"status" => "completed"}} = Server.await(id, 3000)
+  end
+
+  test "a cancel answers by its deadline while the agent does not respond", %{
+    opts: opts,
+    path: path
+  } do
+    stalled(opts, path, 300)
+    {:ok, id} = Server.submit(@agent, "slow:3000")
+    wait_until(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(id)) end)
+    pid = GenAgent.whereis(@agent)
+    :sys.suspend(pid)
+
+    try do
+      sent = System.monotonic_time(:millisecond)
+      assert {:ok, %{"status" => "cancelling"}} = Server.cancel(id)
+      elapsed = System.monotonic_time(:millisecond) - sent
+      assert elapsed >= 250 and elapsed < 1500
+    after
+      :sys.resume(pid)
+    end
+
+    assert {:ok, %{"status" => st}} = Server.await(id, 5000)
+    assert st in ["interrupted", "cancelled", "completed"]
   end
 
   defp wait_until(fun, tries \\ 100) do

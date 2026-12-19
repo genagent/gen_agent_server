@@ -36,9 +36,55 @@ defmodule GenAgentServer.JobStore.Writer do
     do: GenServer.cast(name, {:put_ack, record(job, priv), reply_to, tag})
 
   @doc false
-  # Deletes a refused job's record, queued behind its acceptance write.
-  def forget(nil, _id), do: :ok
-  def forget(name, id), do: GenServer.cast(name, {:delete, [id]})
+  # The table where the writer and an acceptance's deadline race to decide it.
+  def claims(name), do: :"#{name}.claims"
+
+  @doc false
+  # An acceptance the writer decides (#209). Jobs hands over the job, the
+  # caller's `from`, its row and its deadline, and starts a deadline process
+  # (`arbiter`). Whichever claims the job first in the claims table answers
+  # the caller: the writer, once the record is written (`{:ok, id}`, after
+  # putting the row in Jobs' table and telling Jobs), or the arbiter at the
+  # deadline (`job_store_unavailable`). A record whose acceptance was refused
+  # is deleted before the writer takes its next message, so neither a reload
+  # nor a restarted Jobs ever sees it. Nothing here waits on Jobs' mailbox.
+  def accept(name, %{job: job, priv: priv} = acceptance),
+    do: GenServer.cast(name, {:accept, record(job, priv), acceptance})
+
+  @doc false
+  # The deadline side of an acceptance: a process of its own, so neither a
+  # busy Jobs nor a stalled store delays the caller's refusal.
+  # `claims` is the claims table by id, taken when Jobs started.
+  def start_arbiter(claims, id, from, jobs, wait) do
+    spawn(fn ->
+      receive do
+        :done -> forget_claim(claims, id)
+      after
+        wait ->
+          if claim(claims, id, :deadline) do
+            GenServer.reply(from, {:error, :job_store_unavailable})
+            send(jobs, {:accept_refused, id})
+          else
+            # The writer won; it is telling Jobs and the caller.
+            forget_claim(claims, id)
+          end
+      end
+    end)
+  end
+
+  # A claims table gone with its writer refuses: the caller hears nothing
+  # else, and the restarted writer and Jobs start clean.
+  defp claim(claims, id, who) do
+    :ets.insert_new(claims, {id, who})
+  rescue
+    ArgumentError -> who == :deadline
+  end
+
+  defp forget_claim(claims, id) do
+    :ets.delete(claims, id)
+  rescue
+    ArgumentError -> true
+  end
 
   defp record(job, priv) do
     %{
@@ -70,13 +116,23 @@ defmodule GenAgentServer.JobStore.Writer do
     kind = if mod == JobStore.File, do: "file", else: "custom"
 
     table = :ets.new(opts[:name], [:named_table, :protected])
+    :ets.new(claims(opts[:name]), [:named_table, :public, :set])
 
     :ets.insert(table, {:health, %{@healthy | "kind" => kind}})
 
     case mod.init(args) do
       {:ok, ref} ->
         durable = if function_exported?(mod, :put_durable, 2), do: :put_durable, else: :put
-        {:ok, %{mod: mod, ref: ref, table: table, lines: 0, durable: durable}}
+
+        {:ok,
+         %{
+           mod: mod,
+           ref: ref,
+           table: table,
+           claims: claims(opts[:name]),
+           lines: 0,
+           durable: durable
+         }}
 
       {:error, reason} ->
         {:stop, {:job_store_init_failed, reason}}
@@ -108,9 +164,58 @@ defmodule GenAgentServer.JobStore.Writer do
     {:noreply, s}
   end
 
+  def handle_cast({:accept, record, a}, s) do
+    if :ets.member(s.claims, a.id) do
+      # Refused at its deadline before we got to it: nothing to write.
+      forget_claim(s.claims, a.id)
+      {:noreply, s}
+    else
+      {result, s} = write(s, s.durable, record)
+      {:noreply, decide(s, result, a)}
+    end
+  end
+
   def handle_cast({op, value}, s) when op in [:put, :delete] do
     {_, s} = write(s, op, value)
     {:noreply, s}
+  end
+
+  defp decide(s, result, a) do
+    cond do
+      not claim(s.claims, a.id, :writer) ->
+        # The deadline answered first: the record must not stay.
+        forget_claim(s.claims, a.id)
+        delete(s, a.id)
+
+      result == :ok and put_row(a) ->
+        # Jobs hears before the caller, so the caller's next call into Jobs
+        # finds the job accepted.
+        send(a.jobs, {:accepted, a.id})
+        GenServer.reply(a.from, {:ok, a.id})
+        send(a.arbiter, :done)
+        s
+
+      true ->
+        # A failed write, or Jobs gone (its table with it, and its caller has
+        # an exit): refused, and the record deleted.
+        GenServer.reply(a.from, {:error, :job_store_unavailable})
+        send(a.jobs, {:accept_refused, a.id})
+        send(a.arbiter, :done)
+        delete(s, a.id)
+    end
+  end
+
+  # The row goes into Jobs' table before the caller hears, so a read right
+  # after `{:ok, id}` finds it. The table lives as long as that Jobs.
+  defp put_row(a) do
+    :ets.insert(a.table, a.row)
+  rescue
+    ArgumentError -> false
+  end
+
+  defp delete(s, id) do
+    {_, s} = write(s, :delete, [id])
+    s
   end
 
   defp write(s, op, value) do
