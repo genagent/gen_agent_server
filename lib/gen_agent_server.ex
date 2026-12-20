@@ -513,21 +513,10 @@ defmodule GenAgentServer do
     with :ok <- scope_unsupported(role, "agent_message"),
          {:ok, from} <- GenAgentServer.Hooks.validate(text, opts[:from]),
          :ok <- runner_may_steer(name, role, opts) do
-      join_only = opts[:join_only] == true
-
       case deliver_live(name, text, from, role, opts) do
-        # `join_only` (internal, for task answers): never queued for later.
-        fallback when fallback in [:fallback, :no_session] and join_only ->
-          {:error, :not_live}
-
-        :fallback ->
-          queue_for_hooks(name, text, from, role, opts, false)
-
-        :no_session ->
-          queue_for_hooks(name, text, from, role, opts, true)
-
-        result ->
-          result
+        :fallback -> queue_for_hooks(name, text, from, role, opts, false)
+        :no_session -> queue_for_hooks(name, text, from, role, opts, true)
+        result -> result
       end
     end
   end
@@ -537,11 +526,10 @@ defmodule GenAgentServer do
   defp deliver_live(name, text, from, role, opts) do
     if GenAgentServer.Hooks.live?(hooks_server(opts), name, role) do
       with :ok <- same_launch(name, opts) do
-        case {deliver(name, text, from, :join), opts[:join_only] == true} do
-          {{:ok, _}, _} -> {:ok, %{"route" => "live"}}
-          {{:error, :idle}, true} -> {:error, :idle}
-          {{:error, :idle}, false} -> deliver_context(name, text, from, opts)
-          {error, _} -> delivery_error(name, error)
+        case deliver(name, text, from, :join) do
+          {:ok, _} -> {:ok, %{"route" => "live"}}
+          {:error, :idle} -> deliver_context(name, text, from, opts)
+          error -> delivery_error(name, error)
         end
       end
     else
@@ -1469,15 +1457,16 @@ defmodule GenAgentServer do
   (route `"prompt"`), which clears the question. Option `:from`.
 
   Option `:expected_question` makes `text` an answer to that question: the
-  task's current question must equal it exactly (the text `task_get/2`
-  returns), or nothing is sent and the result is
+  task must be in `needs_input` with exactly that question (the text
+  `task_get/2` returns), or nothing is sent and the result is
   `{:error, :question_changed}`. A task with no current question never
   matches. The check and the send happen in one call of the task process,
   so a worker report that lands in between cannot let the answer reach a
-  newer question. Such an answer joins the running turn or becomes the next
-  prompt; it is never queued for a hook or a later turn (then
-  `{:error, {:delivery_failed, agent, :not_live}}`, nothing sent). `nil`
-  means no check.
+  newer question. Such an answer is sent only as the next prompt, once the
+  task's job has finished; while it has not,
+  `{:error, {:delivery_failed, agent, :not_live}}` and nothing is sent. If
+  the finished job's outcome cannot be saved, `{:error, {:task_store_failed,
+  reason}}` and nothing is sent. `nil` means no check.
   """
   def task_message(task_id, text, opts \\ []) do
     with :ok <- unsupported(opts, "task_message") do

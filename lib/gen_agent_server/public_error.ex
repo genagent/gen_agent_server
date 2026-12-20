@@ -63,9 +63,9 @@ defmodule GenAgentServer.PublicError do
       "agent #{inspect(label(agent))} does not have hooks enabled; use submit (a new prompt) or agent_notify (an event) instead"
 
   def describe({:delivery_failed, agent, :not_live}) do
-    "agent #{inspect(label(agent))}: the running turn cannot take an answer now, and an " <>
-      "answer with expected_question is never queued; it was not sent, so try again when " <>
-      "the task's job has finished (delivery_failed: not_live)"
+    "agent #{inspect(label(agent))}: the task's job has not finished, and an answer with " <>
+      "expected_question is sent only as the next prompt; it was not sent, so try again " <>
+      "when the job has finished (delivery_failed: not_live)"
   end
 
   def describe({:delivery_failed, agent, kind}) do

@@ -522,49 +522,33 @@ defmodule GenAgentServer.Tasks do
          {:ok, task} <- fetch(s, id, :admin),
          :ok <- open(task),
          :ok <- own_agent(s, task) do
-      # The job can end at any time: settle again before "job_id" is replaced.
-      if live?(s, task),
-        do: send_live(s, task, text, from, expected),
-        else: answer_next(s, task, text, expected)
+      if expected,
+        do: answer(s, task, text, expected),
+        else: steer(s, task, text, from)
     end
   end
 
-  defp send_live(s, task, text, from, nil), do: deliver(s, task, text, from)
-
-  defp send_live(s, task, text, from, expected) do
-    with :ok <- same_question(task, expected), do: answer_live(s, task, text, from)
+  # The job can end at any time: settle again before "job_id" is replaced.
+  defp steer(s, task, text, from) do
+    if live?(s, task),
+      do: deliver(s, task, text, from),
+      else: resume(s, settle(s, task), text)
   end
 
-  defp answer_next(s, task, text, expected) do
-    settled = settle(s, task)
-    with :ok <- same_question(settled, expected), do: resume(s, settled, text)
-  end
-
-  # An answer is read now or not at all: it joins the running turn, or, if
-  # the turn has just ended, becomes the next prompt (checked again against
-  # the settled task). It is never queued for a hook or a later turn, which
-  # the worker could read after asking another question.
-  defp answer_live(s, task, text, from) do
-    case deliver(s, task, text, from, join_only: true) do
-      {:error, :idle} -> after_turn(s, task, text)
-      {:error, :not_live} -> not_live(task)
-      other -> other
+  # An answer goes only as the next prompt, once the task's job has finished,
+  # checked against the settled task. It never joins a running turn: no
+  # backend confirms that the turn took joined text (a duplex session
+  # reports the write), and text the turn misses is read in a later one,
+  # possibly after another question. A settle that cannot be saved refuses
+  # the answer rather than checking the record it failed to update.
+  defp answer(s, task, text, expected) do
+    with {:ok, settled} <- settle_saved(s, task),
+         :ok <- same_question(settled, expected) do
+      if settled["settled_job"] != settled["job_id"] and running?(s, settled),
+        do: {:error, {:delivery_failed, settled["agent"], :not_live}},
+        else: resume(s, settled, text)
     end
   end
-
-  # The agent has no turn running, but the task's job may not be over (still
-  # queued behind the concurrency limit, or its result not yet recorded): a
-  # prompt now would run beside it. Only a finished job lets the answer
-  # become the next prompt.
-  defp after_turn(s, task, text) do
-    settled = settle(s, task)
-
-    if settled["settled_job"] == settled["job_id"] or not running?(s, settled),
-      do: answer_next(s, settled, text, task["question"]),
-      else: not_live(settled)
-  end
-
-  defp not_live(task), do: {:error, {:delivery_failed, task["agent"], :not_live}}
 
   defp expected_question(value), do: optional(value, "expected_question", @question_bytes)
 
@@ -579,8 +563,8 @@ defmodule GenAgentServer.Tasks do
 
   defp same_question(_task, _expected), do: {:error, :question_changed}
 
-  defp deliver(s, task, text, from, extra \\ []) do
-    opts = [from: from, incarnation: task["incarnation"], server: s.server] ++ extra
+  defp deliver(s, task, text, from) do
+    opts = [from: from, incarnation: task["incarnation"], server: s.server]
 
     with {:ok, result} <- call(fn -> GenAgentServer.message(task["agent"], text, opts) end),
          do: {:ok, Map.put(result, "task_id", task["id"])}
@@ -1027,6 +1011,20 @@ defmodule GenAgentServer.Tasks do
         case GenAgentServer.job_record(id, server: s.server) do
           {%{"status" => status}, _code} = outcome when status in @terminal -> outcome
           _ -> nil
+        end
+    end
+  end
+
+  # As settle/2, but a failed save is an error instead of the old record.
+  defp settle_saved(s, task) do
+    case finished(s, task["job_id"]) do
+      nil ->
+        {:ok, task}
+
+      {job, code} ->
+        case save(s, task, outcome(task, job, code)) do
+          {:ok, new} -> {:ok, new}
+          {:error, _} = error -> error
         end
     end
   end
