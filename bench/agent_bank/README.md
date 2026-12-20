@@ -26,7 +26,9 @@ call the operations its capabilities allow.
 - `agent_prompt` never blocks on the turn. Prompts to one agent are answered
   one at a time, in the order they were accepted.
 - `agent_wait` is bounded: a timeout over 30 s is refused. A caller that
-  needs longer calls it again.
+  needs longer calls it again. For an agent caller the timeout is always 0
+  (a status check): an agent that waits inside its turn on a prompt that is
+  queued behind that same turn would stall both.
 - `agent_respond` answers an approval request. It is an addition to the
   operations in the brief: the approval step of the script needs a way to
   answer.
@@ -49,10 +51,23 @@ Set at creation and fixed for the agent's life:
 caps: %{prompt: ["b", "c"] | "any", create: false, stop: false}
 ```
 
+| Operation | Operator | Agent |
+|---|---|---|
+| `agent_prompt` | yes | to names in `caps.prompt`, or any with `"any"` |
+| `agent_create` | yes | with `create: true`; the new agent's caps must be within the creator's |
+| `agent_stop` | yes | with `stop: true` |
+| `agent_set`, `agent_respond` | yes | never |
+| `agent_list`, `agent_status` | yes | yes |
+| `agent_wait` | yes | own prompts only, timeout 0 |
+
+Anything not in the table is denied.
+
 Every operation names its caller. The operator (the person or test script)
 has every capability. An agent calls the operations through the `bank` MCP
 server the bank gives it, and the bank identifies it by a token it put in
-that server's environment, never by a name the agent supplies. A call
+that server's environment, never by a name the agent supplies. A token
+belongs to one incarnation of an agent and is revoked when the agent stops,
+so a reused name does not inherit an old token. A call
 outside the caller's capabilities returns `{:error, :forbidden}`.
 `agent_list`, `agent_status` and `agent_wait` on the caller's own prompts
 need no capability.
@@ -60,9 +75,12 @@ need no capability.
 ### Reply as a prompt
 
 `agent_prompt(to: "b", text: ..., reply_to_me: true)` from agent `a`
-returns at once. When `b`'s turn ends, the bank prompts `a` with `b`'s
-reply, framed as `Reply from b to prompt <id>:`. Neither agent waits on the
-other inside a turn, so two agents prompting each other cannot deadlock.
+returns at once. When `b`'s turn settles, the bank appends a prompt to
+`a`'s queue, behind whatever `a` already accepted, framed as
+`Reply from b to prompt <id>:` and the reply, or `Prompt <id> to b failed:`
+and the reason. If `a` has stopped by then, the delivery is dropped and
+recorded on the source prompt. Neither agent waits on the other inside a
+turn, so two agents prompting each other cannot deadlock.
 
 ## Turn end
 
@@ -72,7 +90,7 @@ assistant message" (joshrotenberg/context#17):
 | Provider | Closing record | Notes |
 |---|---|---|
 | Claude TUI | `system` / `turn_duration` | Lands after the Stop hooks |
-| Claude headless | process exit, then `system` / `stop_hook_summary` | `claude -p` writes no `turn_duration` (checked on 2.1.353) |
+| Claude headless | process exit after an `end_turn` message | `claude -p` writes no `turn_duration`, and `stop_hook_summary` only when Stop hooks are configured (checked on 2.1.353) |
 | Codex (both) | `event_msg` / `task_complete` or `turn_aborted` | `task_complete` also closes a failed turn, with `error` set |
 
 The reply is the text of the turn's final assistant message: Claude's
@@ -82,7 +100,23 @@ Claude `message.usage` once per message id, Codex `token_count`
 `last_token_usage`.
 
 One reader (`AgentBank.Transcript`) parses both providers' files for both
-backends.
+backends. Before each turn is dispatched the bank records the transcript's
+byte offset, and only records after it count for that turn, so a resumed
+session's earlier closing records are never taken for the new prompt.
+
+A turn also settles without a closing record:
+
+| Event | Outcome |
+|---|---|
+| Headless process exits | Read the transcript at once: `:done` if it has a final assistant message; else wait up to 2 s for a closing record, then `:failed` |
+| TUI pane dies | Same drain, then `:failed`; the next prompt relaunches with resume |
+| No closing record within the turn timeout (default 10 min) | Interrupt, then `:interrupted` |
+| Claude interrupt record, Codex `turn_aborted` | `:interrupted` |
+| Codex `task_complete` with `error`, Claude API error record | `:failed` |
+
+The next prompt is dispatched only when the turn has settled and the
+backend is ready: the headless process has exited, or the TUI composer is
+idle.
 
 ## Approvals
 
@@ -90,7 +124,13 @@ Both backends answer approvals through a `PermissionRequest` hook, which
 fires in `claude -p`, the Claude TUI, `codex exec` and the Codex TUI. The
 hook blocks until the bank answers; the agent's state is
 `:awaiting_approval` and the request is listed in its status until
-`agent_respond` answers it or the turn ends.
+`agent_respond` answers it or the turn settles.
+
+A request belongs to the prompt that was running when it arrived. A
+request that arrives with no running turn is denied at once. When a turn
+settles or the agent stops, its open requests are answered with deny, so no
+hook is left waiting. `agent_respond` on an answered or settled request
+returns `{:error, :stale}`; `:ok` means the answer was handed to the hook.
 
 `approvals: :ask` (default) surfaces requests. `:deny` answers every
 request with deny at once.
@@ -112,14 +152,26 @@ Three agents: `a` (Claude), `b` (Claude), `c` (Codex). Run once per backend.
 2. Five prompts queued on `a` at once, answered in order.
 3. `a` prompts `b` with `reply_to_me: true`; `b`'s reply arrives at `a` as a prompt.
 4. `agent_set` on `b` (model, effort) between turns, checked in the transcript.
-5. A turn on `a` and on `c` that needs an approval, allowed through `agent_respond`.
-6. `c` killed mid-turn, then prompted again: resumes the same session.
+5. A turn on `a` and on `c` that needs an approval (writing a file outside
+   the allow list or sandbox). The script asserts the request was seen, then
+   allows it and checks the file.
+6. `c` killed once its first output is seen, then prompted again: resumes the
+   same session and recalls a canary word from an earlier turn.
 7. 30 minutes idle, then a prompt to every agent.
 
-Measured per backend: reply matches the transcript; latency to first
-output and to turn end; missed or duplicated replies; recovery after a
-kill; tokens per turn from the transcript; backend code size and special
-cases.
+Every prompt asks for a unique marker in the reply, so a reply attributed
+to the wrong prompt is caught by the script, not only by the reader.
+
+Measured per backend, same models, effort and fixture directory:
+
+- reply correct: carries its own marker, matches the transcript's final message;
+- queue delay (accepted to dispatched);
+- dispatch to first assistant text in the transcript;
+- dispatch to settled, and dispatch to ready for the next prompt;
+- missed or duplicated replies, counted from the consumer side;
+- recovery after a kill;
+- tokens per turn from the transcript;
+- backend code size and special cases.
 
 ## Run
 
