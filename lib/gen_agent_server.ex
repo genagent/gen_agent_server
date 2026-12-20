@@ -1148,12 +1148,20 @@ defmodule GenAgentServer do
   or `"can_wait"`), `:provider` and `:role` (stored hints), `:parent_id`,
   `:idempotency_key` (the same request returns the existing task, a different
   one is `{:error, :idempotency_conflict}`), `:options` (agent option
-  overrides) and `:runner_access` (false; lets runner clients, and so a worker
-  holding the runner token, reach the task agent).
+  overrides), `:runner_access` (false; lets runner clients, and so a worker
+  holding the runner token, reach the task agent) and `:labels`.
+
+  `:labels` are the task agent's labels, set when it starts, so every job of
+  the task carries them from the first one, as with `start_agent/2`. They are
+  validated as agent labels (`{:error, {:invalid_labels, reason}}` before
+  anything is recorded), stored on the task and returned with it, and part of
+  the request an `:idempotency_key` compares. Unlike a run agent's, a task
+  agent's labels can match a scope's `agent_labels` selector: only an admin
+  starts tasks.
   """
   def task_start(title, prompt, opts \\ []) do
     keys = ~w(persona owner tags priority provider role parent_id idempotency_key options
-              runner_access)a
+              runner_access labels)a
 
     input = opts |> task_input(keys) |> Map.merge(%{title: title, prompt: prompt})
     task_call(input, &{:start, &1}, opts)

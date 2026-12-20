@@ -170,8 +170,10 @@ defmodule GenAgentServer.Tasks do
          {:ok, parent_id} <- optional(attrs["parent_id"], "parent_id", @label_bytes),
          {:ok, key} <- optional(attrs["idempotency_key"], "idempotency_key", @key_bytes),
          {:ok, options} <- object(attrs["options"] || %{}),
-         {:ok, runner_access} <- boolean(attrs["runner_access"] || false, "runner_access") do
+         {:ok, runner_access} <- boolean(attrs["runner_access"] || false, "runner_access"),
+         {:ok, labels} <- labels(attrs["labels"] || %{}) do
       fields = %{
+        "labels" => labels,
         "title" => title,
         "persona" => persona,
         "owner" => owner,
@@ -327,6 +329,7 @@ defmodule GenAgentServer.Tasks do
       persona: spec.fields["persona"],
       options: spec.options,
       runner_access: spec.runner_access,
+      labels: spec.fields["labels"],
       incarnation: task["incarnation"],
       server: s.server
     ]
@@ -867,10 +870,11 @@ defmodule GenAgentServer.Tasks do
     }
   end
 
-  defp public(_s, task, :admin), do: Map.drop(task, @private)
+  # Tasks recorded before labels existed read as having none.
+  defp public(_s, task, :admin), do: task |> Map.drop(@private) |> Map.put_new("labels", %{})
 
   defp public(s, task, :runner) do
-    task = Map.drop(task, @private ++ @content)
+    task = task |> Map.drop(@private ++ @content) |> Map.put_new("labels", %{})
     %{task | "parent_id" => visible_parent(s, task["parent_id"])}
   end
 
@@ -894,6 +898,10 @@ defmodule GenAgentServer.Tasks do
   # ------------------------------------------------------------ validation
 
   defp invalid(message), do: {:error, {:invalid_task, message}}
+
+  defp labels(labels) do
+    with :ok <- GenAgentServer.Labels.validate(labels), do: {:ok, labels}
+  end
 
   defp text?(value, max),
     do: is_binary(value) and byte_size(value) in 1..max and String.valid?(value)
