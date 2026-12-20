@@ -625,8 +625,8 @@ cancelled, but the backend may already have run it) or if the server does not
 answer during the start, the task is `stopped` with `last_report` "start
 interrupted", and a repeated `task_start` returns it without starting anything.
 The prompt is not kept: `task_message` it if the agent exists (that first
-prompt gets the same closing line naming the task, the report tool and the
-report key), otherwise close the task and start another with a new
+prompt gets the closing line naming the task and the report tool, with a
+new report key), otherwise close the task and start another with a new
 `idempotency_key`. A job the server accepted but did not answer for may still
 run; `task_close` stops the agent.
 
@@ -669,9 +669,16 @@ runner cannot reach it (also once it is closed), `job_list`, `job_get`,
 `runner_access: true`, and a persona that gives it this server's MCP tools.
 Each task has a report key, made at `task_start`. The closing line of the
 worker's first prompt gives it, with the task id and a request to keep it
-private (also the first prompt `task_message` sends after an interrupted
-start). The task store keeps only its SHA-256 hash once that prompt has gone
-out, and the job's prompt preview is the prompt without that line.
+private. The task store keeps only its SHA-256 hash, from the task's first
+write; the key itself exists only in the call that submits that prompt. The
+job's prompt preview is the prompt without that line. `task_update/2`
+hashes a given key before it reaches the task process, so a crash report of
+that process cannot hold it.
+
+If that first prompt never ran (an interrupted start, or its job ended
+before it started), the next `task_message` prompt gets the closing line
+with a new key, which replaces the stored hash; the first key no longer
+matches.
 
 - Runner and scoped callers must pass it as `report_key`. Admin callers may
   leave it out, and a key that is given must be the task's whoever gives it.
@@ -682,16 +689,18 @@ out, and the job's prompt preview is the prompt without that line.
   it: its session holds the first prompt, and admins steer it with
   `task_message`.
 - The key is never returned: not by `task_get`, `task_list`, task changes or
-  events, and not in job previews. Job results are content runners do not
-  get. Admins can see it in one place: a job's last reply becomes the task's
-  report when the worker sends none, so an agent that repeats its prompt
-  repeats the key into `last_report`.
+  events, and not in job previews. When a job's last reply becomes the
+  task's report (the worker sent none), a `report_key "..."` in it is
+  replaced with `report_key "[redacted]"`. Job results are content runners
+  do not get; an agent that repeats its prompt repeats the key into its job
+  result, which admins can read and the file job store keeps.
 - What a worker does with the key is up to it. A worker that passes its
   instructions to a `run` or `submit` of its own, with the runner token,
   puts the key in a job every runner may read. The closing line asks it not
   to.
-- The key is sent once. A worker whose session is lost cannot get it again,
-  and reports through an admin until a new task replaces it.
+- Apart from a first prompt that never ran, the key is sent once. A worker
+  whose session is lost cannot get it again, and reports through an admin
+  until a new task replaces it.
 - A task stored before report keys has none. Until it closes, any runner
   that reaches it may report on it without a key (the rules below still
   apply), and a key given for it matches nothing.

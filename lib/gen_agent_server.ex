@@ -197,6 +197,8 @@ defmodule GenAgentServer do
   `GenAgentServer.Scope`), runner reads of only the personas the scope lists.
   """
   def list_personas(opts \\ []) do
+    scope!(opts)
+
     case opts[:scope] do
       %Scope{} = scope ->
         GenServer.call(manager(opts), {:persona_list, :runner})
@@ -208,6 +210,8 @@ defmodule GenAgentServer do
   end
 
   def get_persona(name, opts \\ []) do
+    scope!(opts)
+
     case opts[:scope] do
       %Scope{} = scope ->
         if Scope.persona?(scope, name),
@@ -291,8 +295,10 @@ defmodule GenAgentServer do
   @doc "Delete an agent, including a quarantined definition."
   def delete_agent(name, opts \\ []), do: stop_agent(name, opts)
 
-  def get_agent(name, opts \\ []),
-    do: GenServer.call(manager(opts), {:agent_get, name, role(opts)})
+  def get_agent(name, opts \\ []) do
+    scope!(opts)
+    GenServer.call(manager(opts), {:agent_get, name, role(opts)})
+  end
 
   @doc """
   List agents. `:labels` filters by labels: only agents carrying every given
@@ -300,6 +306,7 @@ defmodule GenAgentServer do
   `{:error, {:invalid_labels, reason}}`.
   """
   def list_agents(opts \\ []) do
+    scope!(opts)
     filter = string_keys(opts[:labels] || %{})
 
     with :ok <- GenAgentServer.Labels.validate(filter) do
@@ -431,6 +438,7 @@ defmodule GenAgentServer do
 
   @doc "Push an external event into an agent (`handle_event/2` turns it into a turn)."
   def notify(name, event, opts \\ []) do
+    scope!(opts)
     # With `actor: :runner` the access check and the pid lookup are one
     # manager operation: the notify goes to the instance that was checked.
     msg =
@@ -456,7 +464,9 @@ defmodule GenAgentServer do
       agent has hooks enabled: it is queued for the next tool call or prompt.
 
   Options: `:from` (a self-asserted sender label, default `"unknown"`),
-  `:actor` (`:runner` limits this to agents runners may reach). Returns
+  `:actor` (`:runner` limits this to agents runners may reach, other than
+  task agents). `:scope` is refused with `{:error, {:scope_unsupported,
+  "agent_message"}}`. Returns
   `{:ok, %{"route" => route}}`, plus `"pending"` for the hook route.
   `{:error, {:delivery_failed, name, kind}}` means live delivery failed and
   no other route was tried.
@@ -465,9 +475,10 @@ defmodule GenAgentServer do
   # just before each route, but delivery is by name, so an agent replaced
   # between the two still receives the text.
   def message(name, text, opts \\ []) do
-    role = if opts[:actor] == :runner, do: :runner, else: :admin
+    role = role(opts, :actor)
 
-    with {:ok, from} <- GenAgentServer.Hooks.validate(text, opts[:from]),
+    with :ok <- scope_unsupported(role, "agent_message"),
+         {:ok, from} <- GenAgentServer.Hooks.validate(text, opts[:from]),
          :ok <- runner_may_steer(name, role, opts) do
       case deliver_live(name, text, from, role, opts) do
         :fallback -> queue_for_hooks(name, text, from, role, opts, false)
@@ -565,12 +576,15 @@ defmodule GenAgentServer do
   # `:generation` is the launch generation from the hook command; a missing
   # or stale one gets no output and drains nothing.
   def hook_event(name, event, opts \\ []) do
-    role = if opts[:actor] == :runner, do: :runner, else: :admin
-    server = hooks_server(opts)
+    role = role(opts, :actor)
 
-    case GenAgentServer.Hooks.event(server, name, event, opts[:generation], role) do
-      {:error, :not_enabled} -> not_enabled(name, role, opts)
-      other -> other
+    with :ok <- scope_unsupported(role, "hook_event") do
+      server = hooks_server(opts)
+
+      case GenAgentServer.Hooks.event(server, name, event, opts[:generation], role) do
+        {:error, :not_enabled} -> not_enabled(name, role, opts)
+        other -> other
+      end
     end
   end
 
@@ -598,6 +612,8 @@ defmodule GenAgentServer do
   `{:error, {:invalid_parent_job, :unknown | :not_running}}`.
   """
   def submit(agent, prompt, opts \\ []) when is_binary(prompt) do
+    scope!(opts)
+
     with {:ok, label} <- normalize_label(opts[:label]) do
       opts = if opts[:scope], do: Keyword.put(opts, :actor, :runner), else: opts
       meta = Map.new(Keyword.take(opts, submit_meta_keys(opts[:actor])))
@@ -678,6 +694,8 @@ defmodule GenAgentServer do
   selector never matches a run agent.
   """
   def run(prompt, opts \\ []) do
+    scope!(opts)
+
     attrs = %{
       "persona" => opts[:persona],
       "backend" => opts[:backend],
@@ -735,6 +753,8 @@ defmodule GenAgentServer do
   `GenAgentServer.RunnerView.await/3` returns what a runner may read of it.
   """
   def await(job_id, timeout \\ 300_000, opts \\ []) do
+    scope!(opts)
+
     with {:ok, view} <- job_view(opts),
          :ok <- scope_visible(job_id, opts),
          {:ok, job} <- GenServer.call(jobs(opts), {:await, job_id, timeout}, timeout + @call),
@@ -754,6 +774,8 @@ defmodule GenAgentServer do
   it.
   """
   def get_job(job_id, opts \\ []) do
+    scope!(opts)
+
     with {:ok, view} <- job_view(opts),
          :ok <- scope_visible(job_id, opts) do
       table = GenAgentServer.Jobs.table(jobs(opts))
@@ -785,6 +807,7 @@ defmodule GenAgentServer do
   when the job was submitted, for a `:scope` only the principal's own jobs.
   """
   def list_jobs(opts \\ []) do
+    scope!(opts)
     filter = string_keys(opts[:labels] || %{})
 
     with :ok <- GenAgentServer.Labels.validate(filter) do
@@ -870,6 +893,7 @@ defmodule GenAgentServer do
   @doc false
   # `:labels` must already be validated (the MCP adapter does it).
   def list_job_summaries(opts, role) when role in [:admin, :runner] do
+    scope!(opts)
     opts = Keyword.put(opts, :labels, string_keys(opts[:labels] || %{}))
 
     case opts[:scope] do
@@ -956,12 +980,31 @@ defmodule GenAgentServer do
   # The access role of a call: `{:scoped, scope}` when a scope is given,
   # else `:role` as given, or for `:actor` (as before) `:runner` or `:admin`.
   defp role(opts, key \\ :role) do
+    scope!(opts)
+
     case {opts[:scope], key} do
       {%Scope{} = scope, _} -> {:scoped, scope}
       {nil, :actor} -> if(opts[:actor] == :runner, do: :runner, else: :admin)
       {nil, :role} -> Keyword.get(opts, :role, :admin)
     end
   end
+
+  # `scope:` is a `GenAgentServer.Scope` or absent. Anything else (a decoded
+  # config map) must not be read as no scope, which is admin.
+  defp scope!(opts) when is_list(opts) do
+    case opts[:scope] do
+      nil -> :ok
+      %Scope{} -> :ok
+      _ -> raise ArgumentError, "scope: must be a GenAgentServer.Scope or nil"
+    end
+  end
+
+  defp scope!(_opts), do: :ok
+
+  # Functions that are not scope-aware yet refuse a scope rather than
+  # ignore it.
+  defp scope_unsupported({:scoped, _}, tool), do: {:error, {:scope_unsupported, tool}}
+  defp scope_unsupported(_role, _tool), do: :ok
 
   defp take_recent_jobs(jobs, opts) do
     jobs
@@ -979,6 +1022,10 @@ defmodule GenAgentServer do
   `{:error, :invalid_limit}` or `{:error, :invalid_role}`.
   """
   def monitor(opts \\ []) do
+    with :ok <- scope_unsupported(role(opts), "monitor"), do: do_monitor(opts)
+  end
+
+  defp do_monitor(opts) do
     limit = Keyword.get(opts, :limit, 10)
 
     role = Keyword.get(opts, :role, :admin)
@@ -1028,6 +1075,10 @@ defmodule GenAgentServer do
   default `:admin`.
   """
   def job_changes(opts \\ []) do
+    with :ok <- scope_unsupported(role(opts), "job_changes"), do: do_job_changes(opts)
+  end
+
+  defp do_job_changes(opts) do
     limit = Keyword.get(opts, :limit, 10)
 
     cond do
@@ -1144,6 +1195,8 @@ defmodule GenAgentServer do
 
   @doc "Cancel a queued job or interrupt a running one."
   def cancel(job_id, opts \\ []) do
+    scope!(opts)
+
     msg =
       case role(opts, :actor) do
         :admin -> {:cancel, job_id}
@@ -1161,6 +1214,10 @@ defmodule GenAgentServer do
   apply together to every breakdown and the overall total.
   """
   def usage(opts \\ []) do
+    with :ok <- scope_unsupported(role(opts), "usage"), do: do_usage(opts)
+  end
+
+  defp do_usage(opts) do
     opts = Keyword.delete(opts, :reachable)
 
     # A runner's totals leave out task agents it cannot reach. The manager is
@@ -1278,7 +1335,7 @@ defmodule GenAgentServer do
   end
 
   defp do_task_update(task_id, opts, role) do
-    input = task_input(opts, [:state, :report, :question, :options, :outputs, :report_key])
+    input = task_input(opts, [:state, :report, :question, :options, :outputs])
 
     # Both the option and the scope's binding apply when both are given.
     bound = if match?(%Scope{}, opts[:scope]), do: opts[:scope].session_agent
@@ -1286,11 +1343,25 @@ defmodule GenAgentServer do
     given = if Keyword.has_key?(opts, :session_agent), do: [opts[:session_agent]], else: []
     sessions = given ++ if(is_nil(bound), do: [], else: [bound])
 
-    if Enum.all?(sessions, &is_binary/1) do
-      message = &{:update, &1["task_id"], Map.delete(&1, "task_id"), role, sessions}
-      task_call(Map.put(input, :task_id, task_id), message, opts)
-    else
-      {:error, {:invalid_task, "session_agent must be an agent name"}}
+    # The key is hashed here, so the task process (and its crash reports)
+    # never holds it.
+    key = opts[:report_key]
+
+    cond do
+      not Enum.all?(sessions, &is_binary/1) ->
+        {:error, {:invalid_task, "session_agent must be an agent name"}}
+
+      not (is_nil(key) or (is_binary(key) and byte_size(key) in 1..128)) ->
+        {:error, {:invalid_task, "report_key must be the key from the task's prompt"}}
+
+      true ->
+        input =
+          if key,
+            do: Map.put(input, :report_key_hash, GenAgentServer.Tasks.key_hash(key)),
+            else: input
+
+        message = &{:update, &1["task_id"], Map.delete(&1, "task_id"), role, sessions}
+        task_call(Map.put(input, :task_id, task_id), message, opts)
     end
   end
 

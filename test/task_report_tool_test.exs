@@ -49,37 +49,64 @@ defmodule GenAgentServer.TaskReportToolTest do
              })
   end
 
-  test "after an interrupted start, the first prompt sent by task_message names the tool" do
-    {task, _} = first_prompt(task_report_tool: "tasks_update")
+  test "after an interrupted start, the first prompt sent by task_message carries a new key" do
+    {task, first_text} = first_prompt(task_report_tool: "tasks_update")
+    [_, old_key] = Regex.run(~r/report_key "([^"]+)"/, first_text)
     # As an interrupted start leaves it: stopped, no job recorded.
     %{mod: mod, ref: ref} = :sys.get_state(Module.concat(Server, Tasks))
     {:ok, stored} = mod.get(ref, task["id"])
-    # The key itself is kept only until a job is recorded.
-    refute Map.has_key?(stored, "report_key")
-    key = "k-interrupted-0123456789"
-    hash = :crypto.hash(:sha256, key) |> Base.encode16(case: :lower)
-    stored = %{stored | "state" => "stopped", "job_id" => nil, "report_key_hash" => hash}
-    :ok = mod.commit(ref, Map.put(stored, "report_key", key), [])
+    # Only the hash is stored, from the first write.
+    refute inspect(stored) =~ old_key
+    :ok = mod.commit(ref, %{stored | "state" => "stopped", "job_id" => nil}, [])
 
     {:ok, %{"route" => "prompt", "job_id" => first}} = Server.task_message(task["id"], "go on")
     {:ok, job} = Server.await(first, 5_000)
     # The fake backend echoes the prompt, then " | history=...".
-    assert job["result"]["text"] =~
-             "go on\n\n[This work is task #{task["id"]}. Report questions, blockers and outputs with the tasks_update tool, giving task_id \"#{task["id"]}\" and report_key \"#{key}\". Keep the key private: do not repeat it or pass it to other agents.] |"
+    [_, key] =
+      Regex.run(
+        ~r/^\[none\] go on\n\n\[This work is task #{task["id"]}\. Report questions, blockers and outputs with the tasks_update tool, giving task_id "#{task["id"]}" and report_key "([\w-]{24})"\. Keep the key private: do not repeat it or pass it to other agents\.\] \|/,
+        job["result"]["text"]
+      )
 
-    # Once that job is recorded, only the hash is kept.
+    # The key itself is not kept, so the retry carries a new one, replacing
+    # the stored hash: the old key no longer matches.
+    assert key != old_key
     {:ok, resumed} = mod.get(ref, task["id"])
-    refute Map.has_key?(resumed, "report_key")
-    assert resumed["report_key_hash"] == hash
+    assert resumed["report_key_hash"] == GenAgentServer.Tasks.key_hash(key)
+    assert resumed["key_job"] == first
 
-    # The key in that prompt is the task's (a key given is checked).
-    assert {:ok, _} =
-             Server.task_update(task["id"], report_key: key, report: "r")
+    assert {:error, {:unknown_task, _}} =
+             Server.task_update(task["id"], report_key: old_key, report: "no")
+
+    assert {:ok, _} = Server.task_update(task["id"], report_key: key, report: "r")
 
     # Later messages are sent as given.
     {:ok, %{"route" => "prompt", "job_id" => later}} = Server.task_message(task["id"], "more")
     {:ok, job} = Server.await(later, 5_000)
     assert job["result"]["text"] =~ ~r/^\[none\] more \| history/
+  end
+
+  test "a first prompt whose job ended before it ran is sent again with a new key" do
+    {task, first_text} = first_prompt([])
+    [_, old_key] = Regex.run(~r/report_key "([^"]+)"/, first_text)
+    %{mod: mod, ref: ref} = :sys.get_state(Module.concat(Server, Tasks))
+
+    # A job that never started: queued behind another, then cancelled.
+    {:ok, _} = Server.start_agent("other", persona: "worker")
+    {:ok, busy} = Server.submit("other", "slow:1000")
+    {:ok, never} = Server.submit("other", "never")
+    {:ok, _} = Server.cancel(never)
+    {:ok, %{"started_at" => nil}} = Server.await(never, 5_000)
+    {:ok, _} = Server.await(busy, 5_000)
+
+    {:ok, stored} = mod.get(ref, task["id"])
+    :ok = mod.commit(ref, %{stored | "key_job" => never}, [])
+
+    {:ok, %{"job_id" => next}} = Server.task_message(task["id"], "go on")
+    {:ok, job} = Server.await(next, 5_000)
+    [_, key] = Regex.run(~r/report_key "([^"]+)"/, job["result"]["text"])
+    assert key != old_key
+    assert {:ok, _} = Server.task_update(task["id"], report_key: key, report: "r")
   end
 
   test "an invalid report tool name is refused at start" do

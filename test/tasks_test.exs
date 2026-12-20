@@ -77,6 +77,14 @@ defmodule GenAgentServer.TasksCase do
         key
       end
 
+      defp collect_trace(pid, acc) do
+        receive do
+          {:trace, ^pid, :receive, msg} -> collect_trace(pid, [msg | acc])
+        after
+          100 -> acc
+        end
+      end
+
       # As a task started before report keys.
       defp strip_key!(id) do
         :sys.replace_state(GenAgentServer.Tasks, fn t ->
@@ -838,6 +846,75 @@ defmodule GenAgentServer.TasksCase do
 
           # Admins still can.
           assert {:ok, _} = Server.submit(agent, "admin")
+        end
+
+        test "a scope given to the Elixir API is never read as admin" do
+          task = finish!(start!("x", runner_access: true))
+          agent = task["agent"]
+          {:ok, scope} = Server.Scope.new("w", %{"agents" => [agent]})
+
+          # Not scope-aware yet: refused, not run as admin.
+          assert {:error, {:scope_unsupported, "agent_message"}} =
+                   Server.message(agent, "repeat", scope: scope, from: "w")
+
+          assert {:error, {:scope_unsupported, "hook_event"}} =
+                   Server.hook_event(agent, %{}, scope: scope)
+
+          assert {:error, {:scope_unsupported, "monitor"}} = Server.monitor(scope: scope)
+          assert {:error, {:scope_unsupported, "usage"}} = Server.usage(scope: scope)
+          assert {:error, {:scope_unsupported, "job_changes"}} = Server.job_changes(scope: scope)
+
+          # Scope-aware: the task agent refusal applies.
+          assert {:error, {:unknown_agent, _}} = Server.submit(agent, "repeat", scope: scope)
+          assert {:error, {:unknown_agent, _}} = Server.notify(agent, "repeat", scope: scope)
+
+          # Anything but a Scope struct is refused.
+          bad = %{"agents" => [agent]}
+
+          for call <- [
+                fn -> Server.message(agent, "x", scope: bad) end,
+                fn -> Server.submit(agent, "x", scope: bad) end,
+                fn -> Server.notify(agent, "x", scope: bad) end,
+                fn -> Server.run("x", scope: bad) end,
+                fn -> Server.monitor(scope: bad) end,
+                fn -> Server.usage(scope: bad) end,
+                fn -> Server.list_agents(scope: bad) end,
+                fn -> Server.get_agent(agent, scope: bad) end,
+                fn -> Server.list_jobs(scope: bad) end,
+                fn -> Server.get_job(task["job_id"], scope: bad) end,
+                fn -> Server.cancel(task["job_id"], scope: bad) end,
+                fn -> Server.list_personas(scope: bad) end
+              ] do
+            assert_raise ArgumentError, ~r/scope/, call
+          end
+        end
+
+        test "the task process never receives the key itself" do
+          task = finish!(start!("x", runner_access: true))
+          k = key(task)
+          pid = Process.whereis(GenAgentServer.Tasks)
+          :erlang.trace(pid, true, [:receive])
+
+          try do
+            {:ok, _} = Server.task_update(task["id"], actor: :runner, report_key: k, report: "r")
+
+            {:error, _} =
+              Server.task_update(task["id"], actor: :runner, report_key: "x", report: "r")
+          after
+            :erlang.trace(pid, false, [:receive])
+          end
+
+          received = collect_trace(pid, [])
+          assert received != []
+          refute inspect(received) =~ k
+          assert inspect(received) =~ GenAgentServer.Tasks.key_hash(k)
+        end
+
+        test "a worker that repeats its prompt does not put its key in the report" do
+          task = finish!(start!("x", runner_access: true))
+          k = key(task)
+          assert get!(task["id"])["last_report"] =~ ~s(report_key "[redacted]")
+          refute inspect(get!(task["id"])) =~ k
         end
 
         test "the key is kept as a hash, and the job's prompt preview leaves it out" do
