@@ -63,6 +63,13 @@ defmodule GenAgentServer.TasksCase do
       defp canonical(list) when is_list(list), do: Enum.map(list, &canonical/1)
       defp canonical(value), do: value
 
+      defp scoped(scope) do
+        auth = %{role: :runner, subject: "principal:" <> scope.name, scope: scope}
+        {:ok, client} = Snodo.Client.direct(GenAgentServer.MCP.runtime(), auth: auth)
+        on_exit(fn -> Snodo.Client.close(client) end)
+        client
+      end
+
       defp kinds(task), do: Enum.map(task["events"], & &1["kind"])
 
       defp call(client, tool, args) do
@@ -375,6 +382,136 @@ defmodule GenAgentServer.TasksCase do
           task = finish!(start!("x"))
 
           assert {:error, {:invalid_task, _}} = Server.task_update(task["id"], state: "working")
+        end
+
+        test "a scoped worker reports on tasks its scope reaches" do
+          mine = start!("mine", runner_access: true)
+          other = start!("other", runner_access: true)
+          hidden = start!("hidden")
+          for t <- [mine, other, hidden], do: finish!(t)
+
+          {:ok, scope} =
+            Server.Scope.new("w", %{"agents" => [mine["agent"], hidden["agent"]]})
+
+          client = scoped(scope)
+          args = %{"task_id" => mine["id"], "report" => "from scope"}
+          assert {false, %{"task" => task}} = call(client, "task_update", args)
+          refute Map.has_key?(task, "last_report")
+          assert get!(mine["id"])["last_report"] == "from scope"
+
+          # Outside the scope, or without runner_access: unknown.
+          for t <- [other, hidden] do
+            assert {true, message} =
+                     call(client, "task_update", %{"task_id" => t["id"], "report" => "no"})
+
+            assert message =~ "unknown task"
+          end
+
+          # task_get and task_list stay refused for scoped principals.
+          assert {true, message} = call(client, "task_get", %{"task_id" => mine["id"]})
+          assert message =~ "scope_unsupported"
+        end
+
+        test "a scope's label selector lets its worker report on a labelled task" do
+          task = start!("labelled", runner_access: true, labels: %{"team" => "x"})
+          finish!(task)
+          {:ok, scope} = Server.Scope.new("w", %{"agent_labels" => %{"team" => "x"}})
+          {:ok, other} = Server.Scope.new("v", %{"agent_labels" => %{"team" => "y"}})
+
+          assert {false, _} =
+                   call(scoped(scope), "task_update", %{"task_id" => task["id"], "report" => "ok"})
+
+          assert {true, _} =
+                   call(scoped(other), "task_update", %{"task_id" => task["id"], "report" => "no"})
+
+          assert get!(task["id"])["last_report"] == "ok"
+        end
+
+        test "with a session agent, a scoped worker reports only on that agent's task" do
+          mine = start!("mine", runner_access: true)
+          other = start!("other", runner_access: true)
+          for t <- [mine, other], do: finish!(t)
+
+          {:ok, scope} =
+            Server.Scope.new("w", %{
+              "agents" => [mine["agent"], other["agent"]],
+              "session_agent" => mine["agent"]
+            })
+
+          client = scoped(scope)
+
+          assert {false, _} =
+                   call(client, "task_update", %{"task_id" => mine["id"], "report" => "ok"})
+
+          assert {true, message} =
+                   call(client, "task_update", %{"task_id" => other["id"], "report" => "no"})
+
+          assert message =~ "unknown task"
+          assert get!(other["id"])["last_report"] != "no"
+        end
+
+        test "a scope's reach follows the task agent's launch" do
+          task = start!("x", runner_access: true)
+          finish!(task)
+          {:ok, scope} = Server.Scope.new("w", %{"agents" => [task["agent"]]})
+          {:ok, _} = Server.task_close(task["id"], "done")
+
+          assert {:error, {:unknown_task, _}} =
+                   Server.task_update(task["id"], scope: scope, report: "late")
+        end
+
+        test "an in-VM caller limits the update to its session agent's task" do
+          mine = start!("mine", runner_access: true)
+          other = start!("other", runner_access: true)
+          for t <- [mine, other], do: finish!(t)
+
+          assert {:ok, _} =
+                   Server.task_update(mine["id"],
+                     actor: :runner,
+                     session_agent: mine["agent"],
+                     report: "ok"
+                   )
+
+          assert {:error, {:unknown_task, id}} =
+                   Server.task_update(other["id"],
+                     actor: :runner,
+                     session_agent: mine["agent"],
+                     report: "no"
+                   )
+
+          assert id == other["id"]
+
+          # Admin callers are limited the same way when they name one.
+          assert {:error, {:unknown_task, _}} =
+                   Server.task_update(other["id"], session_agent: mine["agent"], report: "no")
+
+          # The option and a scope's binding both apply.
+          {:ok, scope} =
+            Server.Scope.new("w", %{
+              "agents" => [mine["agent"], other["agent"]],
+              "session_agent" => other["agent"]
+            })
+
+          assert {:error, {:unknown_task, _}} =
+                   Server.task_update(mine["id"],
+                     scope: scope,
+                     session_agent: mine["agent"],
+                     report: "no"
+                   )
+
+          assert {:error, {:invalid_task, _}} =
+                   Server.task_update(mine["id"], session_agent: :mine, report: "x")
+        end
+
+        test "the plain runner still reports on any task it reaches", %{runner: runner} do
+          a = start!("a", runner_access: true)
+          b = start!("b", runner_access: true)
+          for t <- [a, b], do: finish!(t)
+
+          for t <- [a, b] do
+            assert {false, _} =
+                     call(runner, "task_update", %{"task_id" => t["id"], "report" => "any"})
+          end
         end
 
         test "a runner reaches only tasks whose agent it may reach", %{runner: runner} do

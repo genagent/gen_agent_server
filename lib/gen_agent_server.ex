@@ -1227,14 +1227,46 @@ defmodule GenAgentServer do
   Experimental. The worker's report on its task: `:state` (`"working"`,
   `"needs_input"`, `"ready_for_review"` or `"stopped"`), `:report`, `:question`,
   `:options` (the answers offered) and `:outputs` (`[%{label, url}]`).
-  `actor: :runner` limits this to tasks whose agent runners may reach.
+
+  Who may report:
+
+    * `actor: :runner` limits this to tasks whose agent runners may reach.
+      The plain runner carries no caller identity, so it can report on any
+      such task, not only its own.
+    * `scope: scope` (a `GenAgentServer.Scope`) limits it to tasks whose
+      agent the scope reaches (its `agents` or `agent_labels`, with
+      `runner_access`), on the agent's current launch. With the scope's
+      `session_agent` set, only that agent's task.
+    * `session_agent: name` limits any caller to the task whose agent is
+      `name`: for an in-VM caller that knows which agent is calling.
+
+  A task the caller may not report on is `{:error, {:unknown_task, id}}`.
   """
   def task_update(task_id, opts) do
     input = task_input(opts, [:state, :report, :question, :options, :outputs])
-    role = task_role(opts[:actor])
-    message = &{:update, &1["task_id"], Map.delete(&1, "task_id"), role}
-    task_call(Map.put(input, :task_id, task_id), message, opts)
+
+    role =
+      case opts[:scope] do
+        %Scope{} = scope -> {:scope, scope}
+        _ -> task_role(opts[:actor])
+      end
+
+    # Both the option and the scope's binding apply when both are given.
+    bound = if match?(%Scope{}, opts[:scope]), do: opts[:scope].session_agent
+    sessions = Enum.reject([opts[:session_agent], bound], &is_nil/1)
+
+    if Enum.all?(sessions, &is_binary/1) do
+      message = &{:update, &1["task_id"], Map.delete(&1, "task_id"), role, sessions}
+      task_call(Map.put(input, :task_id, task_id), message, opts)
+    else
+      {:error, {:invalid_task, "session_agent must be an agent name"}}
+    end
   end
+
+  @doc false
+  # Agents (with their current launch) that `scope` reaches.
+  def scope_incarnations(%Scope{} = scope, opts \\ []),
+    do: GenServer.call(manager(opts), {:scoped_incarnations, scope}, @call)
 
   @doc """
   Experimental. While the task's job is unfinished, send `text` with

@@ -129,9 +129,15 @@ defmodule GenAgentServer.Tasks do
 
   def handle_call({:list, attrs, role}, _from, s), do: {:reply, list_tasks(s, attrs, role), s}
 
-  def handle_call({:update, id, attrs, role}, _from, s) do
+  def handle_call({:update, id, attrs, role}, from, s),
+    do: handle_call({:update, id, attrs, role, []}, from, s)
+
+  # `sessions`: the calling agent, when known (from the caller and from its
+  # scope); only the task of that agent may be updated.
+  def handle_call({:update, id, attrs, role, sessions}, _from, s) do
     reply =
       with {:ok, task} <- fetch(s, id, role),
+           :ok <- own_task(task, sessions),
            :ok <- open(task),
            {:ok, new} <- apply_update(s, task, attrs),
            {:ok, new} <- save(s, task, new) do
@@ -571,6 +577,19 @@ defmodule GenAgentServer.Tasks do
     end
   end
 
+  defp visible(tasks, s, {:scope, scope}) do
+    with %{} = reachable <-
+           call(fn -> GenAgentServer.scope_incarnations(scope, server: s.server) end) do
+      {:ok, Enum.filter(tasks, &same_launch?(&1, reachable[&1["agent"]]))}
+    end
+  end
+
+  defp own_task(task, sessions) do
+    if Enum.all?(sessions, &(&1 == task["agent"])),
+      do: :ok,
+      else: {:error, {:unknown_task, task["id"]}}
+  end
+
   # A missing identity never matches, not even another missing one.
   defp same_launch?(%{"incarnation" => inc}, current) when is_binary(inc), do: inc == current
   defp same_launch?(_task, _current), do: false
@@ -674,8 +693,8 @@ defmodule GenAgentServer.Tasks do
 
   defp reachable(_s, _task, :admin), do: :ok
 
-  defp reachable(s, task, :runner) do
-    case visible([task], s, :runner) do
+  defp reachable(s, task, role) do
+    case visible([task], s, role) do
       {:ok, []} -> {:error, :unreachable}
       {:ok, _} -> :ok
       error -> error
@@ -887,17 +906,23 @@ defmodule GenAgentServer.Tasks do
   # Tasks recorded before labels existed read as having none.
   defp public(_s, task, :admin), do: task |> Map.drop(@private) |> Map.put_new("labels", %{})
 
-  defp public(s, task, :runner) do
+  # A scoped caller gets the runner projection, with parents it reaches.
+  defp public(s, task, {:scope, _} = role) do
     task = task |> Map.drop(@private ++ @content) |> Map.put_new("labels", %{})
-    %{task | "parent_id" => visible_parent(s, task["parent_id"])}
+    %{task | "parent_id" => visible_parent(s, task["parent_id"], role)}
   end
 
-  # A parent the runner cannot reach looks like no parent.
-  defp visible_parent(_s, nil), do: nil
+  defp public(s, task, :runner) do
+    task = task |> Map.drop(@private ++ @content) |> Map.put_new("labels", %{})
+    %{task | "parent_id" => visible_parent(s, task["parent_id"], :runner)}
+  end
 
-  defp visible_parent(s, id) do
+  # A parent the caller cannot reach looks like no parent.
+  defp visible_parent(_s, nil, _role), do: nil
+
+  defp visible_parent(s, id, role) do
     with {:ok, %{} = parent} <- s.mod.get(s.ref, id),
-         :ok <- reachable(s, parent, :runner) do
+         :ok <- reachable(s, parent, role) do
       id
     else
       _ -> nil

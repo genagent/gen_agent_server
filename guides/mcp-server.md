@@ -233,7 +233,8 @@ are redacted, errors carry no backend text). The scope then narrows it:
 | Full job details | jobs created with the runner token (not a principal's) | only the jobs it created |
 | `submit`, `agent_notify` | reachable agents | agents in scope |
 | `job_cancel` | jobs of reachable agents | its own jobs, and jobs it can read on agents in scope |
-| `agent_message`, `hook_event`, `monitor`, `usage`, `task_get`, `task_list`, `task_update` | allowed | refused with `scope_unsupported` (not scope-aware yet) |
+| `task_update` | tasks whose agent it reaches (any of them: the runner token carries no caller identity) | tasks whose agent launch it reaches; with `session_agent`, only that agent's task |
+| `agent_message`, `hook_event`, `monitor`, `usage`, `task_get`, `task_list` | allowed | refused with `scope_unsupported` (not scope-aware yet) |
 
 Configure them with `--principals-file PATH` (or
 `GEN_AGENT_SERVER_PRINCIPALS_FILE`); an admin token is required:
@@ -662,14 +663,20 @@ of a task they cannot reach. The jobs of a task agent follow the task: while a
 runner cannot reach it (also once it is closed), `job_list`, `job_get`,
 `job_wait`, `job_cancel` and `usage` leave them out. A worker that calls
 `task_update` with the runner token therefore needs its task started with
-`runner_access: true`, and a persona that gives it this server's MCP tools. The
-first prompt ends with a line naming the task id and the tool to report with:
+`runner_access: true`, and a persona that gives it this server's MCP tools.
+The runner token says nothing about which agent is calling, so a worker
+holding it can report on any task a runner reaches, not only its own. A
+scoped principal reports only on tasks whose agent its scope reaches (its
+`agents` or `agent_labels`, with `runner_access`), and with `session_agent`
+set only on that agent's task. An in-VM caller that knows the calling agent
+passes `session_agent:` to `task_update/2` for the same limit. The first
+prompt ends with a line naming the task id and the tool to report with:
 `task_update`, or the `:task_report_tool` library option when an embedding
 application serves the report under its own name and calls `task_update/2`
-itself (with `actor: :runner`, or its own check that the caller is the task's
-worker). The option changes only that line; this server's tool keeps its name,
-and `serve` has no setting for it. With the option set, the worker needs the
-application's tool instead of this server's.
+itself (with `actor: :runner`, `scope:` or `session_agent:`, or its own check
+that the caller is the task's worker). The option changes only that line;
+this server's tool keeps its name, and `serve` has no setting for it. With the
+option set, the worker needs the application's tool instead of this server's.
 
 Events (`task.created`, `task.working`, `task.needs_input`,
 `task.ready_for_review`, `task.stopped`, `task.done`, `task.dropped`, and
