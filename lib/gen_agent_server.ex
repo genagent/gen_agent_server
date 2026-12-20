@@ -1455,11 +1455,29 @@ defmodule GenAgentServer do
   Experimental. While the task's job is unfinished, send `text` with
   `message/3` and return its route. Otherwise submit it as the next prompt
   (route `"prompt"`), which clears the question. Option `:from`.
+
+  Option `:expected_question` makes `text` an answer to that question: the
+  task's current question must equal it exactly (the text `task_get/2`
+  returns), or nothing is sent and the result is
+  `{:error, :question_changed}`. A task with no current question never
+  matches. The check and the send happen in one call of the task process,
+  so a worker report that lands in between cannot let the answer reach a
+  newer question.
   """
   def task_message(task_id, text, opts \\ []) do
     with :ok <- unsupported(opts, "task_message") do
-      input = %{task_id: task_id, text: text, from: opts[:from]}
-      task_call(input, &{:message, &1["task_id"], &1["text"], &1["from"]}, opts)
+      input = %{
+        task_id: task_id,
+        text: text,
+        from: opts[:from],
+        expected_question: opts[:expected_question]
+      }
+
+      task_call(
+        input,
+        &{:message, &1["task_id"], &1["text"], &1["from"], &1["expected_question"]},
+        opts
+      )
     end
   end
 

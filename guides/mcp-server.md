@@ -643,10 +643,21 @@ new agent receives the text.
 | `task_get` | admin, runner | The record, its job's status and its last 10 events. |
 | `task_list` | admin, runner | Compact rows by `state`, `tag`, `owner`, `updated_since`, newest first. |
 | `task_update` | admin, runner, scoped (see Scoped principals) | The worker's report: `state`, `report` (4 KiB), `question` (1 KiB), up to 8 `options` of 200 bytes, up to 20 `outputs` of `{label, url}`. `report_key` is the key in the worker's prompt: required for runner and scoped callers. |
-| `task_message` | admin | While the job is unfinished, `agent_message`; otherwise the next prompt. |
+| `task_message` | admin | While the job is unfinished, `agent_message`; otherwise the next prompt. With `expected_question`, only if that is still the task's question (see below). |
 | `task_stop` | admin | Cancel the job, state `stopped`. |
 | `task_close` | admin | `done` or `dropped`, with an optional `note`; stops the job and the agent. |
 | `task_changes` | admin | Events after a `cursor`; without one, a snapshot of open tasks and a cursor. |
+
+To answer a `needs_input` question, pass the question with the answer as
+`expected_question`, exactly as `task_get` returned it. If the task's current
+question is different, or it has none (answered, cleared, or the job ended
+and the task stopped), nothing is sent and the error is `question_changed`;
+read the task again and decide. The match is on the exact text (tasks have
+no question id or revision). The check and the send are one step of the
+task process, which also handles the worker's `task_update`, so a report
+that lands after you read the task cannot let your answer reach a newer
+question. Without `expected_question`, `task_message` sends whatever the
+question is.
 
 `labels` on `task_start` are the task agent's labels, validated as on
 `agent_start` and set when it starts, so the first job and every later one

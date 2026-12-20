@@ -128,6 +128,10 @@ defmodule GenAgentServer.PublicError do
     do: "the server did not answer in time; the outcome is unknown, so check before retrying"
 
   def describe(:task_closed), do: "the task is closed and accepts no further changes"
+
+  def describe(:question_changed),
+    do: "the task's question is no longer the expected one; nothing was sent"
+
   def describe({:invalid_task, message}) when is_binary(message), do: message
 
   def describe(:idempotency_conflict),

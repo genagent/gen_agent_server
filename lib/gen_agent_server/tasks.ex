@@ -150,8 +150,8 @@ defmodule GenAgentServer.Tasks do
     {:reply, reply, s}
   end
 
-  def handle_call({:message, id, text, from}, _from, s),
-    do: {:reply, message(s, id, text, from), s}
+  def handle_call({:message, id, text, from, expected}, _from, s),
+    do: {:reply, message(s, id, text, from, expected), s}
 
   def handle_call({:stop, id, reason}, _from, s), do: {:reply, stop(s, id, reason), s}
 
@@ -513,17 +513,34 @@ defmodule GenAgentServer.Tasks do
 
   # --------------------------------------------------- message, stop, close
 
-  defp message(s, id, text, from) do
+  # With `expected`, the text answers that question: it is checked here, in
+  # the same call as the send, so a worker report that lands first (it is
+  # handled by this process too) makes the answer refused, not misdirected.
+  defp message(s, id, text, from, expected) do
     with {:ok, text} <- prompt(text),
+         {:ok, expected} <- expected_question(expected),
          {:ok, task} <- fetch(s, id, :admin),
          :ok <- open(task),
          :ok <- own_agent(s, task) do
       # The job can end at any time: settle again before "job_id" is replaced.
-      if live?(s, task),
-        do: deliver(s, task, text, from),
-        else: resume(s, settle(s, task), text)
+      if live?(s, task) do
+        with :ok <- same_question(task, expected), do: deliver(s, task, text, from)
+      else
+        settled = settle(s, task)
+        with :ok <- same_question(settled, expected), do: resume(s, settled, text)
+      end
     end
   end
+
+  defp expected_question(value), do: optional(value, "expected_question", @question_bytes)
+
+  # Exact text, as task_get returns it. No current question never matches.
+  defp same_question(_task, nil), do: :ok
+
+  defp same_question(%{"question" => current}, expected) when is_binary(current),
+    do: if(current == expected, do: :ok, else: {:error, :question_changed})
+
+  defp same_question(_task, _expected), do: {:error, :question_changed}
 
   defp deliver(s, task, text, from) do
     opts = [from: from, incarnation: task["incarnation"], server: s.server]

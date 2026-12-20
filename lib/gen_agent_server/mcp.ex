@@ -916,11 +916,17 @@ if Code.ensure_loaded?(Snodo.Server) do
       argument("task_id", :string, required: true)
       argument("text", :string, required: true)
       argument("from", :string, description: "Sender label for a message to a running turn.")
+
+      argument("expected_question", :string,
+        description:
+          "The question this text answers, exactly as task_get returns it. If the task's current question differs (or it has none), nothing is sent and the error is question_changed."
+      )
+
       @impl true
       def call(%{"task_id" => id, "text" => text} = a, ctx),
         do:
           GenAgentServer.MCP.Helpers.admin(ctx, "task_message", fn ->
-            opts = GenAgentServer.MCP.Helpers.task_opts(a, [:from])
+            opts = GenAgentServer.MCP.Helpers.task_opts(a, [:from, :expected_question])
             GenAgentServer.MCP.Helpers.reply(GenAgentServer.task_message(id, text, opts))
           end)
     end

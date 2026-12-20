@@ -77,6 +77,18 @@ defmodule GenAgentServer.TasksCase do
         key
       end
 
+      # Waits until `pid` (suspended) holds `n` messages.
+      defp wait_queued(pid, n) do
+        case Process.info(pid, :message_queue_len) do
+          {:message_queue_len, len} when len >= n ->
+            :ok
+
+          _ ->
+            Process.sleep(5)
+            wait_queued(pid, n)
+        end
+      end
+
       defp collect_trace(pid, acc) do
         receive do
           {:trace, ^pid, :receive, msg} -> collect_trace(pid, [msg | acc])
@@ -1145,6 +1157,155 @@ defmodule GenAgentServer.TasksCase do
 
           assert_receive {:deliver, "steer", :join, "boss"}
           assert length(Server.list_jobs()) == 2
+        end
+
+        test "expected_question: an exact match is answered" do
+          task = finish!(start!("first"))
+          {:ok, _} = Server.task_update(task["id"], state: "needs_input", question: "which?")
+
+          assert {:ok, %{"route" => "prompt", "job_id" => job_id}} =
+                   Server.task_message(task["id"], "this one", expected_question: "which?")
+
+          assert {:ok, _} = Server.await(job_id, 5_000)
+          assert get!(task["id"])["question"] == nil
+        end
+
+        test "expected_question: another question, or none, refuses and sends nothing" do
+          task = finish!(start!("first"))
+          jobs = length(Server.list_jobs())
+
+          # No current question.
+          assert {:error, :question_changed} =
+                   Server.task_message(task["id"], "a", expected_question: "which?")
+
+          {:ok, _} = Server.task_update(task["id"], state: "needs_input", question: "which?")
+
+          for other <- ["which", "which? ", "Which?"] do
+            assert {:error, :question_changed} =
+                     Server.task_message(task["id"], "a", expected_question: other)
+          end
+
+          assert length(Server.list_jobs()) == jobs
+          assert %{"question" => "which?", "job_id" => job_id} = get!(task["id"])
+          assert job_id == task["job_id"]
+        end
+
+        test "expected_question must be non-empty text" do
+          task = finish!(start!("first"))
+
+          for bad <- ["", 1, ["q"], String.duplicate("x", 4097)] do
+            assert {:error, {:invalid_task, message}} =
+                     Server.task_message(task["id"], "a", expected_question: bad)
+
+            assert message =~ "expected_question"
+          end
+        end
+
+        test "expected_question: a report landing after the snapshot refuses the old answer" do
+          task = finish!(start!("first"))
+          {:ok, _} = Server.task_update(task["id"], state: "needs_input", question: "old?")
+          snapshot = get!(task["id"])
+
+          # The worker asks again before the answer arrives.
+          {:ok, _} = Server.task_update(task["id"], state: "needs_input", question: "new?")
+
+          assert {:error, :question_changed} =
+                   Server.task_message(task["id"], "for old",
+                     expected_question: snapshot["question"]
+                   )
+
+          assert get!(task["id"])["question"] == "new?"
+        end
+
+        test "expected_question: the check and the send are one step of the task process" do
+          task = finish!(start!("first"))
+          {:ok, _} = Server.task_update(task["id"], state: "needs_input", question: "old?")
+          tasks = Process.whereis(GenAgentServer.Tasks)
+          jobs = length(Server.list_jobs())
+
+          # The worker's report is queued ahead of the answer: the answer sees
+          # the new question.
+          :ok = :sys.suspend(tasks)
+
+          report =
+            Task.async(fn ->
+              Server.task_update(task["id"], state: "needs_input", question: "new?")
+            end)
+
+          wait_queued(tasks, 1)
+
+          answer =
+            Task.async(fn ->
+              Server.task_message(task["id"], "for old", expected_question: "old?")
+            end)
+
+          wait_queued(tasks, 2)
+          :ok = :sys.resume(tasks)
+
+          assert {:ok, _} = Task.await(report)
+          assert {:error, :question_changed} = Task.await(answer)
+          assert length(Server.list_jobs()) == jobs
+
+          # Queued the other way round, the answer is sent and the report
+          # lands after it, on the task the answer resumed.
+          :ok = :sys.suspend(tasks)
+
+          answer =
+            Task.async(fn ->
+              Server.task_message(task["id"], "for new", expected_question: "new?")
+            end)
+
+          wait_queued(tasks, 1)
+
+          report =
+            Task.async(fn ->
+              Server.task_update(task["id"], state: "needs_input", question: "newer?")
+            end)
+
+          wait_queued(tasks, 2)
+          :ok = :sys.resume(tasks)
+
+          assert {:ok, %{"route" => "prompt"}} = Task.await(answer)
+          assert {:ok, _} = Task.await(report)
+          assert get!(task["id"])["question"] == "newer?"
+        end
+
+        test "expected_question applies to a live message too" do
+          Process.register(self(), :live_sink)
+          task = finish!(start!("warm up", persona: "talker"))
+          {:ok, _} = Server.task_message(task["id"], "slow:500")
+          {:ok, _} = Server.task_update(task["id"], state: "needs_input", question: "q?")
+
+          assert {:error, :question_changed} =
+                   Server.task_message(task["id"], "no", expected_question: "other?")
+
+          refute_received {:deliver, "no", _, _}
+
+          assert {:ok, %{"route" => "live"}} =
+                   Server.task_message(task["id"], "yes", expected_question: "q?")
+
+          assert_receive {:deliver, "yes", _, _}
+        end
+
+        test "expected_question over MCP", %{admin: admin} do
+          task = finish!(start!("first"))
+          {:ok, _} = Server.task_update(task["id"], state: "needs_input", question: "which?")
+
+          assert {:ok, %{"isError" => true} = result} =
+                   Snodo.Client.call_tool(admin, "task_message", %{
+                     "task_id" => task["id"],
+                     "text" => "a",
+                     "expected_question" => "other"
+                   })
+
+          assert inspect(result) =~ "no longer the expected one"
+
+          assert {:ok, %{"isError" => false}} =
+                   Snodo.Client.call_tool(admin, "task_message", %{
+                     "task_id" => task["id"],
+                     "text" => "a",
+                     "expected_question" => "which?"
+                   })
         end
 
         test "reports when the running agent cannot take a message" do
