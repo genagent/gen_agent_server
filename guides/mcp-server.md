@@ -646,11 +646,14 @@ new agent receives the text.
 
 `labels` on `task_start` are the task agent's labels, validated as on
 `agent_start` and set when it starts, so the first job and every later one
-carry them, and `job_list` and `agent_list` filter by them. They are stored on
-the task, returned by `task_get` (`{}` for tasks from before labels) and part
-of what an `idempotency_key` compares. Unlike a `run` agent's, a task agent's
-labels can match a principal's `agent_labels` selector, since only an admin
-starts tasks; the agent still needs `runner_access: true` to be reached.
+carry them, and `job_list` and `agent_list` filter by them. They are part of
+what an `idempotency_key` compares. The task keeps the labels given at start
+and `task_get` returns them (`{}` for tasks from before labels); `agent_update`
+on the task agent changes its labels and those of later jobs, not the task's.
+Unlike a `run` agent's, a task agent's labels can match a principal's
+`agent_labels` selector, since only an admin starts tasks; the agent still
+needs `runner_access: true` to be reached. That gives the principal the agent
+and its jobs, not the `task_*` tools, which scoped principals cannot call yet.
 
 Runner clients see and update only tasks whose agent has `runner_access: true`,
 and do not get reports, questions, options or outputs back, nor the `parent_id`

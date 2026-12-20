@@ -57,6 +57,12 @@ defmodule GenAgentServer.TasksCase do
         get!(task["id"])
       end
 
+      defp canonical(%{} = map),
+        do: map |> Enum.map(fn {k, v} -> [to_string(k), canonical(v)] end) |> Enum.sort()
+
+      defp canonical(list) when is_list(list), do: Enum.map(list, &canonical/1)
+      defp canonical(value), do: value
+
       defp kinds(task), do: Enum.map(task["events"], & &1["kind"])
 
       defp call(client, tool, args) do
@@ -144,6 +150,39 @@ defmodule GenAgentServer.TasksCase do
 
           assert {:ok, %{"id" => ^id}} = Server.get_job(id, scope: scope)
           assert {:error, {:unknown_job, ^id}} = Server.get_job(id, scope: other)
+          assert {:ok, _} = Server.await(id, 5_000)
+          {:ok, _} = Server.task_close(task["id"], "done")
+          assert {:error, {:unknown_job, ^id}} = Server.get_job(id, scope: scope)
+        end
+
+        test "a scope's label selector does not reach a task agent without runner access" do
+          {:ok, scope} = Server.Scope.new("p", %{"agent_labels" => %{"team" => "x"}})
+          id = start!("closed", labels: %{"team" => "x"})["job_id"]
+          assert {:error, {:unknown_job, ^id}} = Server.get_job(id, scope: scope)
+        end
+
+        test "a task recorded before labels reads as having none and keeps its key" do
+          task = start!("old", idempotency_key: "k-old")
+          %{mod: mod, ref: ref} = :sys.get_state(Module.concat(Server, Tasks))
+          {:ok, stored} = mod.get(ref, task["id"])
+
+          # The hash the request had before labels existed.
+          legacy =
+            stored
+            |> Map.take(
+              ~w(title persona owner tags priority provider role parent_id idempotency_key)
+            )
+            |> Map.merge(%{"prompt" => "old", "options" => %{}, "runner_access" => false})
+            |> canonical()
+            |> JSON.encode!()
+            |> then(&:crypto.hash(:sha256, &1))
+            |> Base.encode16(case: :lower)
+
+          assert stored["idempotency_hash"] == legacy
+          :ok = mod.commit(ref, Map.delete(stored, "labels"), [])
+
+          assert get!(task["id"])["labels"] == %{}
+          assert start!("old", idempotency_key: "k-old")["id"] == task["id"]
         end
 
         test "without labels a task has none" do
@@ -197,7 +236,7 @@ defmodule GenAgentServer.TasksCase do
           assert {true, text} =
                    call(admin, "task_start", %{args | "labels" => %{"bad key" => "v"}})
 
-          assert text =~ "label"
+          assert text =~ GenAgentServer.PublicError.describe({:invalid_labels, {:key, "bad key"}})
         end
 
         test "leaves nothing behind when it is refused" do

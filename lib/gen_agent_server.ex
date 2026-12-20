@@ -1154,10 +1154,13 @@ defmodule GenAgentServer do
   `:labels` are the task agent's labels, set when it starts, so every job of
   the task carries them from the first one, as with `start_agent/2`. They are
   validated as agent labels (`{:error, {:invalid_labels, reason}}` before
-  anything is recorded), stored on the task and returned with it, and part of
-  the request an `:idempotency_key` compares. Unlike a run agent's, a task
-  agent's labels can match a scope's `agent_labels` selector: only an admin
-  starts tasks.
+  anything is recorded), and part of the request an `:idempotency_key`
+  compares. The task keeps the labels given at start and returns them (`%{}`
+  for tasks from before labels); `update_agent/2` on the task agent changes
+  its labels and those of later jobs, not the task's. Unlike a run agent's, a
+  task agent's labels can match a scope's `agent_labels` selector, since only
+  an admin starts tasks; the agent still needs `:runner_access` to be
+  reached.
   """
   def task_start(title, prompt, opts \\ []) do
     keys = ~w(persona owner tags priority provider role parent_id idempotency_key options

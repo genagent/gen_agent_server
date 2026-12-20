@@ -187,6 +187,9 @@ defmodule GenAgentServer.Tasks do
 
       payload = Map.merge(fields, %{"prompt" => prompt, "options" => options})
       payload = Map.put(payload, "runner_access", runner_access)
+      # No labels hashes as before labels existed, so a request repeated
+      # across the upgrade still finds its task.
+      payload = if labels == %{}, do: Map.delete(payload, "labels"), else: payload
 
       {:ok,
        %{
