@@ -523,12 +523,32 @@ defmodule GenAgentServer.Tasks do
          :ok <- open(task),
          :ok <- own_agent(s, task) do
       # The job can end at any time: settle again before "job_id" is replaced.
-      if live?(s, task) do
-        with :ok <- same_question(task, expected), do: deliver(s, task, text, from)
-      else
-        settled = settle(s, task)
-        with :ok <- same_question(settled, expected), do: resume(s, settled, text)
-      end
+      if live?(s, task),
+        do: send_live(s, task, text, from, expected),
+        else: answer_next(s, task, text, expected)
+    end
+  end
+
+  defp send_live(s, task, text, from, nil), do: deliver(s, task, text, from)
+
+  defp send_live(s, task, text, from, expected) do
+    with :ok <- same_question(task, expected), do: answer_live(s, task, text, from)
+  end
+
+  defp answer_next(s, task, text, expected) do
+    settled = settle(s, task)
+    with :ok <- same_question(settled, expected), do: resume(s, settled, text)
+  end
+
+  # An answer is read now or not at all: it joins the running turn, or, if
+  # the turn has just ended, becomes the next prompt (checked again against
+  # the settled task). It is never queued for a hook or a later turn, which
+  # the worker could read after asking another question.
+  defp answer_live(s, task, text, from) do
+    case deliver(s, task, text, from, join_only: true) do
+      {:error, :idle} -> answer_next(s, task, text, task["question"])
+      {:error, :not_live} -> {:error, {:delivery_failed, task["agent"], :not_live}}
+      other -> other
     end
   end
 
@@ -542,8 +562,8 @@ defmodule GenAgentServer.Tasks do
 
   defp same_question(_task, _expected), do: {:error, :question_changed}
 
-  defp deliver(s, task, text, from) do
-    opts = [from: from, incarnation: task["incarnation"], server: s.server]
+  defp deliver(s, task, text, from, extra \\ []) do
+    opts = [from: from, incarnation: task["incarnation"], server: s.server] ++ extra
 
     with {:ok, result} <- call(fn -> GenAgentServer.message(task["agent"], text, opts) end),
          do: {:ok, Map.put(result, "task_id", task["id"])}

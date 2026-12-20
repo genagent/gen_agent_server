@@ -130,7 +130,7 @@ defmodule GenAgentServer.PublicError do
   def describe(:task_closed), do: "the task is closed and accepts no further changes"
 
   def describe(:question_changed),
-    do: "the task's question is no longer the expected one; nothing was sent"
+    do: "the task's question is no longer the expected one; nothing was sent (question_changed)"
 
   def describe({:invalid_task, message}) when is_binary(message), do: message
 
@@ -167,6 +167,12 @@ defmodule GenAgentServer.PublicError do
   end
 
   defp delivery_failure(:halted), do: "the agent is halted; it was not sent"
+
+  defp delivery_failure(:not_live) do
+    "the running turn cannot take an answer now, and an answer with expected_question " <>
+      "is never queued; it was not sent, so try again when the task's job has finished"
+  end
+
   defp delivery_failure(:not_found), do: "the agent stopped; it was not sent"
 
   defp delivery_failure(_unknown),
