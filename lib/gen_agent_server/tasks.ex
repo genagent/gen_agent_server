@@ -546,19 +546,36 @@ defmodule GenAgentServer.Tasks do
   # the worker could read after asking another question.
   defp answer_live(s, task, text, from) do
     case deliver(s, task, text, from, join_only: true) do
-      {:error, :idle} -> answer_next(s, task, text, task["question"])
-      {:error, :not_live} -> {:error, {:delivery_failed, task["agent"], :not_live}}
+      {:error, :idle} -> after_turn(s, task, text)
+      {:error, :not_live} -> not_live(task)
       other -> other
     end
   end
 
+  # The agent has no turn running, but the task's job may not be over (still
+  # queued behind the concurrency limit, or its result not yet recorded): a
+  # prompt now would run beside it. Only a finished job lets the answer
+  # become the next prompt.
+  defp after_turn(s, task, text) do
+    settled = settle(s, task)
+
+    if settled["settled_job"] == settled["job_id"] or not running?(s, settled),
+      do: answer_next(s, settled, text, task["question"]),
+      else: not_live(settled)
+  end
+
+  defp not_live(task), do: {:error, {:delivery_failed, task["agent"], :not_live}}
+
   defp expected_question(value), do: optional(value, "expected_question", @question_bytes)
 
-  # Exact text, as task_get returns it. No current question never matches.
+  # Exact text, as task_get returns it, on a task still waiting for the
+  # answer (needs_input): a report that moves on but keeps the text has
+  # left the question behind. No current question never matches.
   defp same_question(_task, nil), do: :ok
 
-  defp same_question(%{"question" => current}, expected) when is_binary(current),
-    do: if(current == expected, do: :ok, else: {:error, :question_changed})
+  defp same_question(%{"state" => "needs_input", "question" => current}, expected)
+       when is_binary(current),
+       do: if(current == expected, do: :ok, else: {:error, :question_changed})
 
   defp same_question(_task, _expected), do: {:error, :question_changed}
 

@@ -649,10 +649,12 @@ new agent receives the text.
 | `task_changes` | admin | Events after a `cursor`; without one, a snapshot of open tasks and a cursor. |
 
 To answer a `needs_input` question, pass the question with the answer as
-`expected_question`, exactly as `task_get` returned it. If the task's current
-question is different, or it has none (cleared by a new state or by a next
-prompt, or the job ended and the task stopped), nothing is sent and the
-error is `question_changed`; read the task again and decide. The match is on
+`expected_question`, exactly as `task_get` returned it. The task must still be
+in `needs_input` with that question. If its question is different, it has
+none (cleared by a new state or by a next prompt, or the job ended and the
+task stopped), or it has moved to another state while keeping the text,
+nothing is sent and the error is `question_changed` (the MCP error text ends
+in `(question_changed)`); read the task again and decide. The match is on
 the exact text (tasks have no question id or revision). The check and the
 send are one step of the task process, which also handles the worker's
 `task_update`, so a report the server received after you read the task
@@ -663,8 +665,11 @@ An answer with `expected_question` is read at once or not sent: it joins the
 running turn (route `live`) or, when the job has finished, becomes the next
 prompt (route `prompt`, which clears the question). It is never queued for
 a hook or a later turn, where the worker could read it after asking another
-question: if the running turn cannot take it, the error is
-`delivery_failed` with kind `not_live`, and nothing is sent. A `live` answer
+question. It becomes the next prompt only once the task's job has finished:
+a job still queued (behind the concurrency limit) or whose result is not yet
+recorded would run beside it. When the answer can be neither, the error is
+`delivery_failed` with kind `not_live` (the MCP error text ends in
+`(delivery_failed: not_live)`), and nothing is sent; try again later. A `live` answer
 does not clear the question, so the same `expected_question` still matches
 until the worker reports; it does not detect an answer already given.
 

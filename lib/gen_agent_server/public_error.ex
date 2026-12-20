@@ -62,6 +62,12 @@ defmodule GenAgentServer.PublicError do
     do:
       "agent #{inspect(label(agent))} does not have hooks enabled; use submit (a new prompt) or agent_notify (an event) instead"
 
+  def describe({:delivery_failed, agent, :not_live}) do
+    "agent #{inspect(label(agent))}: the running turn cannot take an answer now, and an " <>
+      "answer with expected_question is never queued; it was not sent, so try again when " <>
+      "the task's job has finished (delivery_failed: not_live)"
+  end
+
   def describe({:delivery_failed, agent, kind}) do
     "live delivery to agent #{inspect(label(agent))} failed: #{delivery_failure(kind)}. " <>
       "No other route was tried, so the message is never delivered twice"
@@ -167,11 +173,6 @@ defmodule GenAgentServer.PublicError do
   end
 
   defp delivery_failure(:halted), do: "the agent is halted; it was not sent"
-
-  defp delivery_failure(:not_live) do
-    "the running turn cannot take an answer now, and an answer with expected_question " <>
-      "is never queued; it was not sent, so try again when the task's job has finished"
-  end
 
   defp delivery_failure(:not_found), do: "the agent stopped; it was not sent"
 

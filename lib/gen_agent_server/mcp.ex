@@ -917,10 +917,11 @@ if Code.ensure_loaded?(Snodo.Server) do
       argument("text", :string, required: true)
       argument("from", :string, description: "Sender label for a message to a running turn.")
 
-      argument("expected_question", :string,
-        description:
-          "The question this text answers, exactly as task_get returns it. If the task's current question differs (or it has none), nothing is sent and the error is question_changed."
-      )
+      argument("expected_question", %{
+        "type" => ["string", "null"],
+        "description" =>
+          "The question this text answers, exactly as task_get returns it, on a task in needs_input. If the task's question differs, it has none, or it is not in needs_input, nothing is sent and the error ends in (question_changed). If the running turn cannot take the answer now, nothing is sent and the error ends in (delivery_failed: not_live). null: no check."
+      })
 
       @impl true
       def call(%{"task_id" => id, "text" => text} = a, ctx),

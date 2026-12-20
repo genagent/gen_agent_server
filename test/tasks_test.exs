@@ -1308,6 +1308,59 @@ defmodule GenAgentServer.TasksCase do
           assert length(Server.list_jobs()) == 1
         end
 
+        test "expected_question: the question must still be awaited (needs_input)" do
+          task = finish!(start!("first"))
+          {:ok, _} = Server.task_update(task["id"], state: "needs_input", question: "q?")
+          # A report that moves on but keeps the question's text.
+          {:ok, _} = Server.task_update(task["id"], state: "ready_for_review", question: "q?")
+          jobs = length(Server.list_jobs())
+
+          assert {:error, :question_changed} =
+                   Server.task_message(task["id"], "a", expected_question: "q?")
+
+          assert length(Server.list_jobs()) == jobs
+          assert %{"state" => "ready_for_review", "question" => "q?"} = get!(task["id"])
+        end
+
+        test "expected_question: a job still queued behind the limit is not_live", %{opts: opts} do
+          stop_supervised!(Server)
+          start_supervised!({Server, Keyword.put(opts, :max_concurrent, 1)})
+          Process.register(self(), :live_sink)
+
+          task = finish!(start!("warm up", persona: "talker"))
+          {:ok, _} = Server.start_agent("hog", persona: "worker")
+          {:ok, hog} = Server.submit("hog", "slow:3000")
+
+          # The task's next job waits for the slot; its agent has no turn.
+          {:ok, %{"route" => "prompt", "job_id" => queued}} =
+            Server.task_message(task["id"], "next")
+
+          assert {:ok, %{"status" => "queued"}} = Server.get_job(queued)
+          {:ok, _} = Server.task_update(task["id"], state: "needs_input", question: "q?")
+          jobs = length(Server.list_jobs())
+
+          assert {:error, {:delivery_failed, _, :not_live}} =
+                   Server.task_message(task["id"], "a", expected_question: "q?")
+
+          assert length(Server.list_jobs()) == jobs
+          assert get!(task["id"])["job_id"] == queued
+          {:ok, _} = Server.cancel(hog)
+        end
+
+        test "expected_question may be null over MCP, and not_live is named", %{admin: admin} do
+          task = finish!(start!("first"))
+
+          assert {:ok, %{"isError" => false}} =
+                   Snodo.Client.call_tool(admin, "task_message", %{
+                     "task_id" => task["id"],
+                     "text" => "a",
+                     "expected_question" => nil
+                   })
+
+          assert GenAgentServer.PublicError.describe({:delivery_failed, "x", :not_live}) =~
+                   ~r/\(delivery_failed: not_live\)$/
+        end
+
         test "expected_question over MCP", %{admin: admin} do
           task = finish!(start!("first"))
           {:ok, _} = Server.task_update(task["id"], state: "needs_input", question: "which?")
