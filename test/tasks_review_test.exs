@@ -546,6 +546,41 @@ defmodule GenAgentServer.TasksIdentityTest do
     assert length(Server.list_jobs()) == jobs
   end
 
+  # Fresh review of #242, finding 1: a job already settled is not settled
+  # again.
+  test "a checked answer to a question kept across a restart (lost job)", %{tmp_dir: dir} do
+    opts =
+      opts(
+        task_store: {Server.TaskStore.SQLite, path: Path.join(dir, "tasks.db")},
+        job_store: {Server.JobStore.File, path: Path.join(dir, "jobs")},
+        store: {Server.Store.File, path: Path.join(dir, "agents.json")}
+      )
+
+    start_supervised!({Server, opts})
+    {:ok, task} = Server.task_start("t", "slow:30000", persona: "worker")
+    {:ok, _} = Server.task_update(task["id"], state: "needs_input", question: "q?")
+    :ok = stop_supervised(Server)
+    start_supervised!({Server, opts})
+
+    assert [%{"status" => "lost"}] = Server.list_jobs()
+    assert {:ok, %{"state" => "needs_input", "question" => "q?"}} = Server.task_get(task["id"])
+
+    assert {:ok, %{"route" => "prompt"}} =
+             Server.task_message(task["id"], "a", expected_question: "q?")
+  end
+
+  test "a checked answer after a cancelled job and a new question" do
+    boot([])
+    {:ok, task} = Server.task_start("t", "slow:30000", persona: "worker")
+    {:ok, _} = Server.cancel(task["job_id"])
+    {:ok, _} = Server.await(task["job_id"], 5_000)
+    assert {:ok, %{"state" => "stopped"}} = Server.task_get(task["id"])
+    {:ok, _} = Server.task_update(task["id"], state: "needs_input", question: "q?")
+
+    assert {:ok, %{"route" => "prompt"}} =
+             Server.task_message(task["id"], "a", expected_question: "q?")
+  end
+
   # Waits for the restarted task process.
   defp restarted do
     case Server.task_list() do

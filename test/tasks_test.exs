@@ -1299,7 +1299,7 @@ defmodule GenAgentServer.TasksCase do
           refute_received {:deliver, _, _, _}
         end
 
-        test "expected_question: an answer is never queued for a later read" do
+        test "expected_question: a running job without live delivery is not_live" do
           # No live delivery for this agent: without expected_question the
           # text would go to a hook queue (here: hooks not enabled).
           task = start!("slow:2000")

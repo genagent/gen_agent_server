@@ -643,7 +643,7 @@ new agent receives the text.
 | `task_get` | admin, runner | The record, its job's status and its last 10 events. |
 | `task_list` | admin, runner | Compact rows by `state`, `tag`, `owner`, `updated_since`, newest first. |
 | `task_update` | admin, runner, scoped (see Scoped principals) | The worker's report: `state`, `report` (4 KiB), `question` (1 KiB), up to 8 `options` of 200 bytes, up to 20 `outputs` of `{label, url}`. `report_key` is the key in the worker's prompt: required for runner and scoped callers. |
-| `task_message` | admin | While the job is unfinished, `agent_message`; otherwise the next prompt. With `expected_question`, only if that is still the task's question (see below). |
+| `task_message` | admin | While the job is unfinished, `agent_message`; otherwise the next prompt. With `expected_question`, only if that is still the task's question, and only as the next prompt once the job has finished (see below). |
 | `task_stop` | admin | Cancel the job, state `stopped`. |
 | `task_close` | admin | `done` or `dropped`, with an optional `note`; stops the job and the agent. |
 | `task_changes` | admin | Events after a `cursor`; without one, a snapshot of open tasks and a cursor. |
@@ -670,8 +670,8 @@ question. It is never queued for a hook either. While the job is running,
 queued behind the concurrency limit, or finished but not yet recorded, the
 error is `delivery_failed` with kind `not_live` (the MCP error text ends in
 `(delivery_failed: not_live)`) and nothing is sent; try again once the job
-has finished. A worker that asks a question and ends its turn is answered at
-once. If the finished job's outcome cannot be saved, the answer is refused
+has finished. A worker that asks a question and ends its turn can be
+answered as soon as its finished job is recorded. If the finished job's outcome cannot be saved, the answer is refused
 with `task_store_failed` instead of being checked against the record that
 was not updated.
 

@@ -541,13 +541,20 @@ defmodule GenAgentServer.Tasks do
   # reports the write), and text the turn misses is read in a later one,
   # possibly after another question. A settle that cannot be saved refuses
   # the answer rather than checking the record it failed to update.
+  # The job is read once, before settling: a job seen finished stays
+  # finished, so the settle that follows sees its outcome.
   defp answer(s, task, text, expected) do
-    with {:ok, settled} <- settle_saved(s, task),
-         :ok <- same_question(settled, expected) do
-      if settled["settled_job"] != settled["job_id"] and running?(s, settled),
-        do: {:error, {:delivery_failed, settled["agent"], :not_live}},
-        else: resume(s, settled, text)
-    end
+    with :ok <- same_question(task, expected),
+         :ok <- job_finished(s, task),
+         {:ok, settled} <- settle_saved(s, task),
+         :ok <- same_question(settled, expected),
+         do: resume(s, settled, text)
+  end
+
+  defp job_finished(s, task) do
+    if running?(s, task),
+      do: {:error, {:delivery_failed, task["agent"], :not_live}},
+      else: :ok
   end
 
   defp expected_question(value), do: optional(value, "expected_question", @question_bytes)
@@ -985,15 +992,36 @@ defmodule GenAgentServer.Tasks do
     do: call(fn -> GenAgentServer.cancel(job_id, server: s.server) end)
 
   # Applies the outcome of the task's latest job, once.
-  defp settle(_s, %{"state" => state} = task) when state in @closed, do: task
-  # A start runs within one call, so one seen afterwards was cut short.
-  defp settle(s, %{"state" => "not_started"} = task), do: interrupt_start(s, task)
-  defp settle(_s, %{"job_id" => id, "settled_job" => id} = task), do: task
-
   defp settle(s, task) do
+    case settle_saved(s, task) do
+      {:ok, task} -> task
+      {:error, _} -> task
+    end
+  end
+
+  # As settle/2, but a failed save is an error instead of the old record.
+  defp settle_saved(_s, %{"state" => state} = task) when state in @closed, do: {:ok, task}
+  # A start runs within one call, so one seen afterwards was cut short.
+  defp settle_saved(s, %{"state" => "not_started"} = task), do: {:ok, interrupt_start(s, task)}
+  defp settle_saved(_s, %{"job_id" => id, "settled_job" => id} = task), do: {:ok, task}
+
+  defp settle_saved(s, task) do
     case finished(s, task["job_id"]) do
-      nil -> task
-      outcome -> apply_outcome(s, task, outcome)
+      nil ->
+        {:ok, task}
+
+      {job, code} ->
+        case save(s, task, outcome(task, job, code)) do
+          {:ok, new} ->
+            {:ok, new}
+
+          # finished/2 may have taken the notification: put it back, so the
+          # outcome is tried again (once, by handle_info) and not lost if the
+          # job is evicted meanwhile.
+          {:error, _} = error ->
+            send(self(), {:task_job_finished, job, code})
+            error
+        end
     end
   end
 
@@ -1011,20 +1039,6 @@ defmodule GenAgentServer.Tasks do
         case GenAgentServer.job_record(id, server: s.server) do
           {%{"status" => status}, _code} = outcome when status in @terminal -> outcome
           _ -> nil
-        end
-    end
-  end
-
-  # As settle/2, but a failed save is an error instead of the old record.
-  defp settle_saved(s, task) do
-    case finished(s, task["job_id"]) do
-      nil ->
-        {:ok, task}
-
-      {job, code} ->
-        case save(s, task, outcome(task, job, code)) do
-          {:ok, new} -> {:ok, new}
-          {:error, _} = error -> error
         end
     end
   end
