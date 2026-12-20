@@ -179,6 +179,9 @@ defmodule GenAgentServer.RunnerView do
     if Keyword.has_key?(opts, :role),
       do: raise(ArgumentError, "RunnerView takes :actor (:admin or :runner), not :role")
 
+    unless is_nil(opts[:scope]) or match?(%Scope{}, opts[:scope]),
+      do: raise(ArgumentError, "scope: must be a GenAgentServer.Scope or nil")
+
     case Keyword.get(opts, :actor, :runner) do
       actor when actor in [:admin, :runner] ->
         Keyword.put(opts, :actor, actor)

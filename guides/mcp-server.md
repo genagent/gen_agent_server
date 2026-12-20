@@ -677,8 +677,11 @@ that process cannot hold it.
 
 If that first prompt never ran (an interrupted start, or its job ended
 before it started), the next `task_message` prompt gets the closing line
-with a new key, which replaces the stored hash; the first key no longer
-matches.
+with a new key. Its hash replaces the stored one before that prompt is
+submitted, and the first key no longer matches. Whether the job carrying the
+key started is recorded on the task when that job settles, so the key is
+sent again even after the job is swept; a job adopted on recovery becomes
+the one carrying the key.
 
 - Runner and scoped callers must pass it as `report_key`. Admin callers may
   leave it out, and a key that is given must be the task's whoever gives it.
@@ -689,11 +692,12 @@ matches.
   it: its session holds the first prompt, and admins steer it with
   `task_message`.
 - The key is never returned: not by `task_get`, `task_list`, task changes or
-  events, and not in job previews. When a job's last reply becomes the
-  task's report (the worker sent none), a `report_key "..."` in it is
-  replaced with `report_key "[redacted]"`. Job results are content runners
-  do not get; an agent that repeats its prompt repeats the key into its job
-  result, which admins can read and the file job store keeps.
+  events, and not in job previews. The task's key, wherever it appears in a
+  report or question (given to `task_update`, or a job's last reply that
+  becomes the report), is replaced with `[redacted]` before it is stored.
+  Job results are content runners do not get; an agent that repeats its
+  prompt repeats the key into its job result, which admins can read and the
+  file job store keeps.
 - What a worker does with the key is up to it. A worker that passes its
   instructions to a `run` or `submit` of its own, with the runner token,
   puts the key in a job every runner may read. The closing line asks it not

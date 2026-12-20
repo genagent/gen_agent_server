@@ -628,14 +628,9 @@ defmodule GenAgentServer.TasksCase do
           task = finish!(start!("x", runner_access: true))
 
           for bad <- [%{"agents" => [task["agent"]]}, "w", [agents: []]] do
-            assert {:error, {:invalid_task, message}} =
-                     Server.task_update(task["id"],
-                       report_key: key(task),
-                       scope: bad,
-                       report: "no"
-                     )
-
-            assert message =~ "scope"
+            assert_raise ArgumentError, ~r/scope/, fn ->
+              Server.task_update(task["id"], report_key: key(task), scope: bad, report: "no")
+            end
           end
 
           assert get!(task["id"])["last_report"] != "no"
@@ -915,6 +910,27 @@ defmodule GenAgentServer.TasksCase do
           k = key(task)
           assert get!(task["id"])["last_report"] =~ ~s(report_key "[redacted]")
           refute inspect(get!(task["id"])) =~ k
+
+          # The exact key, anywhere in an explicit report or question.
+          for text <- [~s({"report_key":"#{k}"}), "key=#{k}.", k] do
+            {:ok, _} =
+              Server.task_update(task["id"],
+                actor: :runner,
+                report_key: k,
+                report: text,
+                question: text,
+                state: "needs_input"
+              )
+
+            stored = get!(task["id"])
+            refute inspect(stored) =~ k
+            assert stored["last_report"] =~ "[redacted]"
+          end
+
+          # Other key-shaped text is left alone.
+          other = String.duplicate("a", 24)
+          {:ok, _} = Server.task_update(task["id"], report: other)
+          assert get!(task["id"])["last_report"] == other
         end
 
         test "the key is kept as a hash, and the job's prompt preview leaves it out" do

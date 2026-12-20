@@ -281,6 +281,25 @@ These are the rules the MCP adapter applies to runner responses. The
 facade's `get_job/2`, `await/3` and `list_jobs/1` also take `actor:
 :runner` and `scope:`, for visibility alone, and return jobs as stored.
 
+### `scope:` in the Elixir API
+
+Every public `GenAgentServer` function that takes options handles `scope:`
+in one of three ways, and none runs as admin when given one:
+
+- **Applies it**, as the MCP adapter does for that principal: persona and
+  agent reads, `notify/3`, `submit/3`, `ask/3`, `run/2`, `await/3`,
+  `get_job/2`, `list_jobs/1`, `list_job_summaries/2`,
+  `job_labels_visible?/2`, `cancel/2` and `task_update/2`.
+- **Refuses it** with `{:error, {:scope_unsupported, name}}`: admin writes
+  (personas, agents), `message/3`, `hook_event/3`, `capacity/1`,
+  `monitor/1`, `usage/1`, `job_changes/1`, `subscribe_job_changes/1`,
+  `unsubscribe_job_changes/2`, and every task function but `task_update/2`.
+- **Ignores it**: internal predicates that read no caller identity and
+  answer the same whoever calls.
+
+A `scope:` that is not a `GenAgentServer.Scope` (a decoded config map, for
+example) raises `ArgumentError` in every function, `RunnerView` included.
+
 ## Stores
 
 `GenAgentServer.Store.File` (JSON file, atomic writes, mode 0600) and

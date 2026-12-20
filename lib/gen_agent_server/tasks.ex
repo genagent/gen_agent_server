@@ -42,7 +42,8 @@ defmodule GenAgentServer.Tasks do
   # The worker's report key is stored only as `report_key_hash`; the key
   # itself lives only in the call that submits the prompt carrying it.
   # `key_job` is that prompt's job. Neither is ever returned.
-  @private ~w(report_job settled_job idempotency_hash incarnation report_key_hash key_job)
+  # `key_delivered` records, when `key_job` settles, whether it started.
+  @private ~w(report_job settled_job idempotency_hash incarnation report_key_hash key_job key_delivered)
   # Free text a runner does not get back, as with admin job results.
   @content ~w(last_report question options outputs idempotency_key close_note)
   @row ~w(id title state owner tags priority updated_at)
@@ -421,6 +422,7 @@ defmodule GenAgentServer.Tasks do
 
     with :ok <- if(given == %{}, do: invalid("nothing to update"), else: :ok),
          {:ok, changes} <- update_fields(given),
+         changes = redact_fields(changes, task),
          :ok <- can_work(s, task, changes["state"]) do
       new = Map.merge(task, changes)
 
@@ -437,6 +439,12 @@ defmodule GenAgentServer.Tasks do
 
       {:ok, new}
     end
+  end
+
+  defp redact_fields(changes, task) do
+    Enum.reduce(~w(last_report question), changes, fn field, acc ->
+      if is_binary(acc[field]), do: Map.update!(acc, field, &redact(&1, task)), else: acc
+    end)
   end
 
   defp update_fields(given) do
@@ -525,27 +533,16 @@ defmodule GenAgentServer.Tasks do
   # The key itself is not kept, so that prompt carries a new one, replacing
   # the stored hash. A task from before report keys gets the line without one.
   defp resume(s, task, text) do
-    {prompt, task} =
-      cond do
-        not key_undelivered?(s, task) ->
-          {text, task}
+    with {:ok, prompt, task} <- resume_prompt(s, task, text),
+         {:ok, job_id} <- submit(s, task, prompt, text) do
+      keyed? = prompt != text
 
-        Map.has_key?(task, "report_key_hash") ->
-          key = new_key()
-          note = worker_note(task["id"], s.report_tool, key)
-          {text <> note, %{task | "report_key_hash" => key_hash(key)}}
-
-        true ->
-          {text <> worker_note(task["id"], s.report_tool, nil), task}
-      end
-
-    keyed? = prompt != text
-
-    with {:ok, job_id} <- submit(s, task, prompt, text) do
       new = clear_question(%{task | "state" => "working", "job_id" => job_id})
 
       new =
-        if keyed? and Map.has_key?(new, "key_job"), do: %{new | "key_job" => job_id}, else: new
+        if keyed? and Map.has_key?(new, "report_key_hash"),
+          do: new |> Map.put("key_job", job_id) |> Map.delete("key_delivered"),
+          else: new
 
       case save(s, task, new) do
         {:ok, _} ->
@@ -555,6 +552,25 @@ defmodule GenAgentServer.Tasks do
           cancel(s, job_id)
           error
       end
+    end
+  end
+
+  # The new key's hash is saved before the prompt carrying it is submitted,
+  # so no prompt ever carries a key the store does not match.
+  defp resume_prompt(s, task, text) do
+    cond do
+      not key_undelivered?(s, task) ->
+        {:ok, text, task}
+
+      Map.has_key?(task, "report_key_hash") ->
+        key = new_key()
+        keyed = %{task | "report_key_hash" => key_hash(key)}
+
+        with {:ok, saved} <- save(s, task, keyed),
+             do: {:ok, text <> worker_note(task["id"], s.report_tool, key), saved}
+
+      true ->
+        {:ok, text <> worker_note(task["id"], s.report_tool, nil), task}
     end
   end
 
@@ -792,6 +808,7 @@ defmodule GenAgentServer.Tasks do
   # Was the prompt carrying the closing line never run? No job yet (an
   # interrupted start), or its job ended before it started.
   defp key_undelivered?(_s, %{"job_id" => nil}), do: true
+  defp key_undelivered?(_s, %{"key_delivered" => delivered}), do: not delivered
   defp key_undelivered?(_s, %{"key_job" => nil}), do: false
 
   defp key_undelivered?(s, %{"key_job" => job_id}) when is_binary(job_id) do
@@ -917,7 +934,16 @@ defmodule GenAgentServer.Tasks do
     end
   end
 
-  defp outcome(task, %{"status" => "completed"} = job, _code) do
+  defp outcome(task, job, code), do: task |> key_delivery(job) |> settled_outcome(job, code)
+
+  # When the job carrying the key settles, whether it ever started: one that
+  # did not gets the key again on the next prompt, even once it is swept.
+  defp key_delivery(%{"key_job" => id} = task, %{"id" => id} = job),
+    do: Map.put(task, "key_delivered", not is_nil(job["started_at"]))
+
+  defp key_delivery(task, _job), do: task
+
+  defp settled_outcome(task, %{"status" => "completed"} = job, _code) do
     new = %{task | "settled_job" => job["id"]}
 
     new =
@@ -926,13 +952,13 @@ defmodule GenAgentServer.Tasks do
         else: %{
           new
           | "last_report" =>
-              job |> get_in(["result", "text"]) |> redact() |> bounded(@report_bytes)
+              job |> get_in(["result", "text"]) |> redact(task) |> bounded(@report_bytes)
         }
 
     if task["state"] == "working", do: %{new | "state" => "ready_for_review"}, else: new
   end
 
-  defp outcome(task, %{"status" => status} = job, code) do
+  defp settled_outcome(task, %{"status" => status} = job, code) do
     clear_question(%{
       task
       | "state" => "stopped",
@@ -941,11 +967,16 @@ defmodule GenAgentServer.Tasks do
     })
   end
 
-  # A worker that repeats its prompt repeats its key: kept out of the report.
-  defp redact(text) when is_binary(text),
-    do: Regex.replace(~r/report_key "[A-Za-z0-9_-]{1,128}"/, text, ~s(report_key "[redacted]"))
+  # A worker that repeats its prompt, or writes its key into a report, would
+  # repeat the key: every key-shaped token whose hash is the task's is
+  # replaced, wherever it appears (quoted, in JSON, or bare).
+  defp redact(text, %{"report_key_hash" => hash}) when is_binary(text) and is_binary(hash) do
+    Regex.replace(~r/[A-Za-z0-9_-]{24}/, text, fn token ->
+      if :crypto.hash_equals(key_hash(token), hash), do: "[redacted]", else: token
+    end)
+  end
 
-  defp redact(text), do: text
+  defp redact(text, _task), do: text
 
   # A task left "working" with no job running cannot move again by itself.
   # Nothing is resubmitted.
@@ -970,6 +1001,7 @@ defmodule GenAgentServer.Tasks do
 
     if job do
       new = %{task | "state" => "working", "job_id" => job["id"], "updated_at" => now()}
+      new = if Map.has_key?(new, "key_job"), do: %{new | "key_job" => job["id"]}, else: new
       :ok = write(s, new, started_events(new))
       recover(s, new, job)
     else

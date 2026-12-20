@@ -100,13 +100,31 @@ defmodule GenAgentServer.TaskReportToolTest do
     {:ok, _} = Server.await(busy, 5_000)
 
     {:ok, stored} = mod.get(ref, task["id"])
-    :ok = mod.commit(ref, %{stored | "key_job" => never}, [])
+    # The task's own first job ran, and that was recorded when it settled.
+    assert stored["key_delivered"] == true
+    # As if the job carrying the key had been this one, read from the job.
+    :ok = mod.commit(ref, stored |> Map.put("key_job", never) |> Map.delete("key_delivered"), [])
 
     {:ok, %{"job_id" => next}} = Server.task_message(task["id"], "go on")
     {:ok, job} = Server.await(next, 5_000)
     [_, key] = Regex.run(~r/report_key "([^"]+)"/, job["result"]["text"])
     assert key != old_key
     assert {:ok, _} = Server.task_update(task["id"], report_key: key, report: "r")
+
+    # Recorded as not started when it settled: sent again even once the job
+    # itself is gone (swept).
+    {:ok, stored} = mod.get(ref, task["id"])
+
+    :ok =
+      mod.commit(ref, %{stored | "key_job" => "job_swept"} |> Map.put("key_delivered", false), [])
+
+    {:ok, %{"job_id" => again}} = Server.task_message(task["id"], "and on")
+    {:ok, job} = Server.await(again, 5_000)
+    [_, newer] = Regex.run(~r/report_key "([^"]+)"/, job["result"]["text"])
+    assert newer != key
+    {:ok, stored} = mod.get(ref, task["id"])
+    assert stored["key_job"] == again
+    refute Map.has_key?(stored, "key_delivered")
   end
 
   test "an invalid report tool name is refused at start" do
