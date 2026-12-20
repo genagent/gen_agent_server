@@ -809,7 +809,7 @@ defmodule GenAgentServer.JobStoreTest do
 
   # #218: the arbiter is claimed by id in the table Jobs captured at start, so
   # an arbiter of an earlier writer leaves nothing in its successor's table.
-  test "a writer killed during an acceptance write leaves no claim and no lost job", %{
+  test "a writer killed before its acceptance write lands leaves no claim and no lost job", %{
     opts: opts,
     path: path
   } do
@@ -818,6 +818,17 @@ defmodule GenAgentServer.JobStoreTest do
     caller = Task.async(fn -> catch_exit(Server.submit(@agent, "orphan")) end)
     assert_receive {:saving, writer}, 2000
     old_jobs = Process.whereis(Server.Jobs)
+
+    # The acceptance's deadline process, started for the old writer.
+    [arbiter] =
+      Enum.filter(Process.list(), fn pid ->
+        match?(
+          {:current_function, {Writer, :"-start_arbiter/5-fun-0-", _}},
+          Process.info(pid, :current_function)
+        )
+      end)
+
+    arbiter_mon = Process.monitor(arbiter)
 
     capture_log(fn ->
       :persistent_term.erase({Stalling, :stalled})
@@ -828,13 +839,17 @@ defmodule GenAgentServer.JobStoreTest do
       # The caller gets an answer or an exit, not a hang.
       case Task.await(caller, 3000) do
         {:error, :job_store_unavailable} -> :ok
-        {:ok, _} -> flunk("accepted by a writer that was killed before it wrote")
-        {_reason, _} -> :ok
+        {_reason, {GenServer, :call, _}} -> :ok
+        other -> flunk("unexpected answer: #{inspect(other)}")
       end
 
       # Under rest_for_one, Jobs restarts after the writer.
       await_replacement(old_jobs, 1000)
     end)
+
+    # The old deadline process claims at its deadline (500 ms): it must use
+    # the old writer's table, by id, and so leave nothing in the new one.
+    assert_receive {:DOWN, ^arbiter_mon, _, _, _}, 2000
 
     drain()
     new_writer = Process.whereis(writer_name())
