@@ -1274,24 +1274,32 @@ defmodule GenAgentServer.TasksCase do
           assert id == task["id"]
         end
 
-        test "expected_question applies to a live message too" do
+        test "expected_question: an answer never joins a running turn" do
+          # A live backend would take joined text, but whether the turn read
+          # it is not confirmed: the answer waits for the job to finish.
           Process.register(self(), :live_sink)
           task = finish!(start!("warm up", persona: "talker"))
-          {:ok, _} = Server.task_message(task["id"], "slow:2000")
+          {:ok, %{"job_id" => running}} = Server.task_message(task["id"], "slow:1000")
           {:ok, _} = Server.task_update(task["id"], state: "needs_input", question: "q?")
 
           assert {:error, :question_changed} =
                    Server.task_message(task["id"], "no", expected_question: "other?")
 
-          refute_received {:deliver, "no", _, _}
-
-          assert {:ok, %{"route" => "live"}} =
+          assert {:error, {:delivery_failed, _, :not_live}} =
                    Server.task_message(task["id"], "yes", expected_question: "q?")
 
-          assert_receive {:deliver, "yes", _, _}
+          refute_received {:deliver, _, _, _}
+
+          # Once the job has finished, the same answer is the next prompt.
+          {:ok, _} = Server.await(running, 5_000)
+
+          assert {:ok, %{"route" => "prompt"}} =
+                   Server.task_message(task["id"], "yes", expected_question: "q?")
+
+          refute_received {:deliver, _, _, _}
         end
 
-        test "expected_question: an answer is never queued for a later read" do
+        test "expected_question: a running job without live delivery is not_live" do
           # No live delivery for this agent: without expected_question the
           # text would go to a hook queue (here: hooks not enabled).
           task = start!("slow:2000")
@@ -1303,7 +1311,7 @@ defmodule GenAgentServer.TasksCase do
           assert agent == task["agent"]
 
           assert GenAgentServer.PublicError.describe({:delivery_failed, agent, :not_live}) =~
-                   "never queued"
+                   "only as the next prompt"
 
           assert length(Server.list_jobs()) == 1
         end

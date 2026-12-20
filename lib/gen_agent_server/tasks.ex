@@ -522,49 +522,40 @@ defmodule GenAgentServer.Tasks do
          {:ok, task} <- fetch(s, id, :admin),
          :ok <- open(task),
          :ok <- own_agent(s, task) do
-      # The job can end at any time: settle again before "job_id" is replaced.
-      if live?(s, task),
-        do: send_live(s, task, text, from, expected),
-        else: answer_next(s, task, text, expected)
+      if expected,
+        do: answer(s, task, text, expected),
+        else: steer(s, task, text, from)
     end
   end
 
-  defp send_live(s, task, text, from, nil), do: deliver(s, task, text, from)
-
-  defp send_live(s, task, text, from, expected) do
-    with :ok <- same_question(task, expected), do: answer_live(s, task, text, from)
+  # The job can end at any time: settle again before "job_id" is replaced.
+  defp steer(s, task, text, from) do
+    if live?(s, task),
+      do: deliver(s, task, text, from),
+      else: resume(s, settle(s, task), text)
   end
 
-  defp answer_next(s, task, text, expected) do
-    settled = settle(s, task)
-    with :ok <- same_question(settled, expected), do: resume(s, settled, text)
+  # An answer goes only as the next prompt, once the task's job has finished,
+  # checked against the settled task. It never joins a running turn: no
+  # backend confirms that the turn took joined text (a duplex session
+  # reports the write), and text the turn misses is read in a later one,
+  # possibly after another question. A settle that cannot be saved refuses
+  # the answer rather than checking the record it failed to update.
+  # The job is read once, before settling: a job seen finished stays
+  # finished, so the settle that follows sees its outcome.
+  defp answer(s, task, text, expected) do
+    with :ok <- same_question(task, expected),
+         :ok <- job_finished(s, task),
+         {:ok, settled} <- settle_saved(s, task),
+         :ok <- same_question(settled, expected),
+         do: resume(s, settled, text)
   end
 
-  # An answer is read now or not at all: it joins the running turn, or, if
-  # the turn has just ended, becomes the next prompt (checked again against
-  # the settled task). It is never queued for a hook or a later turn, which
-  # the worker could read after asking another question.
-  defp answer_live(s, task, text, from) do
-    case deliver(s, task, text, from, join_only: true) do
-      {:error, :idle} -> after_turn(s, task, text)
-      {:error, :not_live} -> not_live(task)
-      other -> other
-    end
+  defp job_finished(s, task) do
+    if running?(s, task),
+      do: {:error, {:delivery_failed, task["agent"], :not_live}},
+      else: :ok
   end
-
-  # The agent has no turn running, but the task's job may not be over (still
-  # queued behind the concurrency limit, or its result not yet recorded): a
-  # prompt now would run beside it. Only a finished job lets the answer
-  # become the next prompt.
-  defp after_turn(s, task, text) do
-    settled = settle(s, task)
-
-    if settled["settled_job"] == settled["job_id"] or not running?(s, settled),
-      do: answer_next(s, settled, text, task["question"]),
-      else: not_live(settled)
-  end
-
-  defp not_live(task), do: {:error, {:delivery_failed, task["agent"], :not_live}}
 
   defp expected_question(value), do: optional(value, "expected_question", @question_bytes)
 
@@ -579,8 +570,8 @@ defmodule GenAgentServer.Tasks do
 
   defp same_question(_task, _expected), do: {:error, :question_changed}
 
-  defp deliver(s, task, text, from, extra \\ []) do
-    opts = [from: from, incarnation: task["incarnation"], server: s.server] ++ extra
+  defp deliver(s, task, text, from) do
+    opts = [from: from, incarnation: task["incarnation"], server: s.server]
 
     with {:ok, result} <- call(fn -> GenAgentServer.message(task["agent"], text, opts) end),
          do: {:ok, Map.put(result, "task_id", task["id"])}
@@ -1001,15 +992,36 @@ defmodule GenAgentServer.Tasks do
     do: call(fn -> GenAgentServer.cancel(job_id, server: s.server) end)
 
   # Applies the outcome of the task's latest job, once.
-  defp settle(_s, %{"state" => state} = task) when state in @closed, do: task
-  # A start runs within one call, so one seen afterwards was cut short.
-  defp settle(s, %{"state" => "not_started"} = task), do: interrupt_start(s, task)
-  defp settle(_s, %{"job_id" => id, "settled_job" => id} = task), do: task
-
   defp settle(s, task) do
+    case settle_saved(s, task) do
+      {:ok, task} -> task
+      {:error, _} -> task
+    end
+  end
+
+  # As settle/2, but a failed save is an error instead of the old record.
+  defp settle_saved(_s, %{"state" => state} = task) when state in @closed, do: {:ok, task}
+  # A start runs within one call, so one seen afterwards was cut short.
+  defp settle_saved(s, %{"state" => "not_started"} = task), do: {:ok, interrupt_start(s, task)}
+  defp settle_saved(_s, %{"job_id" => id, "settled_job" => id} = task), do: {:ok, task}
+
+  defp settle_saved(s, task) do
     case finished(s, task["job_id"]) do
-      nil -> task
-      outcome -> apply_outcome(s, task, outcome)
+      nil ->
+        {:ok, task}
+
+      {job, code} ->
+        case save(s, task, outcome(task, job, code)) do
+          {:ok, new} ->
+            {:ok, new}
+
+          # finished/2 may have taken the notification: put it back, so the
+          # outcome is tried again (once, by handle_info) and not lost if the
+          # job is evicted meanwhile.
+          {:error, _} = error ->
+            send(self(), {:task_job_finished, job, code})
+            error
+        end
     end
   end
 

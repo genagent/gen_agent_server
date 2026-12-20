@@ -319,6 +319,7 @@ defmodule GenAgentServer.CrashingTaskStore do
   # {:inject, fun} - as :before_events, running `fun` with the record first.
   # :fail_events - the first write with events returns an error.
   # :fail_after_first - every write but the first returns an error.
+  # {:fail_when, fun} - every write whose record `fun` accepts returns an error.
   @impl true
   # One clause per trip mode.
   # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
@@ -327,6 +328,9 @@ defmodule GenAgentServer.CrashingTaskStore do
       match?({:inject, _}, at) and events != [] and once?(trip) ->
         elem(at, 1).(record)
         raise "crash"
+
+      match?({:fail_when, _}, at) and elem(at, 1).(record) ->
+        {:error, :disk}
 
       at == :fail_events and events != [] and once?(trip) ->
         {:error, :disk}
@@ -517,6 +521,64 @@ defmodule GenAgentServer.TasksIdentityTest do
        path: Path.join(dir, "tasks.db"), trip: :atomics.new(1, []), at: at}
 
     boot(task_store: store)
+  end
+
+  # Finding 2 of #241
+  test "a checked answer is refused when the finished job's outcome cannot be saved",
+       %{tmp_dir: dir} do
+    # Saving the task as stopped (a cancelled or interrupted job's outcome) fails.
+    flaky(dir, {:fail_when, &(&1["state"] == "stopped")})
+    {:ok, task} = Server.task_start("t", "first", persona: "worker")
+    {:ok, _} = Server.await(task["job_id"], 5_000)
+    {:ok, %{"job_id" => job}} = Server.task_message(task["id"], "slow:5000")
+    {:ok, _} = Server.task_update(task["id"], state: "needs_input", question: "q?")
+    {:ok, _} = Server.cancel(job)
+    {:ok, %{"status" => status}} = Server.await(job, 5_000)
+    assert status in ["cancelled", "interrupted"]
+    jobs = length(Server.list_jobs())
+
+    # The stored record still holds the question the outcome would clear.
+    assert {:ok, %{"question" => "q?"}} = Server.task_get(task["id"])
+
+    assert {:error, {:task_store_failed, :disk}} =
+             Server.task_message(task["id"], "a", expected_question: "q?")
+
+    assert length(Server.list_jobs()) == jobs
+  end
+
+  # Fresh review of #242, finding 1: a job already settled is not settled
+  # again.
+  test "a checked answer to a question kept across a restart (lost job)", %{tmp_dir: dir} do
+    opts =
+      opts(
+        task_store: {Server.TaskStore.SQLite, path: Path.join(dir, "tasks.db")},
+        job_store: {Server.JobStore.File, path: Path.join(dir, "jobs")},
+        store: {Server.Store.File, path: Path.join(dir, "agents.json")}
+      )
+
+    start_supervised!({Server, opts})
+    {:ok, task} = Server.task_start("t", "slow:30000", persona: "worker")
+    {:ok, _} = Server.task_update(task["id"], state: "needs_input", question: "q?")
+    :ok = stop_supervised(Server)
+    start_supervised!({Server, opts})
+
+    assert [%{"status" => "lost"}] = Server.list_jobs()
+    assert {:ok, %{"state" => "needs_input", "question" => "q?"}} = Server.task_get(task["id"])
+
+    assert {:ok, %{"route" => "prompt"}} =
+             Server.task_message(task["id"], "a", expected_question: "q?")
+  end
+
+  test "a checked answer after a cancelled job and a new question" do
+    boot([])
+    {:ok, task} = Server.task_start("t", "slow:30000", persona: "worker")
+    {:ok, _} = Server.cancel(task["job_id"])
+    {:ok, _} = Server.await(task["job_id"], 5_000)
+    assert {:ok, %{"state" => "stopped"}} = Server.task_get(task["id"])
+    {:ok, _} = Server.task_update(task["id"], state: "needs_input", question: "q?")
+
+    assert {:ok, %{"route" => "prompt"}} =
+             Server.task_message(task["id"], "a", expected_question: "q?")
   end
 
   # Waits for the restarted task process.
