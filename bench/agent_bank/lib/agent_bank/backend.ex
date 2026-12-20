@@ -18,7 +18,9 @@ defmodule AgentBank.Backend do
   @type st :: term()
   @type ctx :: %{
           name: String.t(),
+          incarnation: pos_integer(),
           token: String.t(),
+          hook_token: String.t(),
           socket: Path.t(),
           client: Path.t(),
           agent: pid()
@@ -35,12 +37,19 @@ defmodule AgentBank.Backend do
   @callback ready?(st()) :: boolean()
   @callback handle_info(msg :: term(), st()) :: {:ok, st(), [event()]} | :unknown
   @callback respond(st(), request_id :: String.t(), :allow | :deny) ::
-              {:ok, st()} | {:error, term()}
+              {:ok, st()} | {:error, term()} | {:error, term(), st()}
   @callback set(st(), model :: String.t() | nil, effort :: String.t() | nil) :: {:ok, st()}
   @callback interrupt(st()) :: st()
   @callback kill(st()) :: st()
   @callback stop(st()) :: :ok
   @callback session_id(st()) :: String.t() | nil
+
+  @doc """
+  Whether a CLI exit, after a final assistant message, closes the turn on
+  its own. Only for a CLI that writes no closing record (headless Claude).
+  """
+  @callback settle_on_exit?(st(), exit_info :: term()) :: boolean()
+  @optional_callbacks settle_on_exit?: 2
 
   @doc "The backend module for `:headless` or `:tui`."
   @spec module(:headless | :tui | module()) :: module()
@@ -64,7 +73,8 @@ defmodule AgentBank.Backend do
 
   @doc "Environment that lets hook commands reach the bank."
   @spec hook_env(ctx()) :: %{String.t() => String.t()}
-  def hook_env(ctx), do: %{"AGENT_BANK_SOCK" => ctx.socket, "AGENT_BANK_TOKEN" => ctx.token}
+  def hook_env(ctx),
+    do: %{"AGENT_BANK_SOCK" => ctx.socket, "AGENT_BANK_TOKEN" => ctx.hook_token}
 
   @doc "The hook command for `event`."
   @spec hook_command(ctx(), String.t()) :: String.t()

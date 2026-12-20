@@ -4,7 +4,8 @@ defmodule AgentBank.Socket do
 
   One JSON line in, one JSON line out: `{"token", "op", "args"}`. The
   caller is the agent the token was issued to. `op: "hook"` forwards a CLI
-  hook to that agent's process and waits for its answer.
+  hook to that agent's process and waits for its answer; it takes only the
+  agent's hook token, and the other operations take only its agent token.
   """
   use GenServer
 
@@ -79,10 +80,12 @@ defmodule AgentBank.Socket do
   @doc false
   def handle(line) do
     with {:ok, %{"token" => token, "op" => op} = req} <- JSON.decode(line),
-         name when is_binary(name) <- Store.token_owner(token) do
+         {name, kind} <- Store.token_owner(token),
+         true <- op == "hook" == (kind == :hook) || :wrong_token do
       op(op, Map.get(req, "args") || %{}, name)
     else
       nil -> %{error: "unknown token"}
+      :wrong_token -> %{error: "token not valid for this op"}
       _ -> %{error: "bad request"}
     end
   rescue

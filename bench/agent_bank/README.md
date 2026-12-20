@@ -157,7 +157,7 @@ Three agents: `a` (Claude), `b` (Claude), `c` (Codex). Run once per backend.
    allows it and checks the file.
 6. `c` killed once its first output is seen, then prompted again: resumes the
    same session and recalls a canary word from an earlier turn.
-7. 30 minutes idle, then a prompt to every agent.
+7. 30 minutes idle (`--idle-min 30`), then a prompt to every agent. With the default `--idle-min 0` the step is reported as skipped.
 
 Every prompt asks for a unique marker in the reply, so a reply attributed
 to the wrong prompt is caught by the script, not only by the reader.

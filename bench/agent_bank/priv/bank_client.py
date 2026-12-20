@@ -99,8 +99,12 @@ def mcp():
             send({"jsonrpc": "2.0", "id": mid, "result": {"tools": tools}})
         elif method == "tools/call":
             params = msg.get("params") or {}
+            name = params.get("name")
             try:
-                reply = call(params.get("name"), params.get("arguments") or {})
+                if name not in {t[0] for t in TOOLS}:
+                    reply = {"error": "unknown tool %s" % name}
+                else:
+                    reply = call(name, params.get("arguments") or {})
             except OSError as e:
                 reply = {"error": "bank unreachable: %s" % e}
             reply = reply or {"error": "no reply"}

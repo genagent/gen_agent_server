@@ -36,13 +36,14 @@ for run <- runs do
   recs = run["records"]
   steps = run["steps"]
   passed = Enum.count(steps, & &1["ok"])
+  skipped = Enum.count(steps, & &1["skipped"])
   done = Enum.count(recs, &(&1["status"] == "done"))
   failed = Enum.count(recs, &(&1["status"] in ["failed", "interrupted"]))
   reply_of = recs |> Enum.map(& &1["reply_of"]) |> Enum.reject(&is_nil/1)
   dups = length(reply_of) - length(Enum.uniq(reply_of))
 
   IO.puts(
-    "| #{run["file"]} | #{passed}/#{length(steps)} | #{length(recs)} | #{done} | #{failed} | #{dups} | #{length(reply_of)} |"
+    "| #{run["file"]} | #{passed}/#{length(steps) - skipped}#{if skipped > 0, do: " (#{skipped} skipped)"} | #{length(recs)} | #{done} | #{failed} | #{dups} | #{length(reply_of)} |"
   )
 end
 
@@ -94,6 +95,10 @@ IO.puts("")
 
 for run <- runs, s <- run["steps"] do
   IO.puts(
-    "- #{run["file"]} step #{s["step"]}: #{if s["ok"], do: "pass", else: "FAIL"} #{String.slice(s["detail"], 0, 300)}"
+    "- #{run["file"]} step #{s["step"]}: #{cond do
+      s["skipped"] -> "skip"
+      s["ok"] -> "pass"
+      true -> "FAIL"
+    end} #{String.slice(s["detail"], 0, 300)}"
   )
 end

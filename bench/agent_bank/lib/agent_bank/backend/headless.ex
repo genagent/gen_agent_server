@@ -61,8 +61,12 @@ defmodule AgentBank.Backend.Headless do
     settings = CliEnv.claude_settings(st.ctx)
     mcp = JSON.encode!(%{"mcpServers" => %{"bank" => Backend.mcp_server(st.ctx)}})
 
+    # Resume only a session Claude actually created; a first launch that
+    # failed before writing it is retried as a fresh session.
     session =
-      if st.turns == 0, do: ["--session-id", st.session_id], else: ["--resume", st.session_id]
+      if File.exists?(CliEnv.claude_transcript(spec.cwd, st.session_id)),
+        do: ["--resume", st.session_id],
+        else: ["--session-id", st.session_id]
 
     args =
       ["-p"] ++
@@ -91,10 +95,10 @@ defmodule AgentBank.Backend.Headless do
 
     args =
       head ++
-        ["--skip-git-repo-check", "--dangerously-bypass-hook-trust", "--json"] ++
+        ["--skip-git-repo-check", "--json"] ++
         flag("-m", spec.model) ++
         CliEnv.codex_config_args(spec, st.ctx) ++
-        [text]
+        ["--", text]
 
     {CliEnv.find!("codex"), args, CliEnv.codex_env(st.ctx)}
   end
@@ -123,6 +127,11 @@ defmodule AgentBank.Backend.Headless do
   @impl true
   def ready?(%{port: port}), do: port == nil
 
+  # claude -p writes no closing record: its clean exit ends the turn.
+  @impl true
+  def settle_on_exit?(%{spec: %{provider: :claude}}, %{status: 0}), do: true
+  def settle_on_exit?(_st, _info), do: false
+
   @impl true
   def handle_info({port, {:data, data}}, %{port: port} = st) do
     st = %{st | stdout: st.stdout <> data}
@@ -144,16 +153,12 @@ defmodule AgentBank.Backend.Headless do
   def handle_info({:bank_hook, conn, ref, "SessionStart", p}, st) do
     send(conn, {:bank_reply, ref, ""})
 
-    st =
-      %{st | session_id: st.session_id || p["session_id"]}
-      |> then(
-        &if(is_binary(p["transcript_path"]),
-          do: %{&1 | transcript: p["transcript_path"]},
-          else: &1
-        )
-      )
-
-    {:ok, st, if(st.transcript, do: [{:transcript, st.transcript}], else: [])}
+    if own_session?(st, p) do
+      st = %{st | session_id: st.session_id || p["session_id"], transcript: p["transcript_path"]}
+      {:ok, st, [{:transcript, st.transcript}]}
+    else
+      {:ok, st, []}
+    end
   end
 
   def handle_info({:bank_hook, conn, ref, _event, _p}, st) do
@@ -162,6 +167,25 @@ defmodule AgentBank.Backend.Headless do
   end
 
   def handle_info(_, _), do: :unknown
+
+  # A SessionStart only counts for this agent's own session: the id must
+  # match the one the bank launched or parsed, and the transcript must be
+  # that session's file in the CLI's own directory.
+  defp own_session?(st, %{"session_id" => sid, "transcript_path" => path})
+       when is_binary(sid) and is_binary(path) do
+    expected = st.session_id || sid
+    dir = session_dir(st.spec)
+
+    sid == expected and String.starts_with?(Path.expand(path), dir <> "/") and
+      String.contains?(Path.basename(path), sid)
+  end
+
+  defp own_session?(_st, _p), do: false
+
+  defp session_dir(%{provider: :claude}), do: Path.expand(CliEnv.claude_config_dir())
+
+  defp session_dir(%{provider: :codex}),
+    do: Path.expand(Path.join(CliEnv.codex_home(), "sessions"))
 
   # codex exec --json prints thread.started with the session id first.
   defp codex_thread(%{spec: %{provider: :codex}, session_id: nil, stdout: out} = st) do
@@ -179,9 +203,15 @@ defmodule AgentBank.Backend.Headless do
       {nil, _} ->
         {:error, :stale}
 
+      # The hook's connection is gone (it timed out or the CLI died): the
+      # decision reached no one.
       {{conn, ref}, rest} ->
-        send(conn, {:bank_reply, ref, CliEnv.permission_output(st.spec.provider, decision)})
-        {:ok, %{st | requests: rest}}
+        if Process.alive?(conn) do
+          send(conn, {:bank_reply, ref, CliEnv.permission_output(st.spec.provider, decision)})
+          {:ok, %{st | requests: rest}}
+        else
+          {:error, :expired, %{st | requests: rest}}
+        end
     end
   end
 

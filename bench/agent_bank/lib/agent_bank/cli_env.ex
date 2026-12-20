@@ -21,14 +21,23 @@ defmodule AgentBank.CliEnv do
   def claude_config_dir,
     do: System.get_env("AGENT_BANK_CLAUDE_CONFIG_DIR") || TmexAgents.Claude.default_config_dir()
 
-  @doc "Codex's private home (shared with the tmex_agents Codex handler)."
+  @doc """
+  Codex's private home (shared with the tmex_agents Codex handler),
+  resolved, since hook trust entries are keyed by the hooks.json path Codex
+  reads.
+  """
   def codex_home do
-    System.get_env("AGENT_BANK_CODEX_HOME") ||
-      Path.join([
-        System.get_env("XDG_STATE_HOME") || Path.expand("~/.local/state"),
-        "tmex_agents",
-        "codex-live"
-      ])
+    dir =
+      System.get_env("AGENT_BANK_CODEX_HOME") ||
+        Path.join([
+          System.get_env("XDG_STATE_HOME") || Path.expand("~/.local/state"),
+          "tmex_agents",
+          "codex-live"
+        ])
+
+    File.mkdir_p!(dir)
+    {:ok, real} = TmexAgents.Claude.realpath(dir)
+    real
   end
 
   defp unset_env, do: Enum.map(@unset, &{&1, false})
@@ -83,7 +92,8 @@ defmodule AgentBank.CliEnv do
   end
 
   defp agent_dir(ctx) do
-    dir = Path.join(Path.dirname(ctx.socket), "agent-" <> ctx.name)
+    # The bank assigns the incarnation; the agent name never reaches a path.
+    dir = Path.join(Path.dirname(ctx.socket), "agent-#{ctx.incarnation}")
     File.mkdir_p!(dir)
     dir
   end
@@ -131,19 +141,49 @@ defmodule AgentBank.CliEnv do
 
   @doc """
   Make sure Codex's home has the bank hooks (`PermissionRequest`,
-  `SessionStart`). The client does nothing outside the bank (no
+  `SessionStart`), trusted. The client does nothing outside the bank (no
   `AGENT_BANK_TOKEN`), so other runs in the same home are unaffected.
+
+  Trust is the per-hook `trusted_hash` entry Codex writes when a person
+  approves a hook, for these hooks only, so `codex exec` needs no
+  `--dangerously-bypass-hook-trust` and a repository's own hooks still wait
+  for review.
   """
   @spec ensure_codex_hooks() :: :ok | {:error, term()}
   def ensure_codex_hooks do
-    file = Path.join(codex_home(), "hooks.json")
+    home = codex_home()
+    file = Path.join(home, "hooks.json")
 
-    current =
-      with {:ok, bin} <- File.read(file),
-           {:ok, %{} = m} <- JSON.decode(bin),
-           do: m,
-           else: (_ -> %{})
+    # The same lock the tmex_agents Codex handler takes for this file.
+    written =
+      :global.trans({{TmexAgents.Codex, :hooks, file}, self()}, fn ->
+        case read_hooks(file) do
+          {:ok, current} -> write_hooks(file, current)
+          {:error, _} = e -> e
+        end
+      end)
 
+    with :ok <- written, do: TmexAgents.Codex.trust_hooks(home, "bank_client.py")
+  end
+
+  # Only a missing file counts as empty; anything unreadable is left alone.
+  defp read_hooks(file) do
+    case File.read(file) do
+      {:ok, bin} ->
+        case JSON.decode(bin) do
+          {:ok, %{} = m} -> {:ok, m}
+          _ -> {:error, {:bad_hooks_json, file}}
+        end
+
+      {:error, :enoent} ->
+        {:ok, %{}}
+
+      {:error, reason} ->
+        {:error, {:hooks_json, file, reason}}
+    end
+  end
+
+  defp write_hooks(file, current) do
     hooks = Map.get(current, "hooks", %{})
 
     hooks =
@@ -169,8 +209,17 @@ defmodule AgentBank.CliEnv do
     if updated == current do
       :ok
     else
-      File.mkdir_p!(codex_home())
-      File.write(file, JSON.encode!(updated))
+      File.mkdir_p!(Path.dirname(file))
+      tmp = file <> ".bank-" <> Integer.to_string(System.unique_integer([:positive]))
+
+      mode =
+        file_mode(file)
+
+      with :ok <- File.touch(tmp),
+           :ok <- File.chmod(tmp, 0o600),
+           :ok <- File.write(tmp, JSON.encode!(updated)),
+           :ok <- File.chmod(tmp, mode),
+           do: File.rename(tmp, file)
     end
   end
 
@@ -191,5 +240,12 @@ defmodule AgentBank.CliEnv do
         "decision" => %{"behavior" => "deny", "message" => "Denied by the agent bank."}
       }
     })
+  end
+
+  defp file_mode(file) do
+    case File.stat(file) do
+      {:ok, %{mode: m}} -> Bitwise.band(m, 0o777)
+      _ -> 0o600
+    end
   end
 end

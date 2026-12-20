@@ -47,11 +47,14 @@ defmodule AgentBank.Store do
   @doc "Terminal statuses."
   def terminal, do: @terminal
 
-  @doc "Issue a token for an agent incarnation."
-  @spec issue_token(String.t()) :: String.t()
-  def issue_token(name) do
+  @doc """
+  Issue a token for an agent incarnation. `:agent` tokens go to the agent's
+  `bank` MCP server; `:hook` tokens go to its CLI's hook commands.
+  """
+  @spec issue_token(String.t(), :agent | :hook) :: String.t()
+  def issue_token(name, kind) when kind in [:agent, :hook] do
     token = Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false)
-    :ets.insert(@table, {{:token, token}, name})
+    :ets.insert(@table, {{:token, token}, {name, kind}})
     token
   end
 
@@ -62,11 +65,11 @@ defmodule AgentBank.Store do
     :ok
   end
 
-  @doc "The agent a token belongs to."
-  @spec token_owner(String.t()) :: String.t() | nil
+  @doc "The agent a token belongs to, and the token's kind."
+  @spec token_owner(String.t()) :: {String.t(), :agent | :hook} | nil
   def token_owner(token) do
     case :ets.lookup(@table, {:token, token}) do
-      [{_, name}] -> name
+      [{_, owner}] -> owner
       [] -> nil
     end
   end

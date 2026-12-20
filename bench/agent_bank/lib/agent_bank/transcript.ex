@@ -46,6 +46,10 @@ defmodule AgentBank.Transcript do
     [{:end, String.to_atom(sub), %{duration_ms: r["durationMs"]}}]
   end
 
+  # The interrupt record names the message it cut off.
+  defp record(:claude, %{"type" => "user", "interruptedMessageId" => _}),
+    do: [{:end, :interrupted, %{}}]
+
   defp record(:claude, %{"type" => "user", "message" => %{"content" => c}} = r) do
     cond do
       r["isMeta"] || r["isCompactSummary"] || r["isSynthetic"] -> []
@@ -121,7 +125,12 @@ defmodule AgentBank.Transcript do
       end)
       |> Enum.join("\n")
 
-    [{:text, p["id"], text, %{final?: p["phase"] == "final_answer", phase: p["phase"]}}]
+    turn_id = get_in(p, ["internal_chat_message_metadata_passthrough", "turn_id"])
+
+    [
+      {:text, p["id"], text,
+       %{final?: p["phase"] == "final_answer", phase: p["phase"], turn_id: turn_id}}
+    ]
   end
 
   defp record(:codex, %{"type" => "response_item", "payload" => %{"type" => t} = p})
@@ -136,7 +145,11 @@ defmodule AgentBank.Transcript do
 
   defp record(_, _), do: []
 
-  defp claude_user_text("[Request interrupted by user" <> _), do: [{:end, :interrupted, %{}}]
+  # Older files have no interruptedMessageId: only the exact marker counts.
+  defp claude_user_text(t)
+       when t in ["[Request interrupted by user]", "[Request interrupted by user for tool use]"],
+       do: [{:end, :interrupted, %{}}]
+
   defp claude_user_text("<" <> _), do: []
   defp claude_user_text(_), do: [{:turn_start, %{}}]
 
@@ -268,7 +281,13 @@ defmodule AgentBank.Transcript do
 
   defp add_event(%Turn{end: e} = t, _ev, _now) when e != nil, do: t
 
-  defp add_event(t, {:turn_start, d}, _), do: %{t | turn_id: d[:turn_id] || t.turn_id}
+  # The first task after dispatch is the prompt's turn; a later one (such as
+  # a background title task) does not take it over.
+  defp add_event(t, {:turn_start, d}, _), do: %{t | turn_id: t.turn_id || d[:turn_id]}
+
+  defp add_event(%Turn{turn_id: tid} = t, {:text, _, _, %{turn_id: other}}, _)
+       when is_binary(tid) and is_binary(other) and tid != other,
+       do: t
 
   defp add_event(t, {:text, mid, text, meta}, now) do
     first = t.first_text_at || now

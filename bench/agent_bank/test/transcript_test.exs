@@ -123,4 +123,45 @@ defmodule AgentBank.TranscriptTest do
     File.write!(path, "2\n", [:append])
     assert {_, ["new2"]} = Transcript.read(t)
   end
+
+  test "Codex: a second task does not take over the prompt's turn" do
+    ev = fn json -> Transcript.parse(:codex, json) end
+
+    msg = fn tid, text ->
+      ~s({"type":"response_item","payload":{"type":"message","role":"assistant","phase":"final_answer",) <>
+        ~s("content":[{"type":"output_text","text":"#{text}"}],) <>
+        ~s("internal_chat_message_metadata_passthrough":{"turn_id":"#{tid}"}}})
+    end
+
+    t =
+      Transcript.add(
+        Transcript.turn(:codex),
+        ev.(~s({"type":"event_msg","payload":{"type":"task_started","turn_id":"fg"}})) ++
+          ev.(~s({"type":"event_msg","payload":{"type":"task_started","turn_id":"bg"}})) ++
+          ev.(msg.("bg", "background")) ++
+          ev.(
+            ~s({"type":"event_msg","payload":{"type":"task_complete","turn_id":"bg","last_agent_message":"background"}})
+          ) ++
+          ev.(msg.("fg", "foreground")) ++
+          ev.(
+            ~s({"type":"event_msg","payload":{"type":"task_complete","turn_id":"fg","last_agent_message":"foreground"}})
+          ),
+        1
+      )
+
+    assert Transcript.reply(t) == "foreground"
+    assert Transcript.outcome(t) == :done
+  end
+
+  test "Claude: a prompt quoting the interrupt marker is not an interrupt" do
+    quoted =
+      ~s({"type":"user","message":{"content":"[Request interrupted by user] means what?"}})
+
+    assert [{:turn_start, _}] = Transcript.parse(:claude, quoted)
+
+    real =
+      ~s({"type":"user","interruptedMessageId":"m1","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}})
+
+    assert [{:end, :interrupted, _}] = Transcript.parse(:claude, real)
+  end
 end

@@ -78,9 +78,11 @@ defmodule B do
 
   def has?(rec, mark), do: is_binary(rec.reply) and String.contains?(rec.reply, mark)
 
-  def report(step, ok?, detail) do
-    IO.puts("step #{step}: #{if ok?, do: "PASS", else: "FAIL"} #{inspect(detail)}")
-    %{step: step, ok: ok?, detail: inspect(detail)}
+  # `:skip` marks a step that ran but could not show what it is for.
+  def report(step, ok?, detail, skip \\ false) do
+    label = if skip, do: "SKIP", else: if(ok?, do: "PASS", else: "FAIL")
+    IO.puts("step #{step}: #{label} #{inspect(detail)}")
+    %{step: step, ok: ok? and not skip, skipped: skip, detail: inspect(detail)}
   end
 
   # The model named on the last assistant message after a byte offset.
@@ -379,10 +381,15 @@ results =
 
     results ++
       [
-        B.report(7, Enum.all?(recs, fn {r, m} -> B.has?(r, m) end), %{
-          idle_min: idle_min,
-          replies: Enum.map(recs, fn {r, _} -> {r.to, r.status, r.reply} end)
-        })
+        B.report(
+          7,
+          Enum.all?(recs, fn {r, m} -> B.has?(r, m) end),
+          %{
+            idle_min: idle_min,
+            replies: Enum.map(recs, fn {r, _} -> {r.to, r.status, r.reply} end)
+          },
+          idle_min == 0
+        )
       ]
   else
     results

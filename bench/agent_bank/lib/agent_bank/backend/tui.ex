@@ -93,8 +93,11 @@ defmodule AgentBank.Backend.Tui do
 
   @impl true
   # After a crash: relaunch with resume, and send once the new TUI is ready.
+  # launch/1 subscribes before it reads the status, so a ready state is seen
+  # either here or as a later :state event.
   def dispatch(%{dead?: true} = st, text) do
     case launch(st) do
+      {:ok, %{info: %{status: :ready}} = st} -> {:ok, start_send(st, text)}
       {:ok, st} -> {:ok, %{st | pending_text: text}}
       {:error, reason} -> {:error, reason, st}
     end
@@ -151,8 +154,9 @@ defmodule AgentBank.Backend.Tui do
         st = refresh(st)
         {:ok, st, if(st.transcript, do: [{:transcript, st.transcript}], else: [])}
 
+      # The pending send belongs to the turn this exit fails.
       :exited ->
-        {:ok, %{st | dead?: true}, [{:exited, d}]}
+        {:ok, %{st | dead?: true, pending_text: nil}, [{:exited, d}]}
 
       :state when d.to == :ready and is_binary(st.pending_text) ->
         {:ok, start_send(st, st.pending_text), []}
@@ -206,17 +210,19 @@ defmodule AgentBank.Backend.Tui do
     end
   end
 
+  # Interrupt and kill end the current turn: drop a send still waiting for
+  # the relaunched TUI, so it cannot land after the turn settled.
   @impl true
   def interrupt(st) do
     _ = TmexAgents.interrupt(st.agent)
-    st
+    %{st | pending_text: nil}
   end
 
   # A crash: kill the pane's process tree.
   @impl true
   def kill(st) do
     _ = Tmex.kill(st.info.pane)
-    st
+    %{st | pending_text: nil}
   end
 
   @impl true

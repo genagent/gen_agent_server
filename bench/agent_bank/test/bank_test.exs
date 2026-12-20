@@ -113,4 +113,89 @@ defmodule AgentBankTest do
     assert %{status: :interrupted} = AgentBank.Store.get(id1)
     assert %{status: :failed, error: :stopped} = AgentBank.Store.get(id2)
   end
+
+  test "names and caps are validated at create" do
+    spec = %{provider: :claude, backend: FakeBackend, cwd: System.tmp_dir!()}
+
+    for bad <- ["../x", "a/b", "", String.duplicate("n", 40), ".hidden"] do
+      assert {:error, {:bad_spec, :name}} = AgentBank.agent_create(Map.put(spec, :name, bad))
+    end
+
+    assert {:error, {:bad_spec, :caps}} =
+             AgentBank.agent_create(Map.merge(spec, %{name: "v", caps: %{stop: "false"}}))
+
+    assert {:error, {:bad_spec, :caps}} =
+             AgentBank.agent_create(Map.merge(spec, %{name: "v", caps: %{prompt: "b"}}))
+  end
+
+  test "reply_to_me to itself does not crash the agent" do
+    create("me", %{prompt: ["me"]})
+    {:ok, id} = AgentBank.agent_prompt("me", "hi", as: "me", reply_to_me: true)
+    assert done(id).reply == "echo: hi"
+    Process.sleep(200)
+    back = Enum.find(AgentBank.Store.all(), &(Map.get(&1, :reply_of) == id))
+    assert done(back.id).status == :done
+    assert {:ok, _} = AgentBank.agent_status("me")
+  end
+
+  test "a reused name gets neither the old incarnation's replies nor its prompts" do
+    create("a", %{prompt: ["b"]})
+    create("b")
+    {:ok, id} = AgentBank.agent_prompt("b", "APPROVE", as: "a", reply_to_me: true)
+    Process.sleep(100)
+    :ok = AgentBank.agent_stop("a")
+    create("a", %{prompt: ["b"]})
+    assert {:error, :forbidden} = AgentBank.agent_wait(id, 0, as: "a")
+
+    {:ok, %{pending_requests: [req]}} = AgentBank.agent_status("b")
+    :ok = AgentBank.agent_respond("b", req.id, :allow)
+    assert done(id).status == :done
+    Process.sleep(200)
+    assert %{delivery: {:dropped, :recipient_stopped}} = AgentBank.Store.get(id)
+    refute Enum.any?(AgentBank.Store.all(), &(Map.get(&1, :reply_of) == id))
+  end
+
+  test "an unknown prompt id is not_found for agents" do
+    create("a")
+    assert {:error, :not_found} = AgentBank.agent_wait("p-999999", 0, as: "a")
+  end
+
+  test "queued reply_to_me prompts cancelled by stop still notify the sender" do
+    create("a", %{prompt: ["b"]})
+    create("b")
+    {:ok, _} = AgentBank.agent_prompt("b", "HANG")
+    {:ok, id} = AgentBank.agent_prompt("b", "queued", as: "a", reply_to_me: true)
+    Process.sleep(100)
+    :ok = AgentBank.agent_stop("b")
+    Process.sleep(200)
+    back = Enum.find(AgentBank.Store.all(), &(Map.get(&1, :reply_of) == id))
+    assert back.to == "a"
+    assert back.text =~ "failed"
+  end
+
+  test "agent_set during a turn waits for the turn to settle" do
+    create("t")
+    {:ok, id} = AgentBank.agent_prompt("t", "APPROVE")
+    Process.sleep(100)
+    :ok = AgentBank.agent_set("t", "m2", nil)
+    assert {:ok, %{model: nil, current: ^id}} = AgentBank.agent_status("t")
+    {:ok, %{pending_requests: [req]}} = AgentBank.agent_status("t")
+    :ok = AgentBank.agent_respond("t", req.id, :allow)
+    assert done(id).reply == "answered: allow"
+    Process.sleep(100)
+    assert {:ok, %{model: "m2"}} = AgentBank.agent_status("t")
+  end
+
+  test "the socket takes agent tokens for operations and hook tokens for hooks only" do
+    agent = AgentBank.Store.issue_token("x", :agent)
+    hook = AgentBank.Store.issue_token("x", :hook)
+    req = fn token, op -> JSON.encode!(%{token: token, op: op, args: %{}}) end
+
+    assert %{error: "token not valid for this op"} = AgentBank.Socket.handle(req.(agent, "hook"))
+
+    assert %{error: "token not valid for this op"} =
+             AgentBank.Socket.handle(req.(hook, "agent_list"))
+
+    assert %{ok: true} = AgentBank.Socket.handle(req.(agent, "agent_list"))
+  end
 end

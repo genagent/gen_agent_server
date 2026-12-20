@@ -21,6 +21,7 @@ defmodule AgentBank do
 
     with :ok <- check_spec(spec),
          :ok <- authorize(caller(opts), {:create, spec.caps}) do
+      spec = Map.put(spec, :incarnation, System.unique_integer([:positive, :monotonic]))
       if Agent.whereis(spec.name), do: {:error, :name_taken}, else: start(spec)
     end
   end
@@ -42,6 +43,7 @@ defmodule AgentBank do
          pid when is_pid(pid) <- Agent.whereis(to) || {:error, :not_found} do
       rec =
         new_record(to, text, from, Keyword.get(opts, :reply_to_me, false) and from != :operator)
+        |> Map.put(:from_inc, from != :operator && Agent.incarnation(from))
 
       :ok = Agent.enqueue(pid, rec)
       {:ok, rec.id}
@@ -50,16 +52,19 @@ defmodule AgentBank do
 
   @doc false
   # A reply-as-prompt: queued on `to` from `from`, without a caps check (the
-  # original prompt was checked).
-  def deliver(to, text, from, source_id) do
-    case Agent.whereis(to) do
-      nil ->
-        {:error, :recipient_stopped}
-
-      pid ->
+  # original prompt was checked). Only the incarnation `to_inc` that sent the
+  # original prompt gets it, and the enqueue does not block the caller, so
+  # two agents replying to each other (or one to itself) cannot deadlock.
+  def deliver(to, to_inc, text, from, source_id) do
+    case Agent.lookup(to) do
+      {pid, ^to_inc} ->
         rec = new_record(to, text, from, false) |> Map.put(:reply_of, source_id)
-        :ok = Agent.enqueue(pid, rec)
+        Store.put(rec)
+        Agent.enqueue_async(pid, rec)
         {:ok, rec.id}
+
+      _ ->
+        {:error, :recipient_stopped}
     end
   end
 
@@ -68,6 +73,7 @@ defmodule AgentBank do
       id: Store.next_id(),
       to: to,
       from: from,
+      from_inc: nil,
       text: text,
       reply_to_me: reply_to_me,
       status: :queued,
@@ -96,16 +102,26 @@ defmodule AgentBank do
       not is_integer(timeout_ms) or timeout_ms < 0 or timeout_ms > @max_wait_ms ->
         {:error, {:timeout_out_of_range, 0..@max_wait_ms}}
 
-      who != :operator and match?(%{from: f} when f != who, Store.get(id)) ->
-        {:error, :forbidden}
-
       who != :operator ->
-        Store.wait(id, 0)
+        own_status(Store.get(id), who)
 
       true ->
         Store.wait(id, timeout_ms)
     end
   end
+
+  # An agent sees only prompts its own incarnation sent, judged on one read.
+  defp own_status(nil, _who), do: {:error, :not_found}
+
+  defp own_status(%{from: who, from_inc: inc} = rec, who) when is_integer(inc) do
+    cond do
+      inc != Agent.incarnation(who) -> {:error, :forbidden}
+      rec.status in Store.terminal() -> {:ok, rec}
+      true -> {:pending, rec}
+    end
+  end
+
+  defp own_status(_rec, _who), do: {:error, :forbidden}
 
   @doc "Change model or effort from the next turn. Operator only."
   @spec agent_set(String.t(), String.t() | nil, String.t() | nil, keyword()) ::
@@ -191,8 +207,8 @@ defmodule AgentBank do
   end
 
   defp allowed?(caps, {:prompt, to}), do: caps.prompt == "any" or to in List.wrap(caps.prompt)
-  defp allowed?(caps, {:create, child}), do: caps.create and within?(child, caps)
-  defp allowed?(caps, :stop), do: caps.stop
+  defp allowed?(caps, {:create, child}), do: caps.create == true and within?(child, caps)
+  defp allowed?(caps, :stop), do: caps.stop == true
   defp allowed?(_caps, _), do: false
 
   defp within?(child, parent) do
@@ -200,7 +216,8 @@ defmodule AgentBank do
       parent.prompt == "any" or
         (child.prompt != "any" and Enum.all?(child.prompt, &(&1 in parent.prompt)))
 
-    prompt_ok and (not child.create or parent.create) and (not child.stop or parent.stop)
+    prompt_ok and (not child.create or parent.create == true) and
+      (not child.stop or parent.stop == true)
   end
 
   ## Specs
@@ -233,11 +250,25 @@ defmodule AgentBank do
 
   defp check_spec(spec) do
     cond do
-      not is_binary(spec[:name]) or spec.name == "" -> {:error, {:bad_spec, :name}}
+      not valid_name?(spec[:name]) -> {:error, {:bad_spec, :name}}
+      not valid_caps?(spec.caps) -> {:error, {:bad_spec, :caps}}
       spec.provider not in [:claude, :codex] -> {:error, {:bad_spec, :provider}}
       not is_atom(spec.backend) -> {:error, {:bad_spec, :backend}}
       not (is_binary(spec[:cwd]) and File.dir?(spec.cwd)) -> {:error, {:bad_spec, :cwd}}
       true -> :ok
     end
   end
+
+  # Names end up in file names and tmux sessions: keep them plain.
+  defp valid_name?(n) when is_binary(n),
+    do: Regex.match?(~r/\A[A-Za-z0-9][A-Za-z0-9_-]{0,31}\z/, n)
+
+  defp valid_name?(_), do: false
+
+  defp valid_caps?(%{prompt: p, create: c, stop: st}) do
+    (p == "any" or (is_list(p) and Enum.all?(p, &is_binary/1))) and is_boolean(c) and
+      is_boolean(st)
+  end
+
+  defp valid_caps?(_), do: false
 end
