@@ -781,12 +781,21 @@ if Code.ensure_loaded?(Snodo.Server) do
           "Let runner clients, including a worker holding the runner token, reach the task agent (default false)."
       )
 
+      argument("labels", %{
+        "type" => "object",
+        "additionalProperties" => %{"type" => "string"},
+        "maxProperties" => 32,
+        "propertyNames" => %{"pattern" => "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,62}$"},
+        "description" =>
+          "String labels for the task agent, as on agent_start (at most 32; keys 1-63 of A-Z a-z 0-9 . _ : / -, values up to 256 bytes). Every job of the task carries them from the first."
+      })
+
       @impl true
       def call(%{"title" => title, "prompt" => prompt} = a, ctx) do
         GenAgentServer.MCP.Helpers.admin(ctx, "task_start", fn ->
           keys =
             ~w(persona owner tags priority provider role parent_id idempotency_key options
-               runner_access)a
+               runner_access labels)a
 
           opts = GenAgentServer.MCP.Helpers.task_opts(a, keys)
 

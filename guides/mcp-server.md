@@ -635,7 +635,7 @@ new agent receives the text.
 
 | Tool | Access | What it does |
 | --- | --- | --- |
-| `task_start` | admin | Record a task, start the agent `task-<id>` from `persona`, submit `prompt`. With `idempotency_key`, a repeat returns the same task. |
+| `task_start` | admin | Record a task, start the agent `task-<id>` from `persona`, submit `prompt`. With `idempotency_key`, a repeat returns the same task. `labels` go on the task agent, so every job of the task carries them. |
 | `task_get` | admin, runner | The record, its job's status and its last 10 events. |
 | `task_list` | admin, runner | Compact rows by `state`, `tag`, `owner`, `updated_since`, newest first. |
 | `task_update` | admin, runner | The worker's report: `state`, `report` (4 KiB), `question` (1 KiB), up to 8 `options` of 200 bytes, up to 20 `outputs` of `{label, url}`. |
@@ -643,6 +643,17 @@ new agent receives the text.
 | `task_stop` | admin | Cancel the job, state `stopped`. |
 | `task_close` | admin | `done` or `dropped`, with an optional `note`; stops the job and the agent. |
 | `task_changes` | admin | Events after a `cursor`; without one, a snapshot of open tasks and a cursor. |
+
+`labels` on `task_start` are the task agent's labels, validated as on
+`agent_start` and set when it starts, so the first job and every later one
+carry them, and `job_list` and `agent_list` filter by them. They are part of
+what an `idempotency_key` compares. The task keeps the labels given at start
+and `task_get` returns them (`{}` for tasks from before labels); `agent_update`
+on the task agent changes its labels and those of later jobs, not the task's.
+Unlike a `run` agent's, a task agent's labels can match a principal's
+`agent_labels` selector, since only an admin starts tasks; the agent still
+needs `runner_access: true` to be reached. That gives the principal the agent
+and its jobs, not the `task_*` tools, which scoped principals cannot call yet.
 
 Runner clients see and update only tasks whose agent has `runner_access: true`,
 and do not get reports, questions, options or outputs back, nor the `parent_id`

@@ -57,6 +57,12 @@ defmodule GenAgentServer.TasksCase do
         get!(task["id"])
       end
 
+      defp canonical(%{} = map),
+        do: map |> Enum.map(fn {k, v} -> [to_string(k), canonical(v)] end) |> Enum.sort()
+
+      defp canonical(list) when is_list(list), do: Enum.map(list, &canonical/1)
+      defp canonical(value), do: value
+
       defp kinds(task), do: Enum.map(task["events"], & &1["kind"])
 
       defp call(client, tool, args) do
@@ -116,6 +122,128 @@ defmodule GenAgentServer.TasksCase do
                      persona: "worker",
                      idempotency_key: "k1"
                    )
+        end
+
+        test "labels the task agent so its first job carries them" do
+          labels = %{"fio.kind" => "task", "fio.parent" => "job_1"}
+          task = start!("labelled", labels: labels)
+
+          assert task["labels"] == labels
+          assert get!(task["id"])["labels"] == labels
+          assert {:ok, %{"labels" => ^labels}} = Server.get_agent(task["agent"])
+          assert {:ok, %{"labels" => ^labels}} = Server.await(task["job_id"], 5_000)
+          assert [%{"id" => id}] = Server.list_jobs(labels: %{"fio.kind" => "task"})
+          assert id == task["job_id"]
+          assert [%{"name" => name}] = Server.list_agents(labels: %{"fio.parent" => "job_1"})
+          assert name == task["agent"]
+
+          # A later prompt's job carries them too.
+          {:ok, %{"route" => "prompt"}} = Server.task_message(finish!(task)["id"], "again")
+          assert {:ok, %{"labels" => ^labels}} = Server.await(get!(task["id"])["job_id"], 5_000)
+        end
+
+        test "a scope's label selector reaches a task agent with runner access" do
+          {:ok, scope} = Server.Scope.new("p", %{"agent_labels" => %{"team" => "x"}})
+          {:ok, other} = Server.Scope.new("q", %{"agent_labels" => %{"team" => "y"}})
+          task = start!("scoped", labels: %{"team" => "x"}, runner_access: true)
+          id = task["job_id"]
+
+          assert {:ok, %{"id" => ^id}} = Server.get_job(id, scope: scope)
+          assert {:error, {:unknown_job, ^id}} = Server.get_job(id, scope: other)
+          assert {:ok, _} = Server.await(id, 5_000)
+          {:ok, _} = Server.task_close(task["id"], "done")
+          assert {:error, {:unknown_job, ^id}} = Server.get_job(id, scope: scope)
+        end
+
+        test "a scope's label selector does not reach a task agent without runner access" do
+          {:ok, scope} = Server.Scope.new("p", %{"agent_labels" => %{"team" => "x"}})
+          id = start!("closed", labels: %{"team" => "x"})["job_id"]
+          assert {:error, {:unknown_job, ^id}} = Server.get_job(id, scope: scope)
+        end
+
+        test "a task recorded before labels reads as having none and keeps its key" do
+          # Settled first, so nothing rewrites the record under the test.
+          task = finish!(start!("old", idempotency_key: "k-old"))
+          %{mod: mod, ref: ref} = :sys.get_state(Module.concat(Server, Tasks))
+          {:ok, stored} = mod.get(ref, task["id"])
+
+          # The hash the request had before labels existed.
+          legacy =
+            stored
+            |> Map.take(
+              ~w(title persona owner tags priority provider role parent_id idempotency_key)
+            )
+            |> Map.merge(%{"prompt" => "old", "options" => %{}, "runner_access" => false})
+            |> canonical()
+            |> JSON.encode!()
+            |> then(&:crypto.hash(:sha256, &1))
+            |> Base.encode16(case: :lower)
+
+          assert stored["idempotency_hash"] == legacy
+          :ok = mod.commit(ref, Map.delete(stored, "labels"), [])
+
+          assert get!(task["id"])["labels"] == %{}
+          assert start!("old", idempotency_key: "k-old")["id"] == task["id"]
+        end
+
+        test "without labels a task has none" do
+          task = start!("plain")
+          assert task["labels"] == %{}
+          assert {:ok, %{"labels" => %{}}} = Server.get_agent(task["agent"])
+        end
+
+        test "labels are part of the request an idempotency key compares" do
+          task = start!("once", idempotency_key: "k2", labels: %{"a" => "1"})
+          assert start!("once", idempotency_key: "k2", labels: %{"a" => "1"})["id"] == task["id"]
+
+          assert {:error, :idempotency_conflict} =
+                   Server.task_start("A title", "once",
+                     persona: "worker",
+                     idempotency_key: "k2",
+                     labels: %{"a" => "2"}
+                   )
+        end
+
+        test "invalid labels are refused before anything is recorded" do
+          for labels <- [
+                false,
+                [],
+                0,
+                "",
+                "x",
+                %{"k" => self()},
+                %{"k" => 1},
+                %{"bad key" => "v"},
+                %{"k" => String.duplicate("v", 257)},
+                Map.new(1..33, &{"k#{&1}", "v"})
+              ] do
+            assert {:error, {:invalid_labels, _}} =
+                     Server.task_start("t", "p", persona: "worker", labels: labels)
+          end
+
+          assert {:ok, []} = Server.task_list()
+          assert Server.list_agents() == []
+        end
+
+        test "over MCP", %{admin: admin, runner: runner} do
+          args = %{
+            "title" => "t",
+            "prompt" => "p",
+            "persona" => "worker",
+            "runner_access" => true,
+            "labels" => %{"team" => "x"}
+          }
+
+          assert {false, %{"task" => %{"id" => id, "labels" => %{"team" => "x"}}}} =
+                   call(admin, "task_start", args)
+
+          assert {false, %{"task" => %{"labels" => %{"team" => "x"}}}} =
+                   call(runner, "task_get", %{"task_id" => id})
+
+          assert {true, text} =
+                   call(admin, "task_start", %{args | "labels" => %{"bad key" => "v"}})
+
+          assert text =~ GenAgentServer.PublicError.describe({:invalid_labels, {:key, "bad key"}})
         end
 
         test "leaves nothing behind when it is refused" do
@@ -545,6 +673,25 @@ defmodule GenAgentServer.TasksRestartTest do
     ]
 
     {:ok, opts: opts, path: Path.join(dir, "tasks.db")}
+  end
+
+  test "a task's labels and their idempotency hash survive a restart", %{opts: opts} do
+    start_supervised!({Server, opts})
+    labels = %{"team" => "x"}
+
+    {:ok, task} =
+      Server.task_start("t", "quick", persona: "worker", labels: labels, idempotency_key: "kl")
+
+    {:ok, _} = Server.await(task["job_id"], 5_000)
+    :ok = stop_supervised(Server)
+    start_supervised!({Server, opts})
+
+    assert {:ok, %{"labels" => ^labels}} = Server.task_get(task["id"])
+
+    {:ok, again} =
+      Server.task_start("t", "quick", persona: "worker", labels: labels, idempotency_key: "kl")
+
+    assert again["id"] == task["id"]
   end
 
   test "records, events and cursors survive; a working task becomes stopped", %{opts: opts} do
