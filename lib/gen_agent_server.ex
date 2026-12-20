@@ -1246,16 +1246,22 @@ defmodule GenAgentServer do
       `name`, on that task's own launch of it: for an in-VM caller that knows
       which agent is calling. `nil` is refused rather than read as no limit.
 
-  A task the caller may not report on is `{:error, {:unknown_task, id}}`.
+  A task the caller may not report on is `{:error, {:unknown_task, id}}`. A
+  caller limited to its session agent's task gets `parent_id` as `nil`. The
+  caller's reach is read once, at the start of the update. `scope:` must be a
+  `GenAgentServer.Scope` or `nil`.
   """
   def task_update(task_id, opts) do
-    input = task_input(opts, [:state, :report, :question, :options, :outputs])
+    case opts[:scope] do
+      nil -> do_task_update(task_id, opts, task_role(opts[:actor]))
+      %Scope{} = scope -> do_task_update(task_id, opts, {:scoped, scope})
+      # Anything else (a decoded config map) must not fall back to admin.
+      _ -> {:error, {:invalid_task, "scope must be a GenAgentServer.Scope"}}
+    end
+  end
 
-    role =
-      case opts[:scope] do
-        %Scope{} = scope -> {:scoped, scope}
-        _ -> task_role(opts[:actor])
-      end
+  defp do_task_update(task_id, opts, role) do
+    input = task_input(opts, [:state, :report, :question, :options, :outputs])
 
     # Both the option and the scope's binding apply when both are given.
     bound = if match?(%Scope{}, opts[:scope]), do: opts[:scope].session_agent

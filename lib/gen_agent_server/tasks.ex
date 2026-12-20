@@ -131,14 +131,16 @@ defmodule GenAgentServer.Tasks do
 
   # `sessions`: the calling agent, when known (from the caller and from its
   # scope); only the task of that agent may be updated.
+  #
+  # The caller's reach is read once, at the start, like a job read: an agent
+  # relabelled out of the scope while the update runs does not stop it.
   def handle_call({:update, id, attrs, role, sessions}, _from, s) do
     reply =
-      with {:ok, task} <- fetch(s, id, role),
-           :ok <- own_task(s, task, sessions),
+      with {:ok, task} <- fetch_own(s, id, role, sessions),
            :ok <- open(task),
            {:ok, new} <- apply_update(s, task, attrs),
            {:ok, new} <- save(s, task, new) do
-        {:ok, public(s, new, role)}
+        {:ok, own_public(s, new, role, sessions)}
       end
 
     {:reply, reply, s}
@@ -695,6 +697,40 @@ defmodule GenAgentServer.Tasks do
       _ -> {:error, {:unknown_task, id}}
     end
   end
+
+  # For an update. The caller's reach is read before the task, so a stalled
+  # manager reads the same for a task that exists outside it as for one that
+  # does not; and a task the caller may not update is not settled.
+  defp fetch_own(s, id, role, sessions) do
+    with true <- is_binary(id),
+         {:ok, reach} <- reach(s, role),
+         {:ok, %{} = task} <- s.mod.get(s.ref, id),
+         true <- reach == :all or same_launch?(task, reach[task["agent"]]),
+         :ok <- own_task(s, task, sessions) do
+      {:ok, settle(s, task)}
+    else
+      {:error, :server_unavailable} = error -> error
+      {:error, {:unknown_task, _}} = error -> error
+      {:error, reason} -> {:error, {:task_store_failed, reason}}
+      _ -> {:error, {:unknown_task, id}}
+    end
+  end
+
+  defp reach(_s, :admin), do: {:ok, :all}
+
+  defp reach(s, :runner),
+    do: reach_map(call(fn -> GenAgentServer.runner_incarnations(server: s.server) end))
+
+  defp reach(s, {:scoped, scope}),
+    do: reach_map(call(fn -> GenAgentServer.scope_incarnations(scope, server: s.server) end))
+
+  defp reach_map(%{} = reach), do: {:ok, reach}
+  defp reach_map(error), do: error
+
+  # A caller bound to its session agent sees only its own task: a parent is
+  # another task (with its own agent), so its id is not shown.
+  defp own_public(s, task, role, []), do: public(s, task, role)
+  defp own_public(s, task, role, _sessions), do: %{public(s, task, role) | "parent_id" => nil}
 
   defp reachable(_s, _task, :admin), do: :ok
 

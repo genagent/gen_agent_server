@@ -523,6 +523,52 @@ defmodule GenAgentServer.TasksCase do
           assert task["parent_id"] == open["id"]
         end
 
+        test "a caller bound to its session agent does not learn its task's parent" do
+          parent = finish!(start!("p", runner_access: true))
+          child = finish!(start!("c", runner_access: true, parent_id: parent["id"]))
+
+          {:ok, scope} =
+            Server.Scope.new("w", %{
+              "agents" => [parent["agent"], child["agent"]],
+              "session_agent" => child["agent"]
+            })
+
+          {false, %{"task" => task}} =
+            call(scoped(scope), "task_update", %{"task_id" => child["id"], "report" => "r"})
+
+          assert task["parent_id"] == nil
+          refute inspect(task) =~ parent["id"]
+
+          for opts <- [
+                [actor: :runner, session_agent: child["agent"]],
+                [session_agent: child["agent"]]
+              ] do
+            assert {:ok, %{"parent_id" => nil}} =
+                     Server.task_update(child["id"], opts ++ [report: "r"])
+          end
+
+          # Without a binding, a reached parent is shown.
+          {:ok, open} = Server.Scope.new("v", %{"agents" => [parent["agent"], child["agent"]]})
+
+          assert {:ok, %{"parent_id" => id}} =
+                   Server.task_update(child["id"], scope: open, report: "r")
+
+          assert id == parent["id"]
+        end
+
+        test "a scope that is not a Scope struct is refused, not read as admin" do
+          task = finish!(start!("x", runner_access: true))
+
+          for bad <- [%{"agents" => [task["agent"]]}, "w", [agents: []]] do
+            assert {:error, {:invalid_task, message}} =
+                     Server.task_update(task["id"], scope: bad, report: "no")
+
+            assert message =~ "scope"
+          end
+
+          assert get!(task["id"])["last_report"] != "no"
+        end
+
         test "session_agent: nil is refused rather than read as no limit" do
           task = finish!(start!("x", runner_access: true))
 

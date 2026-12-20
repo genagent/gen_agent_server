@@ -671,7 +671,10 @@ holding it can report on any task a runner reaches, not only its own. A
 scoped principal reports only on tasks whose agent its scope reaches (its
 `agents` or `agent_labels`, with `runner_access`), and with `session_agent`
 set only on that agent's task. An in-VM caller that knows the calling agent
-passes `session_agent:` to `task_update/2` for the same limit. The first
+passes `session_agent:` to `task_update/2` for the same limit; a caller held
+to its session agent's task gets `parent_id` as `null`. The caller's reach is
+read once, at the start of an update: an agent relabelled out of a scope
+while that update runs does not stop it. The first
 prompt ends with a line naming the task id and the tool to report with:
 `task_update`, or the `:task_report_tool` library option when an embedding
 application serves the report under its own name and calls `task_update/2`
