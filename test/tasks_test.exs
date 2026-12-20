@@ -933,12 +933,32 @@ defmodule GenAgentServer.TasksCase do
 
           try do
             {:ok, _} =
-              Server.task_update(task["id"], actor: :runner, report_key: k, report: "k #{k}")
+              Server.task_update(task["id"],
+                actor: :runner,
+                report_key: k,
+                report: "k #{k}",
+                options: ["yes #{k}", "no"],
+                outputs: [%{label: "l #{k}", url: "https://x/#{k}"}]
+              )
           after
             :erlang.trace(pid, false, [:receive])
           end
 
           refute inspect(collect_trace(pid, [])) =~ k
+          refute inspect(get!(task["id"])) =~ k
+          assert get!(task["id"])["options"] == ["yes [redacted]", "no"]
+
+          # Stored without it even when the caller did not pass its key
+          # (an admin needs none), in every field.
+          {:ok, _} =
+            Server.task_update(task["id"],
+              options: [k],
+              outputs: [%{label: "o", url: "https://x/#{k}"}]
+            )
+
+          stored = get!(task["id"])
+          refute inspect(stored) =~ k
+          assert [%{"url" => "https://x/[redacted]"}] = stored["outputs"]
 
           # Other key-shaped text is left alone.
           other = String.duplicate("a", 24)
@@ -1363,6 +1383,35 @@ defmodule GenAgentServer.TasksRestartTest do
     :ok = stop_supervised(Server)
     start_supervised!({Server, opts})
     assert {:ok, %{"events" => []}} = Server.task_changes(cursor: settled)
+  end
+
+  test "a first job lost to a restart before it started is retried with a new key", %{
+    opts: opts,
+    tmp_dir: dir
+  } do
+    opts =
+      [
+        job_store: {Server.JobStore.File, path: Path.join(dir, "jobs")},
+        store: {Server.Store.File, path: Path.join(dir, "agents.json")},
+        max_concurrent: 1,
+        job_ttl_ms: 0
+      ] ++ opts
+
+    start_supervised!({Server, opts})
+    {:ok, _busy} = Server.task_start("t", "slow:30000", persona: "worker")
+    {:ok, task} = Server.task_start("t", "do it", persona: "worker")
+    :ok = stop_supervised(Server)
+    start_supervised!({Server, opts})
+
+    assert {:ok, %{"state" => "stopped"}} = Server.task_get(task["id"])
+    send(Process.whereis(Server.Jobs), :sweep)
+    Process.sleep(50)
+    assert {:error, {:unknown_job, _}} = Server.get_job(task["job_id"])
+
+    {:ok, %{"job_id" => next}} = Server.task_message(task["id"], "go on")
+    {:ok, job} = Server.await(next, 5_000)
+    assert [_, key] = Regex.run(~r/report_key "([\w-]{24})"/, job["result"]["text"])
+    assert {:ok, _} = Server.task_update(task["id"], report_key: key, report: "r")
   end
 
   test "a task whose job the job store kept as lost says the server restarted", %{

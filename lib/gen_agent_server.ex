@@ -352,7 +352,7 @@ defmodule GenAgentServer do
   @doc false
   # The job with its server-defined error code, read together.
   def job_record(job_id, opts \\ []) do
-    with :ok <- internal!(opts) do
+    with :ok <- raw_read!(opts) do
       case :ets.lookup(GenAgentServer.Jobs.table(jobs(opts)), job_id) do
         [{_, job, priv}] -> {job, priv[:error_code]}
         [] -> nil
@@ -450,18 +450,18 @@ defmodule GenAgentServer do
   @doc false
   # Who created the job (`:admin` or `:runner`); kept out of the job map.
   def job_created_by(job_id, opts \\ []) do
-    with :ok <- internal!(opts), do: job_private(job_id, :created_by, opts)
+    with :ok <- raw_read!(opts), do: job_private(job_id, :created_by, opts)
   end
 
   @doc false
   # A server-defined code for a failed job (never backend text).
   def job_error_code(job_id, opts \\ []) do
-    with :ok <- internal!(opts), do: job_private(job_id, :error_code, opts)
+    with :ok <- raw_read!(opts), do: job_private(job_id, :error_code, opts)
   end
 
   @doc false
   def job_private(job_id, key, opts) do
-    with :ok <- internal!(opts) do
+    with :ok <- raw_read!(opts) do
       case :ets.lookup(GenAgentServer.Jobs.table(jobs(opts)), job_id) do
         [{_, _, priv}] -> Map.get(priv, key)
         [] -> nil
@@ -1048,6 +1048,15 @@ defmodule GenAgentServer do
   # still refused.
   defp internal!(opts), do: scope!(opts)
 
+  # Reads that return a job's raw record or private fields: no caller
+  # identity applies to them, so a scope is a programming error, not a
+  # filter that could be silently ignored.
+  defp raw_read!(opts) do
+    if is_list(opts) and not is_nil(opts[:scope]),
+      do: raise(ArgumentError, "scope: is not accepted here: this read returns raw job data"),
+      else: :ok
+  end
+
   # Only the instance, for internal helpers called on a caller's behalf.
   defp server_only(opts) when is_list(opts), do: Keyword.take(opts, [:server])
   defp server_only(opts), do: opts
@@ -1397,19 +1406,15 @@ defmodule GenAgentServer do
     end
   end
 
-  # A report or question that repeats the caller's key leaves it here, so
-  # the key never travels in the request.
-  defp scrub_key(input, key) do
-    Enum.reduce([:report, :question], input, fn field, acc ->
-      case acc do
-        %{^field => text} when is_binary(text) ->
-          Map.put(acc, field, String.replace(text, key, "[redacted]"))
+  # Any field that repeats the caller's key loses it here, so the key never
+  # travels in the request.
+  defp scrub_key(text, key) when is_binary(text), do: String.replace(text, key, "[redacted]")
+  defp scrub_key(list, key) when is_list(list), do: Enum.map(list, &scrub_key(&1, key))
 
-        _ ->
-          acc
-      end
-    end)
-  end
+  defp scrub_key(%{} = map, key) when not is_struct(map),
+    do: Map.new(map, fn {k, v} -> {scrub_key(k, key), scrub_key(v, key)} end)
+
+  defp scrub_key(other, _key), do: other
 
   defp do_task_update(task_id, opts, role) do
     input = task_input(opts, [:state, :report, :question, :options, :outputs])

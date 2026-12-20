@@ -678,10 +678,11 @@ that process cannot hold it.
 If that first prompt never ran (an interrupted start, or its job ended
 before it started), the next `task_message` prompt gets the closing line
 with a new key. Its hash replaces the stored one before that prompt is
-submitted, and the first key no longer matches. Whether the job carrying the
-key started is recorded on the task when that job settles, so the key is
-sent again even after the job is swept; a job adopted on recovery becomes
-the one carrying the key.
+submitted, and the first key no longer matches. Only a job seen to start
+counts as delivery: whether the job carrying the key started is recorded on
+the task when it settles, is stopped (`task_stop`) or is abandoned on
+recovery, and a job that is gone with no such record gets a new key too. A
+job adopted on recovery becomes the one carrying the key.
 
 - Runner and scoped callers must pass it as `report_key`. Admin callers may
   leave it out, and a key that is given must be the task's whoever gives it.
@@ -693,10 +694,11 @@ the one carrying the key.
   `task_message`.
 - The key is never returned: not by `task_get`, `task_list`, task changes or
   events, and not in job previews. The task's key, wherever it appears in a
-  report or question (given to `task_update`, or a job's last reply that
-  becomes the report), is replaced with `[redacted]` before it is stored;
-  `task_update/2` removes the caller's key from its report and question
-  before the call, so the request does not carry it either.
+  field `task_update` stores (report, question, options, output labels and
+  urls) or in a job's last reply that becomes the report, is replaced with
+  `[redacted]` before it is stored; `task_update/2` removes the caller's key
+  from every field before the call, so the request does not carry it
+  either.
   Job results are content runners do not get; an agent that repeats its
   prompt repeats the key into its job result, which admins can read and the
   file job store keeps.

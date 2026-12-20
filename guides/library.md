@@ -295,7 +295,9 @@ in one of three ways, and none runs as admin when given one:
   `monitor/1`, `usage/1`, `job_changes/1`, `subscribe_job_changes/1`,
   `unsubscribe_job_changes/2`, and every task function but `task_update/2`.
 - **Ignores it**: internal predicates that read no caller identity and
-  answer the same whoever calls.
+  answer the same whoever calls. The internal reads that return a job's raw
+  record or private fields (`job_record/2`, `job_private/3` and their
+  wrappers) raise `ArgumentError` for any `scope:` instead.
 
 A `scope:` that is not a `GenAgentServer.Scope` (a decoded config map, for
 example) raises `ArgumentError` in every function, `RunnerView` included.

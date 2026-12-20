@@ -441,11 +441,17 @@ defmodule GenAgentServer.Tasks do
     end
   end
 
-  defp redact_fields(changes, task) do
-    Enum.reduce(~w(last_report question), changes, fn field, acc ->
-      if is_binary(acc[field]), do: Map.update!(acc, field, &redact(&1, task)), else: acc
-    end)
-  end
+  # Every text the update stores, options and output labels and urls too.
+  defp redact_fields(changes, task),
+    do: Map.new(changes, fn {k, v} -> {k, redact_deep(v, task)} end)
+
+  defp redact_deep(text, task) when is_binary(text), do: redact(text, task)
+  defp redact_deep(list, task) when is_list(list), do: Enum.map(list, &redact_deep(&1, task))
+
+  defp redact_deep(%{} = map, task),
+    do: Map.new(map, fn {k, v} -> {redact_deep(k, task), redact_deep(v, task)} end)
+
+  defp redact_deep(other, _task), do: other
 
   defp update_fields(given) do
     Enum.reduce_while(given, {:ok, %{}}, fn {key, value}, {:ok, acc} ->
@@ -584,6 +590,7 @@ defmodule GenAgentServer.Tasks do
 
       new = %{task | "state" => "stopped", "last_report" => report}
       new = clear_question(%{new | "settled_job" => task["job_id"]})
+      new = key_delivery(new, job(s, task["job_id"]))
 
       with {:ok, new} <- save(s, task, new) do
         if running?(s, task), do: cancel(s, task["job_id"])
@@ -811,10 +818,13 @@ defmodule GenAgentServer.Tasks do
   defp key_undelivered?(_s, %{"key_delivered" => delivered}), do: not delivered
   defp key_undelivered?(_s, %{"key_job" => nil}), do: false
 
+  # Only a job seen to start counts as delivery: one that is gone (swept)
+  # without a record of starting gets a new key, which costs nothing, since
+  # no job of the task is running when a prompt is resumed.
   defp key_undelivered?(s, %{"key_job" => job_id}) when is_binary(job_id) do
     case call(fn -> GenAgentServer.get_job(job_id, server: s.server) end) do
-      {:ok, %{"started_at" => nil}} -> true
-      _ -> false
+      {:ok, %{"started_at" => started}} -> is_nil(started)
+      _ -> true
     end
   end
 
@@ -1016,7 +1026,7 @@ defmodule GenAgentServer.Tasks do
   # The job did not survive the restart. A task waiting on someone else keeps
   # its state and question, whether or not the job store remembers the job.
   defp abandon(s, task) do
-    new = %{task | "settled_job" => task["job_id"]}
+    new = key_delivery(%{task | "settled_job" => task["job_id"]}, job(s, task["job_id"]))
 
     new =
       if task["state"] == "working",

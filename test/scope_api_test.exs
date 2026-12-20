@@ -88,15 +88,17 @@ defmodule GenAgentServer.ScopeApiTest do
       task_changes: {unsupported.("task_changes"), &Server.task_changes(&1)},
 
       # Read no role: the same answer with or without a scope.
+      # (job_record, job_private and their wrappers return raw job data and
+      # refuse any scope instead.)
       agent_incarnation: {:same, &Server.agent_incarnation("outside", &1)},
       runner_incarnations: {:same, &Server.runner_incarnations(&1)},
       scope_incarnations: {:same, &Server.scope_incarnations(elem(Scope.new("q", %{}), 1), &1)},
-      job_record: {:same, &Server.job_record(job, &1)},
+      job_record: {:raises, &Server.job_record(job, &1)},
       job_hidden_from_runners?: {:same, &Server.job_hidden_from_runners?(job, &1)},
       runner_reach: {:same, &Server.runner_reach(&1)},
-      job_created_by: {:same, &Server.job_created_by(job, &1)},
-      job_error_code: {:same, &Server.job_error_code(job, &1)},
-      job_private: {:same, &Server.job_private(job, :created_by, &1)},
+      job_created_by: {:raises, &Server.job_created_by(job, &1)},
+      job_error_code: {:raises, &Server.job_error_code(job, &1)},
+      job_private: {:raises, &Server.job_private(job, :created_by, &1)},
       job_visible_to_scope?:
         {:same, &Server.job_visible_to_scope?(job, elem(Scope.new("q", %{}), 1), &1)}
     }
@@ -125,6 +127,9 @@ defmodule GenAgentServer.ScopeApiTest do
 
         {:same, call} ->
           assert call.(scope: scope) == call.([]), "#{name}"
+
+        {:raises, call} ->
+          assert_raise ArgumentError, ~r/scope/, fn -> call.(scope: scope) end
       end
     end
   end

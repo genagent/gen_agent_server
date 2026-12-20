@@ -127,6 +127,40 @@ defmodule GenAgentServer.TaskReportToolTest do
     refute Map.has_key?(stored, "key_delivered")
   end
 
+  test "a task stopped before its first job started gets a new key, even once the job is swept" do
+    start_supervised!({Server, opts(max_concurrent: 1, job_ttl_ms: 0)})
+    {:ok, _} = Server.start_agent("other", persona: "worker")
+    {:ok, busy} = Server.submit("other", "slow:500")
+    {:ok, task} = Server.task_start("t", "do it", persona: "worker")
+    {:ok, _} = Server.task_stop(task["id"])
+    {:ok, %{"started_at" => nil}} = Server.await(task["job_id"], 5_000)
+    {:ok, _} = Server.await(busy, 5_000)
+
+    send(Process.whereis(Server.Jobs), :sweep)
+    Process.sleep(50)
+    assert {:error, {:unknown_job, _}} = Server.get_job(task["job_id"])
+
+    {:ok, %{"job_id" => next}} = Server.task_message(task["id"], "go on")
+    {:ok, job} = Server.await(next, 5_000)
+    assert [_, key] = Regex.run(~r/report_key "([\w-]{24})"/, job["result"]["text"])
+    assert {:ok, _} = Server.task_update(task["id"], report_key: key, report: "r")
+  end
+
+  test "a task whose key job started gets no new key after the job is swept" do
+    start_supervised!({Server, opts(job_ttl_ms: 0)})
+    {:ok, task} = Server.task_start("t", "slow:300", persona: "worker")
+    Process.sleep(100)
+    {:ok, _} = Server.task_stop(task["id"])
+    {:ok, %{"started_at" => started}} = Server.await(task["job_id"], 5_000)
+    assert started
+    send(Process.whereis(Server.Jobs), :sweep)
+    Process.sleep(50)
+
+    {:ok, %{"job_id" => next}} = Server.task_message(task["id"], "go on")
+    {:ok, job} = Server.await(next, 5_000)
+    assert job["result"]["text"] =~ ~r/^\[none\] go on \|/
+  end
+
   test "an invalid report tool name is refused at start" do
     Process.flag(:trap_exit, true)
 
