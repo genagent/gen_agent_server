@@ -8,17 +8,20 @@ unless System.get_env("AGENT_BANK_LIVE") == "1",
   do: raise("set AGENT_BANK_LIVE=1: this runs real CLIs")
 
 {opts, _, _} =
-  OptionParser.parse(System.argv(),
+  OptionParser.parse(Enum.reject(System.argv(), &(&1 == "--")),
     strict: [
       backend: :string,
       idle_min: :integer,
       steps: :string,
       claude_model: :string,
+      claude_model_2: :string,
       codex_model: :string
     ]
   )
 
-backend = String.to_existing_atom(Keyword.get(opts, :backend, "headless"))
+backend =
+  %{"headless" => :headless, "tui" => :tui} |> Map.fetch!(Keyword.get(opts, :backend, "headless"))
+
 idle_min = Keyword.get(opts, :idle_min, 0)
 
 steps =
@@ -27,8 +30,16 @@ steps =
   |> String.split(",")
   |> Enum.map(&String.to_integer/1)
 
-claude_model = Keyword.get(opts, :claude_model, "haiku")
-codex_model = Keyword.get(opts, :codex_model, "gpt-5.6-luna")
+# Model names are passed in, never kept here. claude_model_2 is the model
+# step 4 switches agent b to; its resolved id must contain that name.
+fetch_model = fn key ->
+  Keyword.get(opts, key) ||
+    raise "pass --#{key |> to_string() |> String.replace("_", "-")} (a model name for this CLI)"
+end
+
+claude_model = fetch_model.(:claude_model)
+claude_model_2 = fetch_model.(:claude_model_2)
+codex_model = fetch_model.(:codex_model)
 
 fixture = Path.join(System.tmp_dir!(), "agent_bank_fixture_#{backend}_#{System.os_time(:second)}")
 File.mkdir_p!(fixture)
@@ -223,6 +234,7 @@ results =
           a: ra.reply,
           b: rb && rb.reply,
           delivered: back && back.text,
+          delivered_turn: rback && {rback.status, rback.error, rback.reply},
           to_b: n_to_b,
           back: n_back
         })
@@ -234,7 +246,7 @@ results =
 # 4. agent_set between turns, checked in the transcript.
 results =
   if 4 in steps do
-    :ok = AgentBank.agent_set("b", "sonnet", "low")
+    :ok = AgentBank.agent_set("b", claude_model_2, "low")
     m = B.mark("SET")
     {:ok, id} = AgentBank.agent_prompt("b", "Reply with exactly: #{m}")
     r = B.wait(id)
@@ -246,7 +258,8 @@ results =
     cmodel = B.last_model(rc.transcript, :codex)
 
     ok =
-      B.has?(r, m) and is_binary(model) and String.contains?(model, "sonnet") and B.has?(rc, mc) and
+      B.has?(r, m) and is_binary(model) and String.contains?(model, claude_model_2) and
+        B.has?(rc, mc) and
         match?({_, "medium"}, cmodel)
 
     :ok = AgentBank.agent_set("b", claude_model, nil)
@@ -311,11 +324,12 @@ results =
     {:ok, id} =
       AgentBank.agent_prompt(
         "c",
-        "Write a 400-word story about a lighthouse keeper, then reply with exactly: STORY-END"
+        "Write a 1500-word story about a lighthouse keeper, in five numbered parts, then reply with exactly: STORY-END"
       )
 
     B.until("c running", 60, fn -> AgentBank.Store.get(id).status == :running end)
-    Process.sleep(2_500)
+    Process.sleep(1_500)
+    running_at_kill = AgentBank.Store.get(id).status == :running
     AgentBank.kill_cli("c")
     killed = B.wait(id, 120)
     t0 = System.system_time(:millisecond)
@@ -329,13 +343,14 @@ results =
     r2 = B.wait(id2)
 
     ok =
-      killed.status in [:failed, :interrupted] and r2.status == :done and B.has?(r2, canary) and
-        r2.session_id == sid0
+      running_at_kill and killed.status in [:failed, :interrupted] and r2.status == :done and
+        B.has?(r2, canary) and r2.session_id == sid0
 
     results ++
       [
         B.report(6, ok, %{
           killed: {killed.status, killed.error},
+          running_at_kill: running_at_kill,
           recovered: r2.reply,
           same_session: r2.session_id == sid0,
           recovery_ms: r2.ended_at - t0

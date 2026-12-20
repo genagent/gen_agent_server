@@ -134,7 +134,12 @@ defmodule AgentBank do
       |> Enum.sort()
 
     {:ok,
-     Enum.flat_map(names, fn n -> with {:ok, st} <- agent_status(n), do: [st], else: (_ -> []) end)}
+     Enum.flat_map(names, fn n ->
+       case agent_status(n) do
+         {:ok, st} -> [st]
+         _ -> []
+       end
+     end)}
   end
 
   @doc "Stop an agent."
@@ -230,7 +235,7 @@ defmodule AgentBank do
     cond do
       not is_binary(spec[:name]) or spec.name == "" -> {:error, {:bad_spec, :name}}
       spec.provider not in [:claude, :codex] -> {:error, {:bad_spec, :provider}}
-      spec.backend not in [:headless, :tui] -> {:error, {:bad_spec, :backend}}
+      not is_atom(spec.backend) -> {:error, {:bad_spec, :backend}}
       not (is_binary(spec[:cwd]) and File.dir?(spec.cwd)) -> {:error, {:bad_spec, :cwd}}
       true -> :ok
     end

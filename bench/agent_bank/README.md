@@ -142,7 +142,7 @@ request with deny at once.
 | Claude | `claude -p --session-id`, then `--resume <id>` per turn | tmex_agents `TmexAgents.Claude` |
 | Codex | `codex exec`, then `codex exec resume <id>` per turn | tmex_agents `TmexAgents.Codex` |
 | Between turns | no process | one TUI process per agent in a private tmux server |
-| Model and effort change | flags on the next turn | Claude `/model`, `/effort`; Codex restart with resume |
+| Model and effort change | flags on the next turn | stop the pane, relaunch with resume and the new flags |
 
 ## Bake-off script
 
@@ -179,8 +179,10 @@ Measured per backend, same models, effort and fixture directory:
 cd bench/agent_bank
 mix deps.get
 mix test                                   # fakes only
-AGENT_BANK_LIVE=1 mix run scripts/bakeoff.exs -- --backend headless
-AGENT_BANK_LIVE=1 mix run scripts/bakeoff.exs -- --backend tui
+AGENT_BANK_LIVE=1 mix run scripts/bakeoff.exs -- --backend headless \
+  --claude-model <name> --claude-model-2 <name> --codex-model <name>
+AGENT_BANK_LIVE=1 mix run scripts/bakeoff.exs -- --backend tui \
+  --claude-model <name> --claude-model-2 <name> --codex-model <name>
 ```
 
 Live runs need signed-in `claude` and `codex` on `PATH`, tmux 3.5a+ and

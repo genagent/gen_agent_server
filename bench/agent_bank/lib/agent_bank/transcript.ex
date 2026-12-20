@@ -322,9 +322,12 @@ defmodule AgentBank.Transcript do
   def reply(%Turn{provider: :codex, texts: texts, end: e}) do
     case texts |> Enum.filter(fn {_, _, m} -> m.final? end) |> List.last() do
       {_, text, _} -> text
-      nil -> with {:task_complete, %{reply: r}} when is_binary(r) <- e, do: r, else: (_ -> nil)
+      nil -> task_complete_reply(e)
     end
   end
+
+  defp task_complete_reply({:task_complete, %{reply: r}}) when is_binary(r), do: r
+  defp task_complete_reply(_), do: nil
 
   @doc """
   The outcome the end record gives: `:done`, `:failed` or `:interrupted`,

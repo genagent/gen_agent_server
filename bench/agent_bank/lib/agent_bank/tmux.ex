@@ -9,7 +9,7 @@ defmodule AgentBank.Tmux do
   def server do
     Agent.get_and_update(__MODULE__, fn
       nil ->
-        case Tmex.Server.start_link(mode: :detached, name: :agent_bank_tmux) do
+        case Tmex.Server.start_link(mode: :owned) do
           {:ok, pid} -> {{:ok, pid}, pid}
           {:error, {:already_started, pid}} -> {{:ok, pid}, pid}
           {:error, _} = e -> {e, nil}

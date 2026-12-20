@@ -43,9 +43,10 @@ defmodule AgentBank.Backend do
   @callback session_id(st()) :: String.t() | nil
 
   @doc "The backend module for `:headless` or `:tui`."
-  @spec module(:headless | :tui) :: module()
+  @spec module(:headless | :tui | module()) :: module()
   def module(:headless), do: AgentBank.Backend.Headless
   def module(:tui), do: AgentBank.Backend.Tui
+  def module(mod) when is_atom(mod), do: mod
 
   @doc "The bank client script."
   @spec client() :: Path.t()

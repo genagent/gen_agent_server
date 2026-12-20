@@ -31,7 +31,7 @@ defmodule AgentBank.Agent do
 
   def enqueue(pid, rec), do: GenServer.call(pid, {:enqueue, rec})
   def status(pid), do: GenServer.call(pid, :status)
-  def set(pid, model, effort), do: GenServer.call(pid, {:set, model, effort})
+  def set(pid, model, effort), do: GenServer.call(pid, {:set, model, effort}, 60_000)
   def respond(pid, rid, decision), do: GenServer.call(pid, {:respond, rid, decision})
   def kill_cli(pid), do: GenServer.call(pid, :kill_cli)
   def stop(pid), do: GenServer.call(pid, :stop, 30_000)

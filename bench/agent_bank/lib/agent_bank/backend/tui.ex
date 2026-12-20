@@ -29,6 +29,7 @@ defmodule AgentBank.Backend.Tui do
         transcript: nil,
         sending: nil,
         dead?: false,
+        pending_text: nil,
         launches: 0,
         requests: %{}
       }
@@ -91,17 +92,20 @@ defmodule AgentBank.Backend.Tui do
   defp put_opt(opts, k, v), do: Keyword.put(opts, k, v)
 
   @impl true
+  # After a crash: relaunch with resume, and send once the new TUI is ready.
   def dispatch(%{dead?: true} = st, text) do
     case launch(st) do
-      {:ok, st} -> dispatch(st, text)
+      {:ok, st} -> {:ok, %{st | pending_text: text}}
       {:error, reason} -> {:error, reason, st}
     end
   end
 
-  def dispatch(st, text) do
+  def dispatch(st, text), do: {:ok, start_send(st, text)}
+
+  defp start_send(st, text) do
     agent = st.agent
     task = Task.async(fn -> TmexAgents.send(agent, text) end)
-    {:ok, %{st | sending: task}}
+    %{st | sending: task, pending_text: nil}
   end
 
   @impl true
@@ -112,8 +116,13 @@ defmodule AgentBank.Backend.Tui do
   def closing(%{spec: %{provider: :codex}}), do: [:task_complete, :turn_aborted]
 
   @impl true
+  def ready?(%{pending_text: t}) when is_binary(t), do: false
   def ready?(%{dead?: true, sending: nil}), do: true
-  def ready?(%{sending: nil, agent: agent}), do: TmexAgents.info(agent).status == :ready
+
+  def ready?(%{sending: nil, agent: agent}) do
+    Process.alive?(agent) and TmexAgents.info(agent).status == :ready
+  end
+
   def ready?(_), do: false
 
   @impl true
@@ -144,6 +153,9 @@ defmodule AgentBank.Backend.Tui do
 
       :exited ->
         {:ok, %{st | dead?: true}, [{:exited, d}]}
+
+      :state when d.to == :ready and is_binary(st.pending_text) ->
+        {:ok, start_send(st, st.pending_text), []}
 
       _ ->
         {:ok, st, []}
