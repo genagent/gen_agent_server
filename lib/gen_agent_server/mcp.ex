@@ -885,14 +885,17 @@ if Code.ensure_loaded?(Snodo.Server) do
       })
 
       @impl true
-      # Not scope-aware yet: refused for scoped principals.
-      def call(_args, %{auth: %{scope: %GenAgentServer.Scope{}}}),
-        do: GenAgentServer.MCP.Helpers.reply({:error, {:scope_unsupported, "task_update"}})
-
+      # A scoped principal reports on tasks whose agent its scope reaches
+      # (only its session agent's task when that is set).
       def call(%{"task_id" => id} = a, ctx) do
         keys = [:state, :report, :question, :options, :outputs]
         opts = GenAgentServer.MCP.Helpers.task_opts(a, keys)
-        opts = [actor: GenAgentServer.MCP.Helpers.actor(ctx)] ++ opts
+
+        opts =
+          [
+            actor: GenAgentServer.MCP.Helpers.actor(ctx),
+            scope: GenAgentServer.MCP.Helpers.scope(ctx)
+          ] ++ opts
 
         GenAgentServer.MCP.Helpers.reply(
           GenAgentServer.task_update(id, opts),

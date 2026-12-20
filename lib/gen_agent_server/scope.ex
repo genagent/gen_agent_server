@@ -26,8 +26,10 @@ defmodule GenAgentServer.Scope do
       itself, so the delegation limits apply and cannot be skipped by
       leaving it out. A different stated `parent_job` is refused. When the
       agent runs no job, calls are top-level.
+    * **Tasks.** `task_update` reaches tasks whose agent launch the scope
+      reaches, and with `session_agent` set only that agent's task.
     * **Tools that are not scope-aware yet** (`agent_message`, `monitor`,
-      `usage`, the `task_*` tools) are refused.
+      `usage`, and the other `task_*` tools) are refused.
 
   Built from configuration with `new/2`; see "Scoped principals" in the
   [MCP server guide](mcp-server.md#scoped-principals).

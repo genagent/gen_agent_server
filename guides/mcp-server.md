@@ -233,7 +233,8 @@ are redacted, errors carry no backend text). The scope then narrows it:
 | Full job details | jobs created with the runner token (not a principal's) | only the jobs it created |
 | `submit`, `agent_notify` | reachable agents | agents in scope |
 | `job_cancel` | jobs of reachable agents | its own jobs, and jobs it can read on agents in scope |
-| `agent_message`, `hook_event`, `monitor`, `usage`, `task_get`, `task_list`, `task_update` | allowed | refused with `scope_unsupported` (not scope-aware yet) |
+| `task_update` | tasks whose agent it reaches (any of them: the runner token carries no caller identity) | tasks whose agent launch it reaches; with `session_agent`, only that agent's task |
+| `agent_message`, `hook_event`, `monitor`, `usage`, `task_get`, `task_list` | allowed | refused with `scope_unsupported` (not scope-aware yet) |
 
 Configure them with `--principals-file PATH` (or
 `GEN_AGENT_SERVER_PRINCIPALS_FILE`); an admin token is required:
@@ -258,7 +259,8 @@ Configure them with `--principals-file PATH` (or
 - Embedding: `GenAgentServer.MCP.http_child_spec(principals: [{token, scope}])`
   with scopes from `GenAgentServer.Scope.new/2`. The Elixir API takes
   `scope:` on `list_agents`, `get_agent`, `list_personas`, `get_persona`,
-  `submit`, `run`, `notify`, `cancel`, `get_job`, `await` and `list_jobs`.
+  `submit`, `run`, `notify`, `cancel`, `get_job`, `await`, `list_jobs` and
+  `task_update`.
   There the scope decides which jobs exist for the caller (others are
   `unknown_job` or left out); the jobs it returns are full maps. Redaction
   to metadata is done by the MCP tools.
@@ -639,7 +641,7 @@ new agent receives the text.
 | `task_start` | admin | Record a task, start the agent `task-<id>` from `persona`, submit `prompt`. With `idempotency_key`, a repeat returns the same task. `labels` go on the task agent, so every job of the task carries them. |
 | `task_get` | admin, runner | The record, its job's status and its last 10 events. |
 | `task_list` | admin, runner | Compact rows by `state`, `tag`, `owner`, `updated_since`, newest first. |
-| `task_update` | admin, runner | The worker's report: `state`, `report` (4 KiB), `question` (1 KiB), up to 8 `options` of 200 bytes, up to 20 `outputs` of `{label, url}`. |
+| `task_update` | admin, runner, scoped (see Scoped principals) | The worker's report: `state`, `report` (4 KiB), `question` (1 KiB), up to 8 `options` of 200 bytes, up to 20 `outputs` of `{label, url}`. |
 | `task_message` | admin | While the job is unfinished, `agent_message`; otherwise the next prompt. |
 | `task_stop` | admin | Cancel the job, state `stopped`. |
 | `task_close` | admin | `done` or `dropped`, with an optional `note`; stops the job and the agent. |
@@ -653,8 +655,9 @@ and `task_get` returns them (`{}` for tasks from before labels); `agent_update`
 on the task agent changes its labels and those of later jobs, not the task's.
 Unlike a `run` agent's, a task agent's labels can match a principal's
 `agent_labels` selector, since only an admin starts tasks; the agent still
-needs `runner_access: true` to be reached. That gives the principal the agent
-and its jobs, not the `task_*` tools, which scoped principals cannot call yet.
+needs `runner_access: true` to be reached. That gives the principal the agent,
+its jobs and `task_update` on the task, but not the other `task_*` tools,
+which scoped principals cannot call yet.
 
 Runner clients see and update only tasks whose agent has `runner_access: true`,
 and do not get reports, questions, options or outputs back, nor the `parent_id`
@@ -662,14 +665,23 @@ of a task they cannot reach. The jobs of a task agent follow the task: while a
 runner cannot reach it (also once it is closed), `job_list`, `job_get`,
 `job_wait`, `job_cancel` and `usage` leave them out. A worker that calls
 `task_update` with the runner token therefore needs its task started with
-`runner_access: true`, and a persona that gives it this server's MCP tools. The
-first prompt ends with a line naming the task id and the tool to report with:
+`runner_access: true`, and a persona that gives it this server's MCP tools.
+The runner token says nothing about which agent is calling, so a worker
+holding it can report on any task a runner reaches, not only its own. A
+scoped principal reports only on tasks whose agent its scope reaches (its
+`agents` or `agent_labels`, with `runner_access`), and with `session_agent`
+set only on that agent's task. An in-VM caller that knows the calling agent
+passes `session_agent:` to `task_update/2` for the same limit; a caller held
+to its session agent's task gets `parent_id` as `null`. The caller's reach is
+read once, at the start of an update: an agent relabelled out of a scope
+while that update runs does not stop it. The first
+prompt ends with a line naming the task id and the tool to report with:
 `task_update`, or the `:task_report_tool` library option when an embedding
 application serves the report under its own name and calls `task_update/2`
-itself (with `actor: :runner`, or its own check that the caller is the task's
-worker). The option changes only that line; this server's tool keeps its name,
-and `serve` has no setting for it. With the option set, the worker needs the
-application's tool instead of this server's.
+itself (with `actor: :runner`, `scope:` or `session_agent:`, or its own check
+that the caller is the task's worker). The option changes only that line;
+this server's tool keeps its name, and `serve` has no setting for it. With the
+option set, the worker needs the application's tool instead of this server's.
 
 Events (`task.created`, `task.working`, `task.needs_input`,
 `task.ready_for_review`, `task.stopped`, `task.done`, `task.dropped`, and

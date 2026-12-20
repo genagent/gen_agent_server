@@ -316,6 +316,11 @@ defmodule GenAgentServer do
     do: GenServer.call(manager(opts), :runner_incarnations)
 
   @doc false
+  # Agents (with their current launch) that `scope` reaches.
+  def scope_incarnations(%Scope{} = scope, opts \\ []),
+    do: GenServer.call(manager(opts), {:scoped_incarnations, scope}, @call)
+
+  @doc false
   # The job with its server-defined error code, read together.
   def job_record(job_id, opts \\ []) do
     case :ets.lookup(GenAgentServer.Jobs.table(jobs(opts)), job_id) do
@@ -915,7 +920,7 @@ defmodule GenAgentServer do
 
     reachable =
       try do
-        GenServer.call(manager(opts), {:scoped_incarnations, scope})
+        scope_incarnations(scope, opts)
       catch
         :exit, _ -> %{}
       end
@@ -1227,13 +1232,49 @@ defmodule GenAgentServer do
   Experimental. The worker's report on its task: `:state` (`"working"`,
   `"needs_input"`, `"ready_for_review"` or `"stopped"`), `:report`, `:question`,
   `:options` (the answers offered) and `:outputs` (`[%{label, url}]`).
-  `actor: :runner` limits this to tasks whose agent runners may reach.
+
+  Who may report:
+
+    * `actor: :runner` limits this to tasks whose agent runners may reach.
+      The plain runner carries no caller identity, so it can report on any
+      such task, not only its own.
+    * `scope: scope` (a `GenAgentServer.Scope`) limits it to tasks whose
+      agent the scope reaches (its `agents` or `agent_labels`, with
+      `runner_access`), on the agent's current launch. With the scope's
+      `session_agent` set, only that agent's task.
+    * `session_agent: name` limits any caller to the task whose agent is
+      `name`, on that task's own launch of it: for an in-VM caller that knows
+      which agent is calling. `nil` is refused rather than read as no limit.
+
+  A task the caller may not report on is `{:error, {:unknown_task, id}}`. A
+  caller limited to its session agent's task gets `parent_id` as `nil`. The
+  caller's reach is read once, at the start of the update. `scope:` must be a
+  `GenAgentServer.Scope` or `nil`.
   """
   def task_update(task_id, opts) do
+    case opts[:scope] do
+      nil -> do_task_update(task_id, opts, task_role(opts[:actor]))
+      %Scope{} = scope -> do_task_update(task_id, opts, {:scoped, scope})
+      # Anything else (a decoded config map) must not fall back to admin.
+      _ -> {:error, {:invalid_task, "scope must be a GenAgentServer.Scope"}}
+    end
+  end
+
+  defp do_task_update(task_id, opts, role) do
     input = task_input(opts, [:state, :report, :question, :options, :outputs])
-    role = task_role(opts[:actor])
-    message = &{:update, &1["task_id"], Map.delete(&1, "task_id"), role}
-    task_call(Map.put(input, :task_id, task_id), message, opts)
+
+    # Both the option and the scope's binding apply when both are given.
+    bound = if match?(%Scope{}, opts[:scope]), do: opts[:scope].session_agent
+    # Given as nil, the option would silently mean no limit: refused.
+    given = if Keyword.has_key?(opts, :session_agent), do: [opts[:session_agent]], else: []
+    sessions = given ++ if(is_nil(bound), do: [], else: [bound])
+
+    if Enum.all?(sessions, &is_binary/1) do
+      message = &{:update, &1["task_id"], Map.delete(&1, "task_id"), role, sessions}
+      task_call(Map.put(input, :task_id, task_id), message, opts)
+    else
+      {:error, {:invalid_task, "session_agent must be an agent name"}}
+    end
   end
 
   @doc """
