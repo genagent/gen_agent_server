@@ -657,17 +657,29 @@ defmodule GenAgentServer.Tasks do
   end
 
   # Named by the caller: the task's agent, on the task's own launch (a later
-  # agent under the same name is not the task's).
-  defp own_task(_s, _task, []), do: :ok
+  # agent under the same name is not the task's). The bound agent's launch is
+  # read before the task, so a Manager stall answers the same for a stale
+  # task, a missing one and the caller's own.
+  defp bound_launch(_s, []), do: {:ok, nil}
 
-  defp own_task(s, task, sessions) do
-    with true <- Enum.all?(sessions, &(&1 == task["agent"])),
-         :ok <- own_agent(s, task) do
-      :ok
+  defp bound_launch(s, [name | _] = sessions) do
+    if Enum.all?(sessions, &(&1 == name)) do
+      case call(fn -> GenAgentServer.agent_incarnation(name, server: s.server) end) do
+        {:error, _} = error -> error
+        current -> {:ok, current}
+      end
     else
-      {:error, :server_unavailable} = error -> error
-      _ -> {:error, {:unknown_task, task["id"]}}
+      # Two different names: no task is both agents'.
+      {:ok, :none}
     end
+  end
+
+  defp own_task(_task, [], _bound), do: :ok
+
+  defp own_task(task, sessions, bound) do
+    if Enum.all?(sessions, &(&1 == task["agent"])) and same_launch?(task, bound),
+      do: :ok,
+      else: {:error, {:unknown_task, task["id"]}}
   end
 
   # A missing identity never matches, not even another missing one.
@@ -778,10 +790,11 @@ defmodule GenAgentServer.Tasks do
     with true <- is_binary(id),
          :ok <- key_shape(key),
          {:ok, reach} <- reach(s, role),
+         {:ok, bound} <- bound_launch(s, sessions),
          {:ok, %{} = task} <- s.mod.get(s.ref, id),
          true <- reach == :all or same_launch?(task, reach[task["agent"]]),
          true <- key_holder?(task, role, key),
-         :ok <- own_task(s, task, sessions) do
+         :ok <- own_task(task, sessions, bound) do
       {:ok, settle(s, task)}
     else
       {:error, :server_unavailable} = error -> error
@@ -844,7 +857,9 @@ defmodule GenAgentServer.Tasks do
   # A caller bound to its session agent sees only its own task: a parent is
   # another task (with its own agent), so its id is not shown.
   defp own_public(s, task, role, []), do: public(s, task, role)
-  defp own_public(s, task, role, _sessions), do: %{public(s, task, role) | "parent_id" => nil}
+  # Cleared before the projection, so no parent is looked up (a Manager call
+  # whose timing would tell a task with a parent from one without).
+  defp own_public(s, task, role, _sessions), do: public(s, %{task | "parent_id" => nil}, role)
 
   defp reachable(_s, _task, :admin), do: :ok
 

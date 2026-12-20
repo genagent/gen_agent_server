@@ -583,6 +583,52 @@ defmodule GenAgentServer.TasksCase do
           assert task["parent_id"] == open["id"]
         end
 
+        test "a bound caller's reply asks the Manager nothing about the parent" do
+          parent = finish!(start!("p", runner_access: true))
+          child = finish!(start!("c", runner_access: true, parent_id: parent["id"]))
+          manager = Process.whereis(Module.concat(GenAgentServer, Manager))
+          :erlang.trace(manager, true, [:receive])
+
+          try do
+            {:ok, _} =
+              Server.task_update(child["id"],
+                actor: :runner,
+                session_agent: child["agent"],
+                report_key: key(child),
+                report: "r"
+              )
+          after
+            :erlang.trace(manager, false, [:receive])
+          end
+
+          calls =
+            for {:"$gen_call", _, request} <- collect_trace(manager, []),
+                do: if(is_tuple(request), do: elem(request, 0), else: request)
+
+          # One reach lookup and one launch lookup, with or without a parent.
+          assert Enum.sort(calls) == [:incarnation, :runner_incarnations]
+        end
+
+        test "with session_agent: alone, a Manager stall answers alike for a stale task and a missing one" do
+          task = finish!(start!("x", runner_access: true))
+          name = task["agent"]
+          :ok = Server.stop_agent(name)
+          {:ok, _} = Server.start_agent(name, persona: "worker", runner_access: true)
+          manager = Process.whereis(Module.concat(GenAgentServer, Manager))
+          :ok = :sys.suspend(manager)
+
+          try do
+            for id <- [task["id"], "task_000000000000"] do
+              assert {:error, :server_unavailable} =
+                       Server.task_update(id, session_agent: name, report: "no")
+            end
+          after
+            :sys.resume(manager)
+          end
+
+          assert get!(task["id"])["last_report"] != "no"
+        end
+
         test "a caller bound to its session agent does not learn its task's parent" do
           parent = finish!(start!("p", runner_access: true))
           child = finish!(start!("c", runner_access: true, parent_id: parent["id"]))
