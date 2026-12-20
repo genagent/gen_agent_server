@@ -460,6 +460,76 @@ defmodule GenAgentServer.TasksCase do
                    Server.task_update(task["id"], scope: scope, report: "late")
         end
 
+        test "an agent restarted under the task agent's name is not the task's" do
+          task = finish!(start!("x", runner_access: true))
+          name = task["agent"]
+          {:ok, scope} = Server.Scope.new("w", %{"agents" => [name]})
+          :ok = Server.stop_agent(name)
+          {:ok, _} = Server.start_agent(name, persona: "worker", runner_access: true)
+
+          assert {:error, {:unknown_task, _}} =
+                   Server.task_update(task["id"], scope: scope, report: "no")
+
+          for opts <- [[session_agent: name], [actor: :runner, session_agent: name]] do
+            assert {:error, {:unknown_task, _}} =
+                     Server.task_update(task["id"], opts ++ [report: "no"])
+          end
+
+          assert get!(task["id"])["last_report"] != "no"
+        end
+
+        test "a session agent the scope does not select reaches nothing" do
+          mine = finish!(start!("mine", runner_access: true))
+          other = finish!(start!("other", runner_access: true))
+
+          {:ok, scope} =
+            Server.Scope.new("w", %{
+              "agents" => [other["agent"]],
+              "session_agent" => mine["agent"]
+            })
+
+          for t <- [mine, other] do
+            assert {:error, {:unknown_task, _}} =
+                     Server.task_update(t["id"], scope: scope, report: "no")
+          end
+        end
+
+        test "a scoped caller sees parents it reaches and no labels" do
+          hidden = finish!(start!("h", runner_access: true))
+          open = finish!(start!("o", runner_access: true))
+
+          child =
+            finish!(
+              start!("c", runner_access: true, parent_id: hidden["id"], labels: %{"a" => "1"})
+            )
+
+          other = finish!(start!("d", runner_access: true, parent_id: open["id"]))
+
+          {:ok, scope} =
+            Server.Scope.new("w", %{"agents" => [child["agent"], other["agent"], open["agent"]]})
+
+          client = scoped(scope)
+
+          {false, %{"task" => task}} =
+            call(client, "task_update", %{"task_id" => child["id"], "report" => "r"})
+
+          assert task["parent_id"] == nil
+          assert task["labels"] == %{}
+          refute inspect(task) =~ hidden["id"]
+
+          {false, %{"task" => task}} =
+            call(client, "task_update", %{"task_id" => other["id"], "report" => "r"})
+
+          assert task["parent_id"] == open["id"]
+        end
+
+        test "session_agent: nil is refused rather than read as no limit" do
+          task = finish!(start!("x", runner_access: true))
+
+          assert {:error, {:invalid_task, _}} =
+                   Server.task_update(task["id"], session_agent: nil, report: "x")
+        end
+
         test "an in-VM caller limits the update to its session agent's task" do
           mine = start!("mine", runner_access: true)
           other = start!("other", runner_access: true)

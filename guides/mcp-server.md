@@ -259,7 +259,8 @@ Configure them with `--principals-file PATH` (or
 - Embedding: `GenAgentServer.MCP.http_child_spec(principals: [{token, scope}])`
   with scopes from `GenAgentServer.Scope.new/2`. The Elixir API takes
   `scope:` on `list_agents`, `get_agent`, `list_personas`, `get_persona`,
-  `submit`, `run`, `notify`, `cancel`, `get_job`, `await` and `list_jobs`.
+  `submit`, `run`, `notify`, `cancel`, `get_job`, `await`, `list_jobs` and
+  `task_update`.
   There the scope decides which jobs exist for the caller (others are
   `unknown_job` or left out); the jobs it returns are full maps. Redaction
   to metadata is done by the MCP tools.
@@ -640,7 +641,7 @@ new agent receives the text.
 | `task_start` | admin | Record a task, start the agent `task-<id>` from `persona`, submit `prompt`. With `idempotency_key`, a repeat returns the same task. `labels` go on the task agent, so every job of the task carries them. |
 | `task_get` | admin, runner | The record, its job's status and its last 10 events. |
 | `task_list` | admin, runner | Compact rows by `state`, `tag`, `owner`, `updated_since`, newest first. |
-| `task_update` | admin, runner | The worker's report: `state`, `report` (4 KiB), `question` (1 KiB), up to 8 `options` of 200 bytes, up to 20 `outputs` of `{label, url}`. |
+| `task_update` | admin, runner, scoped (see Scoped principals) | The worker's report: `state`, `report` (4 KiB), `question` (1 KiB), up to 8 `options` of 200 bytes, up to 20 `outputs` of `{label, url}`. |
 | `task_message` | admin | While the job is unfinished, `agent_message`; otherwise the next prompt. |
 | `task_stop` | admin | Cancel the job, state `stopped`. |
 | `task_close` | admin | `done` or `dropped`, with an optional `note`; stops the job and the agent. |
@@ -654,8 +655,9 @@ and `task_get` returns them (`{}` for tasks from before labels); `agent_update`
 on the task agent changes its labels and those of later jobs, not the task's.
 Unlike a `run` agent's, a task agent's labels can match a principal's
 `agent_labels` selector, since only an admin starts tasks; the agent still
-needs `runner_access: true` to be reached. That gives the principal the agent
-and its jobs, not the `task_*` tools, which scoped principals cannot call yet.
+needs `runner_access: true` to be reached. That gives the principal the agent,
+its jobs and `task_update` on the task, but not the other `task_*` tools,
+which scoped principals cannot call yet.
 
 Runner clients see and update only tasks whose agent has `runner_access: true`,
 and do not get reports, questions, options or outputs back, nor the `parent_id`

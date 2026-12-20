@@ -316,6 +316,11 @@ defmodule GenAgentServer do
     do: GenServer.call(manager(opts), :runner_incarnations)
 
   @doc false
+  # Agents (with their current launch) that `scope` reaches.
+  def scope_incarnations(%Scope{} = scope, opts \\ []),
+    do: GenServer.call(manager(opts), {:scoped_incarnations, scope}, @call)
+
+  @doc false
   # The job with its server-defined error code, read together.
   def job_record(job_id, opts \\ []) do
     case :ets.lookup(GenAgentServer.Jobs.table(jobs(opts)), job_id) do
@@ -915,7 +920,7 @@ defmodule GenAgentServer do
 
     reachable =
       try do
-        GenServer.call(manager(opts), {:scoped_incarnations, scope})
+        scope_incarnations(scope, opts)
       catch
         :exit, _ -> %{}
       end
@@ -1238,7 +1243,8 @@ defmodule GenAgentServer do
       `runner_access`), on the agent's current launch. With the scope's
       `session_agent` set, only that agent's task.
     * `session_agent: name` limits any caller to the task whose agent is
-      `name`: for an in-VM caller that knows which agent is calling.
+      `name`, on that task's own launch of it: for an in-VM caller that knows
+      which agent is calling. `nil` is refused rather than read as no limit.
 
   A task the caller may not report on is `{:error, {:unknown_task, id}}`.
   """
@@ -1247,13 +1253,15 @@ defmodule GenAgentServer do
 
     role =
       case opts[:scope] do
-        %Scope{} = scope -> {:scope, scope}
+        %Scope{} = scope -> {:scoped, scope}
         _ -> task_role(opts[:actor])
       end
 
     # Both the option and the scope's binding apply when both are given.
     bound = if match?(%Scope{}, opts[:scope]), do: opts[:scope].session_agent
-    sessions = Enum.reject([opts[:session_agent], bound], &is_nil/1)
+    # Given as nil, the option would silently mean no limit: refused.
+    given = if Keyword.has_key?(opts, :session_agent), do: [opts[:session_agent]], else: []
+    sessions = given ++ if(is_nil(bound), do: [], else: [bound])
 
     if Enum.all?(sessions, &is_binary/1) do
       message = &{:update, &1["task_id"], Map.delete(&1, "task_id"), role, sessions}
@@ -1262,11 +1270,6 @@ defmodule GenAgentServer do
       {:error, {:invalid_task, "session_agent must be an agent name"}}
     end
   end
-
-  @doc false
-  # Agents (with their current launch) that `scope` reaches.
-  def scope_incarnations(%Scope{} = scope, opts \\ []),
-    do: GenServer.call(manager(opts), {:scoped_incarnations, scope}, @call)
 
   @doc """
   Experimental. While the task's job is unfinished, send `text` with
