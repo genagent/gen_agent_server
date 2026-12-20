@@ -140,11 +140,11 @@ defmodule GenAgentServer.Tasks do
   # relabelled out of the scope while the update runs does not stop it.
   def handle_call({:update, id, attrs, role, sessions}, _from, s) do
     reply =
-      with {:ok, task} <- fetch_own(s, id, role, sessions, attrs["report_key_hash"]),
+      with {:ok, task, reach} <- fetch_own(s, id, role, sessions, attrs["report_key_hash"]),
            :ok <- open(task),
            {:ok, new} <- apply_update(s, task, attrs),
            {:ok, new} <- save(s, task, new) do
-        {:ok, own_public(s, new, role, sessions)}
+        {:ok, own_public(s, new, role, sessions, reach)}
       end
 
     {:reply, reply, s}
@@ -660,17 +660,24 @@ defmodule GenAgentServer.Tasks do
   # agent under the same name is not the task's). The bound agent's launch is
   # read before the task, so a Manager stall answers the same for a stale
   # task, a missing one and the caller's own.
-  defp bound_launch(_s, []), do: {:ok, nil}
+  # A runner's or scope's reach already holds the launch of every agent it
+  # reaches (an agent it does not reach gets nil, which matches no task), so
+  # only an admin caller asks the Manager.
+  defp bound_launch(_s, [], _reach), do: {:ok, nil}
 
-  defp bound_launch(s, [name | _] = sessions) do
-    if Enum.all?(sessions, &(&1 == name)) do
-      case call(fn -> GenAgentServer.agent_incarnation(name, server: s.server) end) do
-        {:error, _} = error -> error
-        current -> {:ok, current}
-      end
-    else
+  defp bound_launch(s, [name | _] = sessions, reach) do
+    cond do
       # Two different names: no task is both agents'.
-      {:ok, :none}
+      not Enum.all?(sessions, &(&1 == name)) -> {:ok, :none}
+      is_map(reach) -> {:ok, reach[name]}
+      true -> agent_launch(s, name)
+    end
+  end
+
+  defp agent_launch(s, name) do
+    case call(fn -> GenAgentServer.agent_incarnation(name, server: s.server) end) do
+      {:error, :server_unavailable} = error -> error
+      current -> {:ok, current}
     end
   end
 
@@ -790,12 +797,12 @@ defmodule GenAgentServer.Tasks do
     with true <- is_binary(id),
          :ok <- key_shape(key),
          {:ok, reach} <- reach(s, role),
-         {:ok, bound} <- bound_launch(s, sessions),
+         {:ok, bound} <- bound_launch(s, sessions, reach),
          {:ok, %{} = task} <- s.mod.get(s.ref, id),
          true <- reach == :all or same_launch?(task, reach[task["agent"]]),
          true <- key_holder?(task, role, key),
          :ok <- own_task(task, sessions, bound) do
-      {:ok, settle(s, task)}
+      {:ok, settle(s, task), reach}
     else
       {:error, :server_unavailable} = error -> error
       {:error, {:unknown_task, _}} = error -> error
@@ -855,11 +862,29 @@ defmodule GenAgentServer.Tasks do
   defp reach_map(error), do: error
 
   # A caller bound to its session agent sees only its own task: a parent is
-  # another task (with its own agent), so its id is not shown.
-  defp own_public(s, task, role, []), do: public(s, task, role)
-  # Cleared before the projection, so no parent is looked up (a Manager call
-  # whose timing would tell a task with a parent from one without).
-  defp own_public(s, task, role, _sessions), do: public(s, %{task | "parent_id" => nil}, role)
+  # another task (with its own agent), so its id is not shown. It is cleared
+  # before the projection, so no parent is looked up. Others see a parent
+  # their reach (read once, at the start) covers, checked without asking the
+  # Manager again: a second call's timing would tell a task with a parent
+  # from one without.
+  defp own_public(s, task, :admin, [], _reach), do: public(s, task, :admin)
+
+  defp own_public(s, task, role, [], reach) do
+    parent = reached_parent(s, task["parent_id"], reach)
+    %{public(s, %{task | "parent_id" => nil}, role) | "parent_id" => parent}
+  end
+
+  defp own_public(s, task, role, _sessions, _reach),
+    do: public(s, %{task | "parent_id" => nil}, role)
+
+  defp reached_parent(_s, nil, _reach), do: nil
+
+  defp reached_parent(s, id, reach) do
+    case s.mod.get(s.ref, id) do
+      {:ok, %{} = parent} -> if same_launch?(parent, reach[parent["agent"]]), do: id
+      _ -> nil
+    end
+  end
 
   defp reachable(_s, _task, :admin), do: :ok
 

@@ -587,6 +587,7 @@ defmodule GenAgentServer.TasksCase do
           parent = finish!(start!("p", runner_access: true))
           child = finish!(start!("c", runner_access: true, parent_id: parent["id"]))
           manager = Process.whereis(Module.concat(GenAgentServer, Manager))
+          tasks = Process.whereis(GenAgentServer.Tasks)
           :erlang.trace(manager, true, [:receive])
 
           try do
@@ -597,16 +598,22 @@ defmodule GenAgentServer.TasksCase do
                 report_key: key(child),
                 report: "r"
               )
+
+            # Unbound: the parent is checked against the reach already read.
+            {:ok, %{"parent_id" => parent_id}} =
+              Server.task_update(child["id"], actor: :runner, report_key: key(child), report: "r")
+
+            assert parent_id == parent["id"]
           after
             :erlang.trace(manager, false, [:receive])
           end
 
           calls =
-            for {:"$gen_call", _, request} <- collect_trace(manager, []),
+            for {:"$gen_call", {^tasks, _}, request} <- collect_trace(manager, []),
                 do: if(is_tuple(request), do: elem(request, 0), else: request)
 
-          # One reach lookup and one launch lookup, with or without a parent.
-          assert Enum.sort(calls) == [:incarnation, :runner_incarnations]
+          # One reach lookup per update, with or without a parent, bound or not.
+          assert calls == [:runner_incarnations, :runner_incarnations]
         end
 
         test "with session_agent: alone, a Manager stall answers alike for a stale task and a missing one" do
