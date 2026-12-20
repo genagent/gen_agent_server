@@ -866,6 +866,11 @@ if Code.ensure_loaded?(Snodo.Server) do
       argument("report", :string, description: "At most 4096 bytes.")
       argument("question", :string, description: "At most 1024 bytes.")
 
+      argument("report_key", :string,
+        description:
+          "The report key in the task's prompt. Required for runner and scoped callers; admins may leave it out."
+      )
+
       argument("options", %{
         "type" => "array",
         "items" => %{"type" => "string"},
@@ -888,7 +893,7 @@ if Code.ensure_loaded?(Snodo.Server) do
       # A scoped principal reports on tasks whose agent its scope reaches
       # (only its session agent's task when that is set).
       def call(%{"task_id" => id} = a, ctx) do
-        keys = [:state, :report, :question, :options, :outputs]
+        keys = [:state, :report, :question, :options, :outputs, :report_key]
         opts = GenAgentServer.MCP.Helpers.task_opts(a, keys)
 
         opts =

@@ -27,13 +27,15 @@ defmodule GenAgentServer.TaskReportToolTest do
   test "the first prompt names task_update by default" do
     {task, text} = first_prompt([])
     assert text =~ "This work is task #{task["id"]}"
-    assert text =~ "with the task_update tool."
+
+    assert text =~
+             ~r/with the task_update tool, giving task_id "#{task["id"]}" and report_key "[\w-]{24}"\.\]/
   end
 
   test "the first prompt names the configured report tool" do
     {task, text} = first_prompt(task_report_tool: "tasks_update")
     assert text =~ "This work is task #{task["id"]}"
-    assert text =~ "with the tasks_update tool."
+    assert text =~ "with the tasks_update tool, giving task_id"
     refute text =~ "task_update tool"
 
     # The server's own tool keeps its name and still writes the report.
@@ -58,7 +60,11 @@ defmodule GenAgentServer.TaskReportToolTest do
     {:ok, job} = Server.await(first, 5_000)
     # The fake backend echoes the prompt, then " | history=...".
     assert job["result"]["text"] =~
-             "go on\n\n[This work is task #{task["id"]}. Report questions, blockers and outputs with the tasks_update tool.] |"
+             "go on\n\n[This work is task #{task["id"]}. Report questions, blockers and outputs with the tasks_update tool, giving task_id \"#{task["id"]}\" and report_key \"#{stored["report_key"]}\".] |"
+
+    # The key in that prompt is the task's (a key given is checked).
+    assert {:ok, _} =
+             Server.task_update(task["id"], report_key: stored["report_key"], report: "r")
 
     # Later messages are sent as given.
     {:ok, %{"route" => "prompt", "job_id" => later}} = Server.task_message(task["id"], "more")

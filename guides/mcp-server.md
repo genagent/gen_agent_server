@@ -233,7 +233,7 @@ are redacted, errors carry no backend text). The scope then narrows it:
 | Full job details | jobs created with the runner token (not a principal's) | only the jobs it created |
 | `submit`, `agent_notify` | reachable agents | agents in scope |
 | `job_cancel` | jobs of reachable agents | its own jobs, and jobs it can read on agents in scope |
-| `task_update` | tasks whose agent it reaches (any of them: the runner token carries no caller identity) | tasks whose agent launch it reaches; with `session_agent`, only that agent's task |
+| `task_update` | tasks whose agent it reaches, with the task's `report_key` | tasks whose agent launch it reaches, with the task's `report_key`; with `session_agent`, only that agent's task |
 | `agent_message`, `hook_event`, `monitor`, `usage`, `task_get`, `task_list` | allowed | refused with `scope_unsupported` (not scope-aware yet) |
 
 Configure them with `--principals-file PATH` (or
@@ -641,7 +641,7 @@ new agent receives the text.
 | `task_start` | admin | Record a task, start the agent `task-<id>` from `persona`, submit `prompt`. With `idempotency_key`, a repeat returns the same task. `labels` go on the task agent, so every job of the task carries them. |
 | `task_get` | admin, runner | The record, its job's status and its last 10 events. |
 | `task_list` | admin, runner | Compact rows by `state`, `tag`, `owner`, `updated_since`, newest first. |
-| `task_update` | admin, runner, scoped (see Scoped principals) | The worker's report: `state`, `report` (4 KiB), `question` (1 KiB), up to 8 `options` of 200 bytes, up to 20 `outputs` of `{label, url}`. |
+| `task_update` | admin, runner, scoped (see Scoped principals) | The worker's report: `state`, `report` (4 KiB), `question` (1 KiB), up to 8 `options` of 200 bytes, up to 20 `outputs` of `{label, url}`. `report_key` is the key in the worker's prompt: required for runner and scoped callers. |
 | `task_message` | admin | While the job is unfinished, `agent_message`; otherwise the next prompt. |
 | `task_stop` | admin | Cancel the job, state `stopped`. |
 | `task_close` | admin | `done` or `dropped`, with an optional `note`; stops the job and the agent. |
@@ -666,9 +666,21 @@ runner cannot reach it (also once it is closed), `job_list`, `job_get`,
 `job_wait`, `job_cancel` and `usage` leave them out. A worker that calls
 `task_update` with the runner token therefore needs its task started with
 `runner_access: true`, and a persona that gives it this server's MCP tools.
-The runner token says nothing about which agent is calling, so a worker
-holding it can report on any task a runner reaches, not only its own. A
-scoped principal reports only on tasks whose agent its scope reaches (its
+Each task has a report key, made at `task_start` and kept with the task. The
+closing line of the worker's first prompt gives it, with the task id (also the
+first prompt `task_message` sends after an interrupted start). Runner and
+scoped callers must pass it as `report_key`; admin callers may leave it out,
+and a key that is given must be the task's whoever gives it. A missing or
+wrong key is `unknown task`, as for a task the caller cannot reach. So a
+worker holding the shared runner token reports only on its own task. The key
+is never returned: not by `task_get`, `task_list`, task changes or events, and
+job prompts and results, where it appears, are content runners do not get.
+Admin readers do: a job's last reply becomes the task's report when the worker
+sends none, so an agent that repeats its prompt repeats the key to admins. A
+task stored before report keys has none: until it closes, it keeps the rules
+below without a key, and a key given for it matches nothing.
+
+Beyond the key, a scoped principal reports only on tasks whose agent its scope reaches (its
 `agents` or `agent_labels`, with `runner_access`), and with `session_agent`
 set only on that agent's task. An in-VM caller that knows the calling agent
 passes `session_agent:` to `task_update/2` for the same limit; a caller held
@@ -678,8 +690,8 @@ while that update runs does not stop it. The first
 prompt ends with a line naming the task id and the tool to report with:
 `task_update`, or the `:task_report_tool` library option when an embedding
 application serves the report under its own name and calls `task_update/2`
-itself (with `actor: :runner`, `scope:` or `session_agent:`, or its own check
-that the caller is the task's worker). The option changes only that line;
+itself (passing the worker's `report_key:` with `actor: :runner` or `scope:`,
+or as admin after its own check that the caller is the task's worker). The option changes only that line;
 this server's tool keeps its name, and `serve` has no setting for it. With the
 option set, the worker needs the application's tool instead of this server's.
 

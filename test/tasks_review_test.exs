@@ -178,6 +178,12 @@ defmodule GenAgentServer.TasksAccessTest do
     assert [_] = Server.list_agents()
   end
 
+  defp key(task) do
+    t = :sys.get_state(GenAgentServer.Tasks)
+    {:ok, stored} = t.mod.get(t.ref, task["id"])
+    stored["report_key"]
+  end
+
   # Finding 7
   test "a runner does not learn of a parent it cannot reach", %{runner: runner} do
     hidden = finish!(start!("x"))
@@ -186,10 +192,12 @@ defmodule GenAgentServer.TasksAccessTest do
     other = finish!(start!("w", runner_access: true, parent_id: open["id"]))
 
     for {tool, args} <- [{"task_get", %{}}, {"task_update", %{"report" => "r"}}] do
+      args = if tool == "task_update", do: Map.put(args, "report_key", key(child)), else: args
       {false, %{"task" => task}} = call(runner, tool, Map.put(args, "task_id", child["id"]))
       assert task["parent_id"] == nil
       refute inspect(task) =~ hidden["id"]
 
+      args = if tool == "task_update", do: Map.put(args, "report_key", key(other)), else: args
       {false, %{"task" => task}} = call(runner, tool, Map.put(args, "task_id", other["id"]))
       assert task["parent_id"] == open["id"]
     end

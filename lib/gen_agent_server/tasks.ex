@@ -39,7 +39,8 @@ defmodule GenAgentServer.Tasks do
   @max_tags 16
   @snapshot_limit 200
 
-  @private ~w(report_job settled_job idempotency_hash incarnation)
+  # `report_key` is the worker's secret: in its prompt, and never returned.
+  @private ~w(report_job settled_job idempotency_hash incarnation report_key)
   # Free text a runner does not get back, as with admin job results.
   @content ~w(last_report question options outputs idempotency_key close_note)
   @row ~w(id title state owner tags priority updated_at)
@@ -136,7 +137,7 @@ defmodule GenAgentServer.Tasks do
   # relabelled out of the scope while the update runs does not stop it.
   def handle_call({:update, id, attrs, role, sessions}, _from, s) do
     reply =
-      with {:ok, task} <- fetch_own(s, id, role, sessions),
+      with {:ok, task} <- fetch_own(s, id, role, sessions, attrs["report_key"]),
            :ok <- open(task),
            {:ok, new} <- apply_update(s, task, attrs),
            {:ok, new} <- save(s, task, new) do
@@ -277,6 +278,7 @@ defmodule GenAgentServer.Tasks do
       "state" => "not_started",
       "agent" => agent,
       "incarnation" => random_hex(6),
+      "report_key" => Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false),
       "job_id" => nil,
       "last_report" => nil,
       "question" => nil,
@@ -294,7 +296,7 @@ defmodule GenAgentServer.Tasks do
 
   defp begin(s, task, spec) do
     with :ok <- start_agent(s, task, spec),
-         do: submit(s, task, spec.prompt <> worker_note(task["id"], s.report_tool))
+         do: submit(s, task, spec.prompt <> worker_note(task, s.report_tool))
   end
 
   defp accept(s, task, job_id) do
@@ -334,7 +336,13 @@ defmodule GenAgentServer.Tasks do
     do: event(%{task | "state" => "not_started"}, "task.created", task["created_at"])
 
   # The worker cannot report on a task whose id it does not know.
-  defp worker_note(id, tool),
+  # A task from before report keys has none: its note names no key.
+  defp worker_note(%{"id" => id, "report_key" => key}, tool) when is_binary(key),
+    do:
+      "\n\n[This work is task #{id}. Report questions, blockers and outputs with the " <>
+        "#{tool} tool, giving task_id \"#{id}\" and report_key \"#{key}\".]"
+
+  defp worker_note(%{"id" => id}, tool),
     do:
       "\n\n[This work is task #{id}. Report questions, blockers and outputs with the #{tool} tool.]"
 
@@ -492,7 +500,7 @@ defmodule GenAgentServer.Tasks do
   # worker's first prompt, so it gets the same closing line as task_start's.
   defp resume(s, task, text) do
     text =
-      if is_nil(task["job_id"]), do: text <> worker_note(task["id"], s.report_tool), else: text
+      if is_nil(task["job_id"]), do: text <> worker_note(task, s.report_tool), else: text
 
     with {:ok, job_id} <- submit(s, task, text) do
       new = clear_question(%{task | "state" => "working", "job_id" => job_id})
@@ -701,20 +709,38 @@ defmodule GenAgentServer.Tasks do
   # For an update. The caller's reach is read before the task, so a stalled
   # manager reads the same for a task that exists outside it as for one that
   # does not; and a task the caller may not update is not settled.
-  defp fetch_own(s, id, role, sessions) do
+  defp fetch_own(s, id, role, sessions, key) do
     with true <- is_binary(id),
+         :ok <- key_shape(key),
          {:ok, reach} <- reach(s, role),
          {:ok, %{} = task} <- s.mod.get(s.ref, id),
          true <- reach == :all or same_launch?(task, reach[task["agent"]]),
+         true <- key_holder?(task, role, key),
          :ok <- own_task(s, task, sessions) do
       {:ok, settle(s, task)}
     else
       {:error, :server_unavailable} = error -> error
       {:error, {:unknown_task, _}} = error -> error
+      {:error, {:invalid_task, _}} = error -> error
       {:error, reason} -> {:error, {:task_store_failed, reason}}
       _ -> {:error, {:unknown_task, id}}
     end
   end
+
+  defp key_shape(nil), do: :ok
+  defp key_shape(key) when is_binary(key) and byte_size(key) in 1..128, do: :ok
+  defp key_shape(_), do: invalid("report_key must be the key from the task's prompt")
+
+  # A key given must be the task's, for any caller. Runners and scoped callers
+  # must give one; admins may leave it out. A task from before report keys has
+  # none, and keeps the reach rules alone until it closes.
+  defp key_holder?(%{"report_key" => stored}, role, key) when is_binary(stored) do
+    if is_binary(key),
+      do: byte_size(key) == byte_size(stored) and :crypto.hash_equals(key, stored),
+      else: role == :admin
+  end
+
+  defp key_holder?(_task, _role, key), do: is_nil(key)
 
   defp reach(_s, :admin), do: {:ok, :all}
 

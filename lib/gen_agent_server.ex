@@ -1235,9 +1235,11 @@ defmodule GenAgentServer do
 
   Who may report:
 
+    * `report_key: key` is the key in the closing line of the worker's
+      prompt. Runner and scoped callers must give it; admin callers may leave
+      it out. A key that is given must be the task's, whoever gives it. A task
+      started before report keys has none and keeps the rules below alone.
     * `actor: :runner` limits this to tasks whose agent runners may reach.
-      The plain runner carries no caller identity, so it can report on any
-      such task, not only its own.
     * `scope: scope` (a `GenAgentServer.Scope`) limits it to tasks whose
       agent the scope reaches (its `agents` or `agent_labels`, with
       `runner_access`), on the agent's current launch. With the scope's
@@ -1261,7 +1263,7 @@ defmodule GenAgentServer do
   end
 
   defp do_task_update(task_id, opts, role) do
-    input = task_input(opts, [:state, :report, :question, :options, :outputs])
+    input = task_input(opts, [:state, :report, :question, :options, :outputs, :report_key])
 
     # Both the option and the scope's binding apply when both are given.
     bound = if match?(%Scope{}, opts[:scope]), do: opts[:scope].session_agent
