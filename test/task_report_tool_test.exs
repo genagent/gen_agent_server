@@ -50,7 +50,17 @@ defmodule GenAgentServer.TaskReportToolTest do
   test "an invalid report tool name is refused at start" do
     Process.flag(:trap_exit, true)
 
-    for bad <- ["", "has space", String.duplicate("x", 65), :task_update, "tool;rm"] do
+    for bad <- [
+          "",
+          "has space",
+          String.duplicate("x", 65),
+          :task_update,
+          nil,
+          "tool;rm",
+          "task_update\n",
+          "a\nb",
+          "x]"
+        ] do
       assert {:error, {%ArgumentError{message: message}, _}} =
                Server.start_link(opts(task_report_tool: bad))
 

@@ -663,9 +663,12 @@ runner cannot reach it (also once it is closed), `job_list`, `job_get`,
 `task_update` with the runner token therefore needs its task started with
 `runner_access: true`, and a persona that gives it this server's MCP tools. The
 first prompt ends with a line naming the task id and the tool to report with:
-`task_update`, or the server's `:task_report_tool` option when an embedding
-application serves the report under its own name (and calls `task_update/2`
-itself). The option changes only that line; this server's tool keeps its name.
+`task_update`, or the `:task_report_tool` library option when an embedding
+application serves the report under its own name and calls `task_update/2`
+itself (with `actor: :runner`, or its own check that the caller is the task's
+worker). The option changes only that line; this server's tool keeps its name,
+and `serve` has no setting for it. With the option set, the worker needs the
+application's tool instead of this server's.
 
 Events (`task.created`, `task.working`, `task.needs_input`,
 `task.ready_for_review`, `task.stopped`, `task.done`, `task.dropped`, and

@@ -88,7 +88,7 @@ defmodule GenAgentServer.Tasks do
           mod: mod,
           ref: ref,
           server: Keyword.fetch!(opts, :server),
-          report_tool: Keyword.get(opts, :report_tool, "task_update")
+          report_tool: Keyword.fetch!(opts, :report_tool)
         }
 
         recover(s)
