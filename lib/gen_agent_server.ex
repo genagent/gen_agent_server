@@ -1457,7 +1457,14 @@ defmodule GenAgentServer do
               |> Map.put(:report_key_hash, GenAgentServer.Tasks.key_hash(key)),
             else: input
 
-        message = &{:update, &1["task_id"], Map.delete(&1, "task_id"), role, sessions}
+        server = instance(opts)
+
+        # The Manager lookups run here, in the caller's process, as the
+        # message is built: a stalled Manager holds up this caller only.
+        message =
+          &{:update, &1["task_id"], Map.delete(&1, "task_id"), role, sessions,
+           GenAgentServer.Tasks.update_lookups(role, sessions, server)}
+
         # The scope is in the message's role; task_call refuses one in opts.
         task_call(Map.put(input, :task_id, task_id), message, Keyword.delete(opts, :scope))
     end

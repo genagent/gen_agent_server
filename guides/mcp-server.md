@@ -750,7 +750,10 @@ with `session_agent` set only on that agent's task. An in-VM caller that
 knows the calling agent passes `session_agent:` to `task_update/2` for the
 same limit; a caller held to its session agent's task gets `parent_id` as
 `null`. The caller's reach is read once, at the start of an update: an agent
-relabelled out of a scope while that update runs does not stop it.
+relabelled out of a scope while that update runs does not stop it. That read
+(and, for `session_agent:`, the bound agent's launch) happens in the caller's
+own process before it reaches the task process, so a stalled agent manager
+holds up that update only, not other task calls.
 
 The first prompt's closing line names the tool to report with: `task_update`,
 or the `:task_report_tool` library option when an embedding application

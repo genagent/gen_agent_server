@@ -138,9 +138,11 @@ defmodule GenAgentServer.Tasks do
   #
   # The caller's reach is read once, at the start, like a job read: an agent
   # relabelled out of the scope while the update runs does not stop it.
-  def handle_call({:update, id, attrs, role, sessions}, _from, s) do
+  def handle_call({:update, id, attrs, role, sessions, lookups}, _from, s) do
+    key = attrs["report_key_hash"]
+
     reply =
-      with {:ok, task, reach} <- fetch_own(s, id, role, sessions, attrs["report_key_hash"]),
+      with {:ok, task, reach} <- fetch_own(s, id, role, sessions, key, lookups),
            :ok <- open(task),
            {:ok, new} <- apply_update(s, task, attrs),
            {:ok, new} <- save(s, task, new) do
@@ -844,14 +846,27 @@ defmodule GenAgentServer.Tasks do
     end
   end
 
-  # For an update. The caller's reach is read before the task, so a stalled
-  # manager reads the same for a task that exists outside it as for one that
-  # does not; and a task the caller may not update is not settled.
-  defp fetch_own(s, id, role, sessions, key) do
+  @doc false
+  # The Manager lookups of an update (the caller's reach, and the launch of
+  # the agent it is bound to), made in the caller's process before it calls
+  # this one: a stalled Manager then holds up that caller, not every task
+  # call queued behind it here. `server` is the instance name.
+  def update_lookups(role, sessions, server) do
+    s = %{server: server}
+
+    with {:ok, reach} <- reach(s, role),
+         {:ok, bound} <- bound_launch(s, sessions, reach),
+         do: {:ok, reach, bound}
+  end
+
+  # For an update. The caller's reach is read before the task (by
+  # update_lookups/3), so a stalled manager reads the same for a task that
+  # exists outside it as for one that does not; and a task the caller may not
+  # update is not settled.
+  defp fetch_own(s, id, role, sessions, key, lookups) do
     with true <- is_binary(id),
          :ok <- key_shape(key),
-         {:ok, reach} <- reach(s, role),
-         {:ok, bound} <- bound_launch(s, sessions, reach),
+         {:ok, reach, bound} <- lookups,
          {:ok, %{} = task} <- s.mod.get(s.ref, id),
          true <- reach == :all or same_launch?(task, reach[task["agent"]]),
          true <- key_holder?(task, role, key),

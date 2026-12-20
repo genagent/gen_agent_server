@@ -623,12 +623,16 @@ defmodule GenAgentServer.TasksCase do
             :erlang.trace(manager, false, [:receive])
           end
 
+          # The lookups run in the caller (here, the test), not the task process.
+          me = self()
+
           calls =
-            for {:"$gen_call", {^tasks, _}, request} <- collect_trace(manager, []),
-                do: if(is_tuple(request), do: elem(request, 0), else: request)
+            for {:"$gen_call", {from, _}, request} <- collect_trace(manager, []),
+                from in [me, tasks],
+                do: {from == me, if(is_tuple(request), do: elem(request, 0), else: request)}
 
           # One reach lookup per update, with or without a parent, bound or not.
-          assert calls == [:runner_incarnations, :runner_incarnations]
+          assert calls == [{true, :runner_incarnations}, {true, :runner_incarnations}]
         end
 
         test "with session_agent: alone, a Manager stall answers alike for a stale task and a missing one" do
@@ -649,6 +653,35 @@ defmodule GenAgentServer.TasksCase do
           end
 
           assert get!(task["id"])["last_report"] != "no"
+        end
+
+        # #236
+        test "a Manager stall holds up the updating caller, not the task process" do
+          task = finish!(start!("x", runner_access: true))
+          manager = Process.whereis(Module.concat(GenAgentServer, Manager))
+          :ok = :sys.suspend(manager)
+
+          try do
+            stuck =
+              for opts <- [
+                    [session_agent: task["agent"]],
+                    [actor: :runner, report_key: key(task)]
+                  ] do
+                Task.async(fn -> Server.task_update(task["id"], opts ++ [report: "late"]) end)
+              end
+
+            Process.sleep(100)
+
+            # An admin update and a read go straight through the task process.
+            {elapsed, {:ok, _}} =
+              :timer.tc(fn -> Server.task_update(task["id"], report: "now") end, :millisecond)
+
+            assert elapsed < 1_000
+            assert {:ok, %{"last_report" => "now"}} = Server.task_get(task["id"])
+            assert Enum.all?(stuck, &is_nil(Task.yield(&1, 0)))
+          after
+            :sys.resume(manager)
+          end
         end
 
         test "a caller bound to its session agent does not learn its task's parent" do
