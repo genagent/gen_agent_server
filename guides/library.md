@@ -324,6 +324,13 @@ Alternatively set `GEN_AGENT_SERVER_JOB_STATE` or pass
 The default is `GenAgentServer.JobStore.Memory`. Implement
 `GenAgentServer.JobStore` to use another store.
 
+The file store appends one JSON line per write. A write that fails part way
+is cut back to the previous line; if that cut fails too, the write reports
+both errors (counted in `job_store` health), and the next write first cuts
+the unterminated tail back to the last complete line. While that cut fails,
+the store refuses every write, so a submit gets `job_store_unavailable`
+rather than a log that would not replay.
+
 After a restart, use `job_get` or `job_wait` with the original ID. **Lost**
 means the server or job scheduler restarted while the job was queued or
 running. With intact history written by this version, a lost job without
@@ -344,9 +351,12 @@ store's writer decides the acceptance and answers the caller itself, or a
 deadline process of its own refuses it, so the answer no longer waits on
 the scheduler and a submit is never accepted after its caller's deadline.
 The accepted job is readable as soon as `submit` returns; the scheduler
-queues it when it catches up. The delete of a refused record is a plain
-write, not synced: after an OS crash, or if that delete fails, the record
-can come back as `lost`. A settled outcome is written and synced before anyone hears of it:
+queues it when it catches up. The delete of a refused record is synced too
+(with `delete_durable/2`, where a custom store has it; otherwise `delete/2`),
+and tried once more if it fails. Each failed attempt counts in the admin
+monitor's `job_store` health. The caller hears the refusal before the
+delete, so a crash in between, or both attempts failing, can bring the
+record back as `lost` on the next reload. A settled outcome is written and synced before anyone hears of it:
 waiters (`await`, `job_wait`), cancellers, the change feed, and readers of
 the job, who see it as it was until then. If that write fails the outcome is
 still delivered, and the failure shows in the admin monitor's `job_store`
@@ -364,7 +374,7 @@ between the writer's accept and its reply, a writer killed or not drained
 within its shutdown, and a failed delete. A `cancel` answers by the same
 deadline, measured from its request: if the agent has not answered the
 interrupt, or the outcome write is still out, the caller gets the job as it
-stands, with status `"cancelling"` while an interrupt is out to the agent. The running record and
+stands, with status `"cancelling"` while an interrupt is out to the agent. The running record and sweep
 deletions stay queued writes. With the file store this costs about one
 fsync per write: on a local SSD under macOS, a `submit` went from about
 0.1 ms to 1.1 ms and an `ask` from about 0.05 ms to 1.4 to 2 ms (fake
@@ -375,7 +385,10 @@ revoked) costs one fsync per job. An acknowledged write also waits behind
 a log compaction, which rewrites and syncs the whole log about every
 `live / 3` writes. The in-memory
 default writes nothing. A custom `JobStore` can implement the optional
-`put_durable/2`; otherwise `put/2` is used for these writes too.
+`put_durable/2` and `delete_durable/2`; otherwise `put/2` and `delete/2` are
+used for these writes too. A refused acceptance costs one or two more
+fsyncs, for its delete and a retry; refusals happen only when the store is
+slow or failing.
 
 The server never replays the prompt. It tries to interrupt
 surviving turns on persistent agents and disposes of orphaned one-off
