@@ -84,7 +84,13 @@ defmodule GenAgentServer.Tasks do
 
     case mod.init(args) do
       {:ok, ref} ->
-        s = %{mod: mod, ref: ref, server: Keyword.fetch!(opts, :server)}
+        s = %{
+          mod: mod,
+          ref: ref,
+          server: Keyword.fetch!(opts, :server),
+          report_tool: Keyword.get(opts, :report_tool, "task_update")
+        }
+
         recover(s)
         {:ok, s}
 
@@ -283,7 +289,7 @@ defmodule GenAgentServer.Tasks do
 
   defp begin(s, task, spec) do
     with :ok <- start_agent(s, task, spec),
-         do: submit(s, task, spec.prompt <> worker_note(task["id"]))
+         do: submit(s, task, spec.prompt <> worker_note(task["id"], s.report_tool))
   end
 
   defp accept(s, task, job_id) do
@@ -323,9 +329,9 @@ defmodule GenAgentServer.Tasks do
     do: event(%{task | "state" => "not_started"}, "task.created", task["created_at"])
 
   # The worker cannot report on a task whose id it does not know.
-  defp worker_note(id),
+  defp worker_note(id, tool),
     do:
-      "\n\n[This work is task #{id}. Report questions, blockers and outputs with the task_update tool.]"
+      "\n\n[This work is task #{id}. Report questions, blockers and outputs with the #{tool} tool.]"
 
   defp start_agent(s, task, spec) do
     opts = [

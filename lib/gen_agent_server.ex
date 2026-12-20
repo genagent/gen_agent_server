@@ -47,6 +47,11 @@ defmodule GenAgentServer do
     * `:task_store` — experimental: `{module, opts}` enabling tasks, see
       `GenAgentServer.TaskStore`. Without it the task functions return
       `{:error, :tasks_disabled}`.
+    * `:task_report_tool` (`"task_update"`) — experimental: the tool a task's
+      first prompt tells the worker to report with. For an application that
+      serves the report under its own name and calls `task_update/2` itself;
+      it renames nothing on this server's MCP tools. 1-64 characters of
+      `A-Z a-z 0-9 _ - .`.
     * `:base` — base layer under every persona: `"backend"` (default backend),
       `"options"` (backend-neutral, e.g. `working_dir`) and `"backends"`
       (per-backend defaults, e.g. `%{"claude" => %{"model" => "haiku"}}`).
@@ -112,6 +117,13 @@ defmodule GenAgentServer do
               "invalid :runner_job_visibility #{inspect(other)} (expected :reachable or :all)"
     end
 
+    report_tool = Keyword.get(opts, :task_report_tool, "task_update")
+
+    unless is_binary(report_tool) and report_tool =~ ~r/\A[A-Za-z0-9_.-]{1,64}\z/ do
+      raise ArgumentError,
+            "invalid :task_report_tool #{inspect(report_tool)} (expected 1-64 characters of A-Z a-z 0-9 _ - .)"
+    end
+
     manager = manager(name)
     {module, _} = store = Keyword.get(opts, :job_store, {GenAgentServer.JobStore.Memory, []})
     writer = if module != GenAgentServer.JobStore.Memory, do: Module.concat(name, JobStore.Writer)
@@ -159,7 +171,12 @@ defmodule GenAgentServer do
     # Last: it reads jobs to recover, and nothing else depends on it.
     children =
       if task_store,
-        do: children ++ [{GenAgentServer.Tasks, name: tasks, store: task_store, server: name}],
+        do:
+          children ++
+            [
+              {GenAgentServer.Tasks,
+               name: tasks, store: task_store, server: name, report_tool: report_tool}
+            ],
         else: children
 
     Supervisor.init(children, strategy: :rest_for_one)
