@@ -178,10 +178,11 @@ defmodule GenAgentServer.TasksAccessTest do
     assert [_] = Server.list_agents()
   end
 
+  # The key the worker reads in its first prompt (the fake agent echoes it).
   defp key(task) do
-    t = :sys.get_state(GenAgentServer.Tasks)
-    {:ok, stored} = t.mod.get(t.ref, task["id"])
-    stored["report_key"]
+    {:ok, job} = Server.await(task["job_id"], 5_000)
+    [_, key] = Regex.run(~r/report_key "([^"]+)"/, job["result"]["text"])
+    key
   end
 
   # Finding 7
@@ -643,8 +644,8 @@ defmodule GenAgentServer.TasksIdentityTest do
       # A runner cannot set the private markers either: they are dropped.
       forged = [task_id: record["id"], incarnation: record["incarnation"]]
       opts = [label: record["id"], actor: :runner] ++ forged
-      {:ok, id} = Server.submit(record["agent"], "slow:3000", opts)
-      send(test, {:injected, id})
+      # Runners cannot steer a task agent at all.
+      send(test, {:injected, Server.submit(record["agent"], "slow:3000", opts)})
     end
 
     flaky(dir, {:inject, inject})
@@ -652,9 +653,8 @@ defmodule GenAgentServer.TasksIdentityTest do
     catch_exit(Server.task_start("A title", "slow:2000", persona: "worker", runner_access: true))
 
     assert [%{"id" => id}] = restarted()
-    assert_received {:injected, injected}
+    assert_received {:injected, {:error, {:unknown_agent, _}}}
     assert {:ok, task} = Server.task_get(id)
-    assert task["job_id"] != injected
     assert task["job"]["id"] == task["job_id"]
   end
 

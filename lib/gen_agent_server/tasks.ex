@@ -39,8 +39,10 @@ defmodule GenAgentServer.Tasks do
   @max_tags 16
   @snapshot_limit 200
 
-  # `report_key` is the worker's secret: in its prompt, and never returned.
-  @private ~w(report_job settled_job idempotency_hash incarnation report_key)
+  # The worker's report key is stored as `report_key_hash`. The key itself
+  # (`report_key`) is kept only until the first prompt is submitted, which is
+  # the only time it is needed. Neither is ever returned.
+  @private ~w(report_job settled_job idempotency_hash incarnation report_key report_key_hash)
   # Free text a runner does not get back, as with admin job results.
   @content ~w(last_report question options outputs idempotency_key close_note)
   @row ~w(id title state owner tags priority updated_at)
@@ -272,13 +274,15 @@ defmodule GenAgentServer.Tasks do
 
   defp new_task(spec, id, agent) do
     at = now()
+    key = Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false)
 
     Map.merge(spec.fields, %{
+      "report_key" => key,
+      "report_key_hash" => key_hash(key),
       "id" => id,
       "state" => "not_started",
       "agent" => agent,
       "incarnation" => random_hex(6),
-      "report_key" => Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false),
       "job_id" => nil,
       "last_report" => nil,
       "question" => nil,
@@ -296,7 +300,7 @@ defmodule GenAgentServer.Tasks do
 
   defp begin(s, task, spec) do
     with :ok <- start_agent(s, task, spec),
-         do: submit(s, task, spec.prompt <> worker_note(task, s.report_tool))
+         do: submit(s, task, spec.prompt <> worker_note(task, s.report_tool), spec.prompt)
   end
 
   defp accept(s, task, job_id) do
@@ -340,7 +344,8 @@ defmodule GenAgentServer.Tasks do
   defp worker_note(%{"id" => id, "report_key" => key}, tool) when is_binary(key),
     do:
       "\n\n[This work is task #{id}. Report questions, blockers and outputs with the " <>
-        "#{tool} tool, giving task_id \"#{id}\" and report_key \"#{key}\".]"
+        ~s(#{tool} tool, giving task_id "#{id}" and report_key "#{key}". Keep the ) <>
+        "key private: do not repeat it or pass it to other agents.]"
 
   defp worker_note(%{"id" => id}, tool),
     do:
@@ -373,8 +378,11 @@ defmodule GenAgentServer.Tasks do
   defp stop_agent(_s, _task), do: :ok
 
   # `:task_id` marks the job as submitted here; recovery trusts nothing else.
-  defp submit(s, task, prompt) do
+  # `preview` is what the job keeps as its prompt preview: the prompt without
+  # the closing line, so the key is not in the job store.
+  defp submit(s, task, prompt, preview) do
     opts = [
+      preview: preview,
       label: task["id"],
       task_id: task["id"],
       incarnation: task["incarnation"],
@@ -499,10 +507,10 @@ defmodule GenAgentServer.Tasks do
   # A task whose start was interrupted has no job yet: this text is the
   # worker's first prompt, so it gets the same closing line as task_start's.
   defp resume(s, task, text) do
-    text =
+    prompt =
       if is_nil(task["job_id"]), do: text <> worker_note(task, s.report_tool), else: text
 
-    with {:ok, job_id} <- submit(s, task, text) do
+    with {:ok, job_id} <- submit(s, task, prompt, text) do
       new = clear_question(%{task | "state" => "working", "job_id" => job_id})
 
       case save(s, task, new) do
@@ -734,13 +742,15 @@ defmodule GenAgentServer.Tasks do
   # A key given must be the task's, for any caller. Runners and scoped callers
   # must give one; admins may leave it out. A task from before report keys has
   # none, and keeps the reach rules alone until it closes.
-  defp key_holder?(%{"report_key" => stored}, role, key) when is_binary(stored) do
+  defp key_holder?(%{"report_key_hash" => stored}, role, key) when is_binary(stored) do
     if is_binary(key),
-      do: byte_size(key) == byte_size(stored) and :crypto.hash_equals(key, stored),
+      do: :crypto.hash_equals(key_hash(key), stored),
       else: role == :admin
   end
 
   defp key_holder?(_task, _role, key), do: is_nil(key)
+
+  defp key_hash(key), do: :crypto.hash(:sha256, key) |> Base.encode16(case: :lower)
 
   defp reach(_s, :admin), do: {:ok, :all}
 
@@ -943,7 +953,11 @@ defmodule GenAgentServer.Tasks do
     with :ok <- write(s, new, events), do: {:ok, new}
   end
 
+  # Once a job is recorded the first prompt has gone out: the key itself is
+  # not kept past that, only its hash.
   defp write(s, task, events) do
+    task = if task["job_id"], do: Map.delete(task, "report_key"), else: task
+
     case s.mod.commit(s.ref, task, events) do
       :ok ->
         :ok

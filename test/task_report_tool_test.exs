@@ -29,7 +29,7 @@ defmodule GenAgentServer.TaskReportToolTest do
     assert text =~ "This work is task #{task["id"]}"
 
     assert text =~
-             ~r/with the task_update tool, giving task_id "#{task["id"]}" and report_key "[\w-]{24}"\.\]/
+             ~r/with the task_update tool, giving task_id "#{task["id"]}" and report_key "[\w-]{24}"\. Keep the key private: do not repeat it or pass it to other agents\.\]/
   end
 
   test "the first prompt names the configured report tool" do
@@ -54,17 +54,27 @@ defmodule GenAgentServer.TaskReportToolTest do
     # As an interrupted start leaves it: stopped, no job recorded.
     %{mod: mod, ref: ref} = :sys.get_state(Module.concat(Server, Tasks))
     {:ok, stored} = mod.get(ref, task["id"])
-    :ok = mod.commit(ref, %{stored | "state" => "stopped", "job_id" => nil}, [])
+    # The key itself is kept only until a job is recorded.
+    refute Map.has_key?(stored, "report_key")
+    key = "k-interrupted-0123456789"
+    hash = :crypto.hash(:sha256, key) |> Base.encode16(case: :lower)
+    stored = %{stored | "state" => "stopped", "job_id" => nil, "report_key_hash" => hash}
+    :ok = mod.commit(ref, Map.put(stored, "report_key", key), [])
 
     {:ok, %{"route" => "prompt", "job_id" => first}} = Server.task_message(task["id"], "go on")
     {:ok, job} = Server.await(first, 5_000)
     # The fake backend echoes the prompt, then " | history=...".
     assert job["result"]["text"] =~
-             "go on\n\n[This work is task #{task["id"]}. Report questions, blockers and outputs with the tasks_update tool, giving task_id \"#{task["id"]}\" and report_key \"#{stored["report_key"]}\".] |"
+             "go on\n\n[This work is task #{task["id"]}. Report questions, blockers and outputs with the tasks_update tool, giving task_id \"#{task["id"]}\" and report_key \"#{key}\". Keep the key private: do not repeat it or pass it to other agents.] |"
+
+    # Once that job is recorded, only the hash is kept.
+    {:ok, resumed} = mod.get(ref, task["id"])
+    refute Map.has_key?(resumed, "report_key")
+    assert resumed["report_key_hash"] == hash
 
     # The key in that prompt is the task's (a key given is checked).
     assert {:ok, _} =
-             Server.task_update(task["id"], report_key: stored["report_key"], report: "r")
+             Server.task_update(task["id"], report_key: key, report: "r")
 
     # Later messages are sent as given.
     {:ok, %{"route" => "prompt", "job_id" => later}} = Server.task_message(task["id"], "more")

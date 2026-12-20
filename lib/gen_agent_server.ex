@@ -436,7 +436,7 @@ defmodule GenAgentServer do
     msg =
       case role(opts, :actor) do
         :admin -> {:whereis, name}
-        role -> {:whereis, name, role}
+        role -> {:whereis, name, role, :steer}
       end
 
     case GenServer.call(manager(opts), msg) do
@@ -467,7 +467,8 @@ defmodule GenAgentServer do
   def message(name, text, opts \\ []) do
     role = if opts[:actor] == :runner, do: :runner, else: :admin
 
-    with {:ok, from} <- GenAgentServer.Hooks.validate(text, opts[:from]) do
+    with {:ok, from} <- GenAgentServer.Hooks.validate(text, opts[:from]),
+         :ok <- runner_may_steer(name, role, opts) do
       case deliver_live(name, text, from, role, opts) do
         :fallback -> queue_for_hooks(name, text, from, role, opts, false)
         :no_session -> queue_for_hooks(name, text, from, role, opts, true)
@@ -499,6 +500,16 @@ defmodule GenAgentServer do
         error -> delivery_error(name, error)
       end
     end
+  end
+
+  # A task agent is steered by admins only: its session holds the task's
+  # report key.
+  defp runner_may_steer(_name, :admin, _opts), do: :ok
+
+  defp runner_may_steer(name, :runner, opts) do
+    if GenServer.call(manager(opts), {:task_agent?, name}),
+      do: {:error, {:unknown_agent, name}},
+      else: :ok
   end
 
   defp same_launch(name, opts) do
@@ -594,10 +605,13 @@ defmodule GenAgentServer do
     end
   end
 
-  # `:task_id` and `:incarnation` mark a job as a task's own. Only the Tasks
-  # process sets them, and it never submits as a runner.
+  # `:task_id` and `:incarnation` mark a job as a task's own, and `:preview`
+  # replaces its prompt preview. Only the Tasks process sets them, and it never
+  # submits as a runner.
   defp submit_meta_keys(:runner), do: [:ephemeral, :actor, :parent_job, :scope]
-  defp submit_meta_keys(_actor), do: [:ephemeral, :actor, :incarnation, :task_id, :parent_job]
+
+  defp submit_meta_keys(_actor),
+    do: [:ephemeral, :actor, :incarnation, :task_id, :parent_job, :preview]
 
   defp normalize_label(nil), do: {:ok, nil}
 
@@ -1237,7 +1251,8 @@ defmodule GenAgentServer do
 
     * `report_key: key` is the key in the closing line of the worker's
       prompt. Runner and scoped callers must give it; admin callers may leave
-      it out. A key that is given must be the task's, whoever gives it. A task
+      it out. A key that is given must be the task's, whoever gives it, and
+      one that is not a string of 1 to 128 bytes is `invalid_task`. A task
       started before report keys has none and keeps the rules below alone.
     * `actor: :runner` limits this to tasks whose agent runners may reach.
     * `scope: scope` (a `GenAgentServer.Scope`) limits it to tasks whose

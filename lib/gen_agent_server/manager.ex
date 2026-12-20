@@ -524,6 +524,18 @@ defmodule GenAgentServer.Manager do
     {:reply, reply, s}
   end
 
+  def handle_call({:task_agent?, n}, _f, s),
+    do: {:reply, match?({:ok, %{"task" => true}}, fetch_spec(s, n)), s}
+
+  # For notify and message: a task agent is steered by admins only (its
+  # session holds the task's report key), though runners may reach it.
+  def handle_call({:whereis, n, role, :steer}, f, s) do
+    case fetch_spec(s, n) do
+      {:ok, %{"task" => true}} -> {:reply, nil, s}
+      _ -> handle_call({:whereis, n, role}, f, s)
+    end
+  end
+
   def handle_call({:whereis, n, :runner}, _f, s) do
     reply =
       case fetch_spec(s, n) do
