@@ -47,6 +47,25 @@ defmodule GenAgentServer.TaskReportToolTest do
              })
   end
 
+  test "after an interrupted start, the first prompt sent by task_message names the tool" do
+    {task, _} = first_prompt(task_report_tool: "tasks_update")
+    # As an interrupted start leaves it: stopped, no job recorded.
+    %{mod: mod, ref: ref} = :sys.get_state(Module.concat(Server, Tasks))
+    {:ok, stored} = mod.get(ref, task["id"])
+    :ok = mod.commit(ref, %{stored | "state" => "stopped", "job_id" => nil}, [])
+
+    {:ok, %{"route" => "prompt", "job_id" => first}} = Server.task_message(task["id"], "go on")
+    {:ok, job} = Server.await(first, 5_000)
+    # The fake backend echoes the prompt, then " | history=...".
+    assert job["result"]["text"] =~
+             "go on\n\n[This work is task #{task["id"]}. Report questions, blockers and outputs with the tasks_update tool.] |"
+
+    # Later messages are sent as given.
+    {:ok, %{"route" => "prompt", "job_id" => later}} = Server.task_message(task["id"], "more")
+    {:ok, job} = Server.await(later, 5_000)
+    assert job["result"]["text"] =~ ~r/^\[none\] more \| history/
+  end
+
   test "an invalid report tool name is refused at start" do
     Process.flag(:trap_exit, true)
 

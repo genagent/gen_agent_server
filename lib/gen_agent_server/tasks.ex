@@ -483,7 +483,12 @@ defmodule GenAgentServer.Tasks do
          do: {:ok, Map.put(result, "task_id", task["id"])}
   end
 
+  # A task whose start was interrupted has no job yet: this text is the
+  # worker's first prompt, so it gets the same closing line as task_start's.
   defp resume(s, task, text) do
+    text =
+      if is_nil(task["job_id"]), do: text <> worker_note(task["id"], s.report_tool), else: text
+
     with {:ok, job_id} <- submit(s, task, text) do
       new = clear_question(%{task | "state" => "working", "job_id" => job_id})
 

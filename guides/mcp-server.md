@@ -622,7 +622,8 @@ submitted. If there is none, if the accepted job cannot be saved (it is then
 cancelled, but the backend may already have run it) or if the server does not
 answer during the start, the task is `stopped` with `last_report` "start
 interrupted", and a repeated `task_start` returns it without starting anything.
-The prompt is not kept: `task_message` it if the agent exists, otherwise close
+The prompt is not kept: `task_message` it if the agent exists (that first
+prompt gets the same closing line naming the task and the report tool), otherwise close
 the task and start another with a new key. A job the server accepted but did not
 answer for may still run; `task_close` stops the agent.
 
