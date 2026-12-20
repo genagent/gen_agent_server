@@ -90,6 +90,8 @@ defmodule GenAgentServer.JobStore.File do
   def put_durable(path, record), do: append(path, %{"put" => record}, true)
   @impl true
   def delete(path, ids), do: append(path, %{"delete" => ids}, false)
+  @impl true
+  def delete_durable(path, ids), do: append(path, %{"delete" => ids}, true)
 
   # A short write (e.g. disk full) must not become a corrupt interior line
   # when the next append succeeds. Roll back to the previous boundary.

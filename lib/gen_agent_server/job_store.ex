@@ -46,7 +46,14 @@ defmodule GenAgentServer.JobStore do
   without it gets `put/2` for those too.
   """
   @callback put_durable(term(), map()) :: :ok | {:error, term()}
-  @optional_callbacks put_durable: 2
+
+  @doc """
+  Optional. Like `delete/2`, but returns only once the delete is durable.
+  Used to remove the record of an acceptance that was refused after it was
+  written; a store without it gets `delete/2` for those.
+  """
+  @callback delete_durable(term(), [String.t()]) :: :ok | {:error, term()}
+  @optional_callbacks put_durable: 2, delete_durable: 2
 end
 
 defmodule GenAgentServer.JobStore.Memory do

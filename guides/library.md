@@ -323,9 +323,11 @@ store's writer decides the acceptance and answers the caller itself, or a
 deadline process of its own refuses it, so the answer no longer waits on
 the scheduler and a submit is never accepted after its caller's deadline.
 The accepted job is readable as soon as `submit` returns; the scheduler
-queues it when it catches up. The delete of a refused record is a plain
-write, not synced: after an OS crash, or if that delete fails, the record
-can come back as `lost`. A settled outcome is written and synced before anyone hears of it:
+queues it when it catches up. The delete of a refused record is synced too
+(with `delete_durable/2`, where a custom store has it; otherwise `delete/2`),
+and tried once more if it fails. If both attempts fail the failure shows in
+the admin monitor's `job_store` health, and the record can come back as
+`lost` on the next reload. A settled outcome is written and synced before anyone hears of it:
 waiters (`await`, `job_wait`), cancellers, the change feed, and readers of
 the job, who see it as it was until then. If that write fails the outcome is
 still delivered, and the failure shows in the admin monitor's `job_store`
@@ -354,7 +356,9 @@ revoked) costs one fsync per job. An acknowledged write also waits behind
 a log compaction, which rewrites and syncs the whole log about every
 `live / 3` writes. The in-memory
 default writes nothing. A custom `JobStore` can implement the optional
-`put_durable/2`; otherwise `put/2` is used for these writes too.
+`put_durable/2` and `delete_durable/2`; otherwise `put/2` and `delete/2` are
+used for these writes too. A refused acceptance costs one more fsync, for
+its delete; refusals happen only when the store is slow or failing.
 
 The server never replays the prompt. It tries to interrupt
 surviving turns on persistent agents and disposes of orphaned one-off

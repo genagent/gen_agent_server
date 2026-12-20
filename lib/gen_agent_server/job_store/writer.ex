@@ -124,6 +124,9 @@ defmodule GenAgentServer.JobStore.Writer do
       {:ok, ref} ->
         durable = if function_exported?(mod, :put_durable, 2), do: :put_durable, else: :put
 
+        durable_delete =
+          if function_exported?(mod, :delete_durable, 2), do: :delete_durable, else: :delete
+
         {:ok,
          %{
            mod: mod,
@@ -131,7 +134,8 @@ defmodule GenAgentServer.JobStore.Writer do
            table: table,
            claims: claims(opts[:name]),
            lines: 0,
-           durable: durable
+           durable: durable,
+           durable_delete: durable_delete
          }}
 
       {:error, reason} ->
@@ -213,9 +217,15 @@ defmodule GenAgentServer.JobStore.Writer do
     ArgumentError -> false
   end
 
+  # The record of a refused acceptance. Its caller was told the job did not
+  # run, so the delete is synced (where the store can), and tried once more
+  # if it fails; a failure shows in health, and a record left behind comes
+  # back as `lost` on reload.
   defp delete(s, id) do
-    {_, s} = write(s, :delete, [id])
-    s
+    case write(s, s.durable_delete, [id]) do
+      {:ok, s} -> s
+      {:error, s} -> s |> write(s.durable_delete, [id]) |> elem(1)
+    end
   end
 
   defp write(s, op, value) do

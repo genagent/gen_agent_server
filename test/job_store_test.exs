@@ -37,6 +37,15 @@ defmodule GenAgentServer.JobStoreTest do
     def put_durable(path, record), do: gate(fn -> F.put_durable(path, record) end)
     def delete(path, ids), do: gate(fn -> F.delete(path, ids) end)
 
+    def delete_durable(path, ids) do
+      case :persistent_term.get({__MODULE__, :deletes}, nil) do
+        nil -> :ok
+        test -> send(test, {:delete_durable, ids})
+      end
+
+      F.delete_durable(path, ids)
+    end
+
     defp gate(write) do
       case :persistent_term.get({__MODULE__, :stalled}, nil) do
         nil ->
@@ -462,7 +471,11 @@ defmodule GenAgentServer.JobStoreTest do
         assert Task.await(refused) == {:error, :job_store_unavailable}
         assert Server.list_jobs() == []
         # Its record is deleted behind the write, in case that write landed.
-        assert_receive {:deleted, [_]}, 2000
+        # The store has no delete_durable, so it gets delete/2; the failed
+        # delete is tried once more.
+        assert_receive {:deleted, [id]}, 2000
+        assert_receive {:deleted, [^id]}, 2000
+        refute_receive {:deleted, _}, 100
 
         accepted = Task.async(fn -> Server.submit(@agent, "private") end)
         assert_receive {:saving, ^writer}, 2000
@@ -765,6 +778,74 @@ defmodule GenAgentServer.JobStoreTest do
     assert Server.list_jobs() == []
     assert :ets.info(GenAgentServer.JobStore.Writer.claims(writer_name()), :size) == 0
     assert :sys.get_state(Server.Jobs).accepting == %{}
+  end
+
+  test "the record of a refused acceptance is deleted with a synced delete", %{
+    opts: opts,
+    path: path
+  } do
+    stalled(opts, path, 300)
+    on_exit(fn -> :persistent_term.erase({Stalling, :deletes}) end)
+    :persistent_term.put({Stalling, :deletes}, self())
+    stall()
+    task = Task.async(fn -> Server.submit(@agent, "late") end)
+    assert_receive {:saving, writer}, 2000
+
+    capture_log(fn ->
+      assert Task.await(task, 2000) == {:error, :job_store_unavailable}
+      release(writer)
+      assert_receive {:delete_durable, [id]}, 2000
+      drain()
+
+      # On disk: the put, then the delete, for the same id.
+      lines = path |> File.read!() |> String.split("\n", trim: true) |> Enum.map(&JSON.decode!/1)
+      assert Enum.any?(lines, &(get_in(&1, ["put", "job", "id"]) == id))
+      assert List.last(lines) == %{"delete" => [id]}
+    end)
+
+    crash_jobs()
+    assert Server.list_jobs() == []
+  end
+
+  # #218: the arbiter is claimed by id in the table Jobs captured at start, so
+  # an arbiter of an earlier writer leaves nothing in its successor's table.
+  test "a writer killed during an acceptance write leaves no claim and no lost job", %{
+    opts: opts,
+    path: path
+  } do
+    stalled(opts, path, 500)
+    stall()
+    caller = Task.async(fn -> catch_exit(Server.submit(@agent, "orphan")) end)
+    assert_receive {:saving, writer}, 2000
+    old_jobs = Process.whereis(Server.Jobs)
+
+    capture_log(fn ->
+      :persistent_term.erase({Stalling, :stalled})
+      mon = Process.monitor(writer)
+      Process.exit(writer, :kill)
+      assert_receive {:DOWN, ^mon, _, _, _}, 2000
+
+      # The caller gets an answer or an exit, not a hang.
+      case Task.await(caller, 3000) do
+        {:error, :job_store_unavailable} -> :ok
+        {:ok, _} -> flunk("accepted by a writer that was killed before it wrote")
+        {_reason, _} -> :ok
+      end
+
+      # Under rest_for_one, Jobs restarts after the writer.
+      await_replacement(old_jobs, 1000)
+    end)
+
+    drain()
+    new_writer = Process.whereis(writer_name())
+    assert new_writer != writer
+    assert :ets.info(Writer.claims(writer_name()), :size) == 0
+    assert :sys.get_state(Server.Jobs).accepting == %{}
+    assert Server.list_jobs() == []
+
+    # Nothing comes back as lost on another reload either.
+    crash_jobs()
+    assert Server.list_jobs() == []
   end
 
   test "a Jobs kill during an acceptance write leaves no lost job", %{opts: opts, path: path} do
