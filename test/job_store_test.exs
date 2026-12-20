@@ -253,6 +253,9 @@ defmodule GenAgentServer.JobStoreTest do
     boot(opts)
     {:ok, blocker} = GenAgent.tell(@agent, "slow:15000")
     {:ok, id} = Server.submit(@agent, "never execute")
+    # submit returns once the job store accepted the job; the scheduler
+    # queues it on the agent just after.
+    wait_until(fn -> match?(%{queued: 1}, GenAgent.status(@agent)) end)
     [{_, _, %{ref: ref}}] = :ets.lookup(Server.Jobs.table(Server.Jobs), id)
     assert %{queued: 1, current_request: ^blocker} = GenAgent.status(@agent)
     handler = make_ref()
