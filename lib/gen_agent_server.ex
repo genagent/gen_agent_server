@@ -1166,8 +1166,20 @@ defmodule GenAgentServer do
     keys = ~w(persona owner tags priority provider role parent_id idempotency_key options
               runner_access labels)a
 
-    input = opts |> task_input(keys) |> Map.merge(%{title: title, prompt: prompt})
-    task_call(input, &{:start, &1}, opts)
+    # Labels are checked as agent labels here, so a malformed value is
+    # `{:invalid_labels, _}` as on `start_agent/2`, not a plain-data error.
+    with :ok <- task_labels(opts) do
+      input = opts |> task_input(keys) |> Map.merge(%{title: title, prompt: prompt})
+      task_call(input, &{:start, &1}, opts)
+    end
+  end
+
+  defp task_labels(opts) do
+    case Keyword.fetch(opts, :labels) do
+      :error -> :ok
+      {:ok, nil} -> :ok
+      {:ok, labels} -> GenAgentServer.Labels.validate(string_keys(labels))
+    end
   end
 
   @doc """

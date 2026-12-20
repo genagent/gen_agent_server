@@ -171,7 +171,7 @@ defmodule GenAgentServer.Tasks do
          {:ok, key} <- optional(attrs["idempotency_key"], "idempotency_key", @key_bytes),
          {:ok, options} <- object(attrs["options"] || %{}),
          {:ok, runner_access} <- boolean(attrs["runner_access"] || false, "runner_access"),
-         {:ok, labels} <- labels(attrs["labels"] || %{}) do
+         {:ok, labels} <- labels(Map.get(attrs, "labels")) do
       fields = %{
         "labels" => labels,
         "title" => title,
@@ -901,6 +901,9 @@ defmodule GenAgentServer.Tasks do
   # ------------------------------------------------------------ validation
 
   defp invalid(message), do: {:error, {:invalid_task, message}}
+
+  # Absent (or JSON null) is no labels; anything else must be valid labels.
+  defp labels(nil), do: {:ok, %{}}
 
   defp labels(labels) do
     with :ok <- GenAgentServer.Labels.validate(labels), do: {:ok, labels}

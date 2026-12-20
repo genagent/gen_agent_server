@@ -162,7 +162,8 @@ defmodule GenAgentServer.TasksCase do
         end
 
         test "a task recorded before labels reads as having none and keeps its key" do
-          task = start!("old", idempotency_key: "k-old")
+          # Settled first, so nothing rewrites the record under the test.
+          task = finish!(start!("old", idempotency_key: "k-old"))
           %{mod: mod, ref: ref} = :sys.get_state(Module.concat(Server, Tasks))
           {:ok, stored} = mod.get(ref, task["id"])
 
@@ -205,7 +206,13 @@ defmodule GenAgentServer.TasksCase do
 
         test "invalid labels are refused before anything is recorded" do
           for labels <- [
+                false,
+                [],
+                0,
+                "",
                 "x",
+                %{"k" => self()},
+                %{"k" => 1},
                 %{"bad key" => "v"},
                 %{"k" => String.duplicate("v", 257)},
                 Map.new(1..33, &{"k#{&1}", "v"})
@@ -666,6 +673,25 @@ defmodule GenAgentServer.TasksRestartTest do
     ]
 
     {:ok, opts: opts, path: Path.join(dir, "tasks.db")}
+  end
+
+  test "a task's labels and their idempotency hash survive a restart", %{opts: opts} do
+    start_supervised!({Server, opts})
+    labels = %{"team" => "x"}
+
+    {:ok, task} =
+      Server.task_start("t", "quick", persona: "worker", labels: labels, idempotency_key: "kl")
+
+    {:ok, _} = Server.await(task["job_id"], 5_000)
+    :ok = stop_supervised(Server)
+    start_supervised!({Server, opts})
+
+    assert {:ok, %{"labels" => ^labels}} = Server.task_get(task["id"])
+
+    {:ok, again} =
+      Server.task_start("t", "quick", persona: "worker", labels: labels, idempotency_key: "kl")
+
+    assert again["id"] == task["id"]
   end
 
   test "records, events and cursors survive; a working task becomes stopped", %{opts: opts} do

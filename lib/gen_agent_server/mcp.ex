@@ -784,6 +784,8 @@ if Code.ensure_loaded?(Snodo.Server) do
       argument("labels", %{
         "type" => "object",
         "additionalProperties" => %{"type" => "string"},
+        "maxProperties" => 32,
+        "propertyNames" => %{"pattern" => "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,62}$"},
         "description" =>
           "String labels for the task agent, as on agent_start (at most 32; keys 1-63 of A-Z a-z 0-9 . _ : / -, values up to 256 bytes). Every job of the task carries them from the first."
       })
