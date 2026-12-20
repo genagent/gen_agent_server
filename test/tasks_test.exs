@@ -927,6 +927,19 @@ defmodule GenAgentServer.TasksCase do
             assert stored["last_report"] =~ "[redacted]"
           end
 
+          # Not in the request either: the task process only sees it redacted.
+          pid = Process.whereis(GenAgentServer.Tasks)
+          :erlang.trace(pid, true, [:receive])
+
+          try do
+            {:ok, _} =
+              Server.task_update(task["id"], actor: :runner, report_key: k, report: "k #{k}")
+          after
+            :erlang.trace(pid, false, [:receive])
+          end
+
+          refute inspect(collect_trace(pid, [])) =~ k
+
           # Other key-shaped text is left alone.
           other = String.duplicate("a", 24)
           {:ok, _} = Server.task_update(task["id"], report: other)

@@ -1397,6 +1397,20 @@ defmodule GenAgentServer do
     end
   end
 
+  # A report or question that repeats the caller's key leaves it here, so
+  # the key never travels in the request.
+  defp scrub_key(input, key) do
+    Enum.reduce([:report, :question], input, fn field, acc ->
+      case acc do
+        %{^field => text} when is_binary(text) ->
+          Map.put(acc, field, String.replace(text, key, "[redacted]"))
+
+        _ ->
+          acc
+      end
+    end)
+  end
+
   defp do_task_update(task_id, opts, role) do
     input = task_input(opts, [:state, :report, :question, :options, :outputs])
 
@@ -1420,7 +1434,10 @@ defmodule GenAgentServer do
       true ->
         input =
           if key,
-            do: Map.put(input, :report_key_hash, GenAgentServer.Tasks.key_hash(key)),
+            do:
+              input
+              |> scrub_key(key)
+              |> Map.put(:report_key_hash, GenAgentServer.Tasks.key_hash(key)),
             else: input
 
         message = &{:update, &1["task_id"], Map.delete(&1, "task_id"), role, sessions}

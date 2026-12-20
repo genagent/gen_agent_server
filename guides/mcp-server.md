@@ -694,7 +694,9 @@ the one carrying the key.
 - The key is never returned: not by `task_get`, `task_list`, task changes or
   events, and not in job previews. The task's key, wherever it appears in a
   report or question (given to `task_update`, or a job's last reply that
-  becomes the report), is replaced with `[redacted]` before it is stored.
+  becomes the report), is replaced with `[redacted]` before it is stored;
+  `task_update/2` removes the caller's key from its report and question
+  before the call, so the request does not carry it either.
   Job results are content runners do not get; an agent that repeats its
   prompt repeats the key into its job result, which admins can read and the
   file job store keeps.
