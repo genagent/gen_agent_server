@@ -153,6 +153,21 @@ defmodule GenAgentServer.RunnerViewTest do
     assert {:error, :invalid_view} = RunnerView.list_jobs(view: :brief)
   end
 
+  test "a scope that is not a Scope struct raises in every RunnerView function" do
+    bad = [scope: %{"agents" => ["a"]}]
+
+    for call <- [
+          fn -> RunnerView.get_job("x", bad) end,
+          fn -> RunnerView.await("x", 10, bad) end,
+          fn -> RunnerView.list_jobs(bad) end,
+          fn -> RunnerView.job(%{"id" => "x"}, bad) end,
+          fn -> RunnerView.list_entry(%{"id" => "x"}, bad) end,
+          fn -> RunnerView.error_text(:x, bad) end
+        ] do
+      assert_raise ArgumentError, ~r/scope/, call
+    end
+  end
+
   test "error_text/2 keeps backend text from runners" do
     backend = {:backend_error, "model overloaded"}
     refute RunnerView.error_text(backend) =~ "overloaded"

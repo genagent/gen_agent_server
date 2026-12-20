@@ -178,6 +178,13 @@ defmodule GenAgentServer.TasksAccessTest do
     assert [_] = Server.list_agents()
   end
 
+  # The key the worker reads in its first prompt (the fake agent echoes it).
+  defp key(task) do
+    {:ok, job} = Server.await(task["job_id"], 5_000)
+    [_, key] = Regex.run(~r/report_key "([^"]+)"/, job["result"]["text"])
+    key
+  end
+
   # Finding 7
   test "a runner does not learn of a parent it cannot reach", %{runner: runner} do
     hidden = finish!(start!("x"))
@@ -186,10 +193,12 @@ defmodule GenAgentServer.TasksAccessTest do
     other = finish!(start!("w", runner_access: true, parent_id: open["id"]))
 
     for {tool, args} <- [{"task_get", %{}}, {"task_update", %{"report" => "r"}}] do
+      args = if tool == "task_update", do: Map.put(args, "report_key", key(child)), else: args
       {false, %{"task" => task}} = call(runner, tool, Map.put(args, "task_id", child["id"]))
       assert task["parent_id"] == nil
       refute inspect(task) =~ hidden["id"]
 
+      args = if tool == "task_update", do: Map.put(args, "report_key", key(other)), else: args
       {false, %{"task" => task}} = call(runner, tool, Map.put(args, "task_id", other["id"]))
       assert task["parent_id"] == open["id"]
     end
@@ -635,8 +644,8 @@ defmodule GenAgentServer.TasksIdentityTest do
       # A runner cannot set the private markers either: they are dropped.
       forged = [task_id: record["id"], incarnation: record["incarnation"]]
       opts = [label: record["id"], actor: :runner] ++ forged
-      {:ok, id} = Server.submit(record["agent"], "slow:3000", opts)
-      send(test, {:injected, id})
+      # Runners cannot steer a task agent at all.
+      send(test, {:injected, Server.submit(record["agent"], "slow:3000", opts)})
     end
 
     flaky(dir, {:inject, inject})
@@ -644,9 +653,8 @@ defmodule GenAgentServer.TasksIdentityTest do
     catch_exit(Server.task_start("A title", "slow:2000", persona: "worker", runner_access: true))
 
     assert [%{"id" => id}] = restarted()
-    assert_received {:injected, injected}
+    assert_received {:injected, {:error, {:unknown_agent, _}}}
     assert {:ok, task} = Server.task_get(id)
-    assert task["job_id"] != injected
     assert task["job"]["id"] == task["job_id"]
   end
 

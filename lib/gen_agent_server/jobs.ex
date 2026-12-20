@@ -213,6 +213,11 @@ defmodule GenAgentServer.Jobs do
       meta[:actor] == :runner and target.runner_access != true ->
         {:reply, {:error, {:unknown_agent, agent}}, s}
 
+      # A task agent is steered by admins (task_message); its session holds
+      # the task's report key.
+      meta[:actor] == :runner and target[:task] == true ->
+        {:reply, {:error, {:unknown_agent, agent}}, s}
+
       # A scoped principal is a runner that reaches only its scope.
       match?(%Scope{}, meta[:scope]) and not Scope.reaches?(meta[:scope], agent, target) ->
         {:reply, {:error, {:unknown_agent, agent}}, s}
@@ -233,7 +238,7 @@ defmodule GenAgentServer.Jobs do
           "persona" => target.persona,
           "backend" => target.backend,
           "status" => "queued",
-          "prompt" => preview(prompt),
+          "prompt" => preview(meta[:preview] || prompt),
           "ephemeral" => target.ephemeral or meta[:ephemeral] == true,
           "label" => meta[:label],
           # The agent's labels when the job was submitted: a snapshot, kept

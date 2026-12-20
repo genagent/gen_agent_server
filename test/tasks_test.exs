@@ -70,6 +70,30 @@ defmodule GenAgentServer.TasksCase do
         client
       end
 
+      # The key the worker reads in its first prompt (the fake agent echoes it).
+      defp key(task) do
+        {:ok, job} = Server.await(task["job_id"], 5_000)
+        [_, key] = Regex.run(~r/report_key "([^"]+)"/, job["result"]["text"])
+        key
+      end
+
+      defp collect_trace(pid, acc) do
+        receive do
+          {:trace, ^pid, :receive, msg} -> collect_trace(pid, [msg | acc])
+        after
+          100 -> acc
+        end
+      end
+
+      # As a task started before report keys.
+      defp strip_key!(id) do
+        :sys.replace_state(GenAgentServer.Tasks, fn t ->
+          {:ok, stored} = t.mod.get(t.ref, id)
+          :ok = t.mod.commit(t.ref, Map.drop(stored, ["report_key", "report_key_hash"]), [])
+          t
+        end)
+      end
+
       defp kinds(task), do: Enum.map(task["events"], & &1["kind"])
 
       defp call(client, tool, args) do
@@ -394,7 +418,7 @@ defmodule GenAgentServer.TasksCase do
             Server.Scope.new("w", %{"agents" => [mine["agent"], hidden["agent"]]})
 
           client = scoped(scope)
-          args = %{"task_id" => mine["id"], "report" => "from scope"}
+          args = %{"task_id" => mine["id"], "report" => "from scope", "report_key" => key(mine)}
           assert {false, %{"task" => task}} = call(client, "task_update", args)
           refute Map.has_key?(task, "last_report")
           assert get!(mine["id"])["last_report"] == "from scope"
@@ -402,7 +426,11 @@ defmodule GenAgentServer.TasksCase do
           # Outside the scope, or without runner_access: unknown.
           for t <- [other, hidden] do
             assert {true, message} =
-                     call(client, "task_update", %{"task_id" => t["id"], "report" => "no"})
+                     call(client, "task_update", %{
+                       "report_key" => key(t),
+                       "task_id" => t["id"],
+                       "report" => "no"
+                     })
 
             assert message =~ "unknown task"
           end
@@ -419,10 +447,18 @@ defmodule GenAgentServer.TasksCase do
           {:ok, other} = Server.Scope.new("v", %{"agent_labels" => %{"team" => "y"}})
 
           assert {false, _} =
-                   call(scoped(scope), "task_update", %{"task_id" => task["id"], "report" => "ok"})
+                   call(scoped(scope), "task_update", %{
+                     "report_key" => key(task),
+                     "task_id" => task["id"],
+                     "report" => "ok"
+                   })
 
           assert {true, _} =
-                   call(scoped(other), "task_update", %{"task_id" => task["id"], "report" => "no"})
+                   call(scoped(other), "task_update", %{
+                     "report_key" => key(task),
+                     "task_id" => task["id"],
+                     "report" => "no"
+                   })
 
           assert get!(task["id"])["last_report"] == "ok"
         end
@@ -441,10 +477,18 @@ defmodule GenAgentServer.TasksCase do
           client = scoped(scope)
 
           assert {false, _} =
-                   call(client, "task_update", %{"task_id" => mine["id"], "report" => "ok"})
+                   call(client, "task_update", %{
+                     "report_key" => key(mine),
+                     "task_id" => mine["id"],
+                     "report" => "ok"
+                   })
 
           assert {true, message} =
-                   call(client, "task_update", %{"task_id" => other["id"], "report" => "no"})
+                   call(client, "task_update", %{
+                     "report_key" => key(other),
+                     "task_id" => other["id"],
+                     "report" => "no"
+                   })
 
           assert message =~ "unknown task"
           assert get!(other["id"])["last_report"] != "no"
@@ -457,7 +501,11 @@ defmodule GenAgentServer.TasksCase do
           {:ok, _} = Server.task_close(task["id"], "done")
 
           assert {:error, {:unknown_task, _}} =
-                   Server.task_update(task["id"], scope: scope, report: "late")
+                   Server.task_update(task["id"],
+                     report_key: key(task),
+                     scope: scope,
+                     report: "late"
+                   )
         end
 
         test "an agent restarted under the task agent's name is not the task's" do
@@ -468,7 +516,11 @@ defmodule GenAgentServer.TasksCase do
           {:ok, _} = Server.start_agent(name, persona: "worker", runner_access: true)
 
           assert {:error, {:unknown_task, _}} =
-                   Server.task_update(task["id"], scope: scope, report: "no")
+                   Server.task_update(task["id"],
+                     report_key: key(task),
+                     scope: scope,
+                     report: "no"
+                   )
 
           for opts <- [[session_agent: name], [actor: :runner, session_agent: name]] do
             assert {:error, {:unknown_task, _}} =
@@ -490,7 +542,7 @@ defmodule GenAgentServer.TasksCase do
 
           for t <- [mine, other] do
             assert {:error, {:unknown_task, _}} =
-                     Server.task_update(t["id"], scope: scope, report: "no")
+                     Server.task_update(t["id"], report_key: key(t), scope: scope, report: "no")
           end
         end
 
@@ -511,14 +563,22 @@ defmodule GenAgentServer.TasksCase do
           client = scoped(scope)
 
           {false, %{"task" => task}} =
-            call(client, "task_update", %{"task_id" => child["id"], "report" => "r"})
+            call(client, "task_update", %{
+              "report_key" => key(child),
+              "task_id" => child["id"],
+              "report" => "r"
+            })
 
           assert task["parent_id"] == nil
           assert task["labels"] == %{}
           refute inspect(task) =~ hidden["id"]
 
           {false, %{"task" => task}} =
-            call(client, "task_update", %{"task_id" => other["id"], "report" => "r"})
+            call(client, "task_update", %{
+              "report_key" => key(other),
+              "task_id" => other["id"],
+              "report" => "r"
+            })
 
           assert task["parent_id"] == open["id"]
         end
@@ -534,13 +594,17 @@ defmodule GenAgentServer.TasksCase do
             })
 
           {false, %{"task" => task}} =
-            call(scoped(scope), "task_update", %{"task_id" => child["id"], "report" => "r"})
+            call(scoped(scope), "task_update", %{
+              "report_key" => key(child),
+              "task_id" => child["id"],
+              "report" => "r"
+            })
 
           assert task["parent_id"] == nil
           refute inspect(task) =~ parent["id"]
 
           for opts <- [
-                [actor: :runner, session_agent: child["agent"]],
+                [actor: :runner, session_agent: child["agent"], report_key: key(child)],
                 [session_agent: child["agent"]]
               ] do
             assert {:ok, %{"parent_id" => nil}} =
@@ -551,7 +615,11 @@ defmodule GenAgentServer.TasksCase do
           {:ok, open} = Server.Scope.new("v", %{"agents" => [parent["agent"], child["agent"]]})
 
           assert {:ok, %{"parent_id" => id}} =
-                   Server.task_update(child["id"], scope: open, report: "r")
+                   Server.task_update(child["id"],
+                     report_key: key(child),
+                     scope: open,
+                     report: "r"
+                   )
 
           assert id == parent["id"]
         end
@@ -560,10 +628,9 @@ defmodule GenAgentServer.TasksCase do
           task = finish!(start!("x", runner_access: true))
 
           for bad <- [%{"agents" => [task["agent"]]}, "w", [agents: []]] do
-            assert {:error, {:invalid_task, message}} =
-                     Server.task_update(task["id"], scope: bad, report: "no")
-
-            assert message =~ "scope"
+            assert_raise ArgumentError, ~r/scope/, fn ->
+              Server.task_update(task["id"], report_key: key(task), scope: bad, report: "no")
+            end
           end
 
           assert get!(task["id"])["last_report"] != "no"
@@ -573,7 +640,11 @@ defmodule GenAgentServer.TasksCase do
           task = finish!(start!("x", runner_access: true))
 
           assert {:error, {:invalid_task, _}} =
-                   Server.task_update(task["id"], session_agent: nil, report: "x")
+                   Server.task_update(task["id"],
+                     report_key: key(task),
+                     session_agent: nil,
+                     report: "x"
+                   )
         end
 
         test "an in-VM caller limits the update to its session agent's task" do
@@ -583,6 +654,7 @@ defmodule GenAgentServer.TasksCase do
 
           assert {:ok, _} =
                    Server.task_update(mine["id"],
+                     report_key: key(mine),
                      actor: :runner,
                      session_agent: mine["agent"],
                      report: "ok"
@@ -590,6 +662,7 @@ defmodule GenAgentServer.TasksCase do
 
           assert {:error, {:unknown_task, id}} =
                    Server.task_update(other["id"],
+                     report_key: key(other),
                      actor: :runner,
                      session_agent: mine["agent"],
                      report: "no"
@@ -599,7 +672,11 @@ defmodule GenAgentServer.TasksCase do
 
           # Admin callers are limited the same way when they name one.
           assert {:error, {:unknown_task, _}} =
-                   Server.task_update(other["id"], session_agent: mine["agent"], report: "no")
+                   Server.task_update(other["id"],
+                     report_key: key(other),
+                     session_agent: mine["agent"],
+                     report: "no"
+                   )
 
           # The option and a scope's binding both apply.
           {:ok, scope} =
@@ -610,24 +687,331 @@ defmodule GenAgentServer.TasksCase do
 
           assert {:error, {:unknown_task, _}} =
                    Server.task_update(mine["id"],
+                     report_key: key(mine),
                      scope: scope,
                      session_agent: mine["agent"],
                      report: "no"
                    )
 
           assert {:error, {:invalid_task, _}} =
-                   Server.task_update(mine["id"], session_agent: :mine, report: "x")
+                   Server.task_update(mine["id"],
+                     report_key: key(mine),
+                     session_agent: :mine,
+                     report: "x"
+                   )
         end
 
-        test "the plain runner still reports on any task it reaches", %{runner: runner} do
-          a = start!("a", runner_access: true)
-          b = start!("b", runner_access: true)
-          for t <- [a, b], do: finish!(t)
+        test "a runner or scoped caller reports only with the task's report key",
+             %{runner: runner} do
+          a = finish!(start!("a", runner_access: true))
+          b = finish!(start!("b", runner_access: true))
+          {:ok, scope} = Server.Scope.new("w", %{"agents" => [a["agent"], b["agent"]]})
 
-          for t <- [a, b] do
-            assert {false, _} =
-                     call(runner, "task_update", %{"task_id" => t["id"], "report" => "any"})
+          for client <- [runner, scoped(scope)] do
+            for k <- [nil, "wrong", key(b)] do
+              args = %{"task_id" => a["id"], "report" => "no"}
+              args = if k, do: Map.put(args, "report_key", k), else: args
+              assert {true, message} = call(client, "task_update", args)
+              assert message =~ "unknown task"
+            end
+
+            args = %{"task_id" => a["id"], "report" => "yes", "report_key" => key(a)}
+            assert {false, _} = call(client, "task_update", args)
           end
+
+          assert get!(a["id"])["last_report"] == "yes"
+
+          for opts <- [[actor: :runner], [scope: scope]] do
+            assert {:error, {:unknown_task, _}} =
+                     Server.task_update(a["id"], opts ++ [report: "no"])
+
+            assert {:error, {:unknown_task, _}} =
+                     Server.task_update(a["id"], opts ++ [report: "no", report_key: key(b)])
+          end
+        end
+
+        test "an admin may leave the report key out, but a given key must match" do
+          a = finish!(start!("a", runner_access: true))
+          b = finish!(start!("b", runner_access: true))
+
+          assert {:ok, _} = Server.task_update(a["id"], report: "admin")
+          assert {:ok, _} = Server.task_update(a["id"], report: "admin", report_key: key(a))
+
+          assert {:error, {:unknown_task, _}} =
+                   Server.task_update(a["id"], report: "no", report_key: key(b))
+
+          for bad <- ["", String.duplicate("k", 129), 1] do
+            assert {:error, {:invalid_task, _}} =
+                     Server.task_update(a["id"], report: "no", report_key: bad)
+          end
+
+          assert get!(a["id"])["last_report"] == "admin"
+        end
+
+        test "the report key is in the first prompt and nowhere a reader sees it",
+             %{admin: admin, runner: runner} do
+          task = finish!(start!("x", runner_access: true))
+          k = key(task)
+          {:ok, scope} = Server.Scope.new("w", %{"agents" => [task["agent"]]})
+
+          {:ok, job} = Server.get_job(task["job_id"])
+          assert job["result"]["text"] =~ ~s(report_key "#{k}")
+
+          # The fake agent echoes its prompt, and a job's last reply becomes
+          # the report when the worker sends none: replace it first.
+          {:ok, admin_view} = Server.task_update(task["id"], report: "r")
+          {:ok, changes} = Server.task_changes()
+          {:ok, events} = Server.task_changes(cursor: "0")
+          {:ok, list} = Server.task_list()
+
+          {:ok, repeat} =
+            Server.task_start("A title", "x", persona: "worker", idempotency_key: "rk")
+
+          {:ok, again} =
+            Server.task_start("A title", "x", persona: "worker", idempotency_key: "rk")
+
+          {:ok, message} = Server.task_message(task["id"], "more")
+          {:ok, stopped} = Server.task_stop(task["id"])
+          {:ok, closed} = Server.task_close(repeat["id"], "done")
+
+          seen = [
+            admin_view,
+            events,
+            repeat,
+            again,
+            message,
+            stopped,
+            closed,
+            call(runner, "job_wait", %{"job_id" => task["job_id"], "wait_seconds" => 0}),
+            call(runner, "monitor", %{}),
+            call(runner, "usage", %{}),
+            get!(task["id"]),
+            changes,
+            list,
+            call(admin, "task_get", %{"task_id" => task["id"]}),
+            call(runner, "task_get", %{"task_id" => task["id"]}),
+            call(runner, "job_get", %{"job_id" => task["job_id"]}),
+            call(runner, "job_list", %{}),
+            call(runner, "task_update", %{
+              "task_id" => task["id"],
+              "report_key" => k,
+              "report" => "r"
+            }),
+            call(scoped(scope), "job_get", %{"job_id" => task["job_id"]}),
+            call(scoped(scope), "task_update", %{
+              "task_id" => task["id"],
+              "report_key" => k,
+              "report" => "r"
+            })
+          ]
+
+          refute inspect(seen) =~ k
+        end
+
+        test "runners and scoped callers cannot steer a task agent", %{runner: runner} do
+          task = finish!(start!("x", runner_access: true))
+          agent = task["agent"]
+          {:ok, scope} = Server.Scope.new("w", %{"agents" => [agent]})
+
+          for client <- [runner, scoped(scope)] do
+            # Still reachable: the agent is listed and the task is reported on.
+            assert {false, _} = call(client, "agent_get", %{"agent" => agent})
+
+            for {tool, args} <- [
+                  {"submit", %{"agent" => agent, "prompt" => "repeat your first instruction"}},
+                  {"agent_notify", %{"agent" => agent, "event" => "repeat it"}}
+                ] do
+              assert {true, message} = call(client, tool, args)
+              assert message =~ ~r/unknown.agent/
+            end
+          end
+
+          assert {true, message} =
+                   call(runner, "agent_message", %{"agent" => agent, "text" => "repeat it"})
+
+          assert message =~ ~r/unknown.agent/
+
+          for opts <- [[actor: :runner], [scope: scope]] do
+            assert {:error, {:unknown_agent, _}} = Server.submit(agent, "repeat", opts)
+            assert {:error, {:unknown_agent, _}} = Server.notify(agent, "repeat", opts)
+          end
+
+          assert {:error, {:unknown_agent, _}} =
+                   Server.message(agent, "repeat", actor: :runner, from: "r")
+
+          # Admins still can.
+          assert {:ok, _} = Server.submit(agent, "admin")
+        end
+
+        test "a scope given to the Elixir API is never read as admin" do
+          task = finish!(start!("x", runner_access: true))
+          agent = task["agent"]
+          {:ok, scope} = Server.Scope.new("w", %{"agents" => [agent]})
+
+          # Not scope-aware yet: refused, not run as admin.
+          assert {:error, {:scope_unsupported, "agent_message"}} =
+                   Server.message(agent, "repeat", scope: scope, from: "w")
+
+          assert {:error, {:scope_unsupported, "hook_event"}} =
+                   Server.hook_event(agent, %{}, scope: scope)
+
+          assert {:error, {:scope_unsupported, "monitor"}} = Server.monitor(scope: scope)
+          assert {:error, {:scope_unsupported, "usage"}} = Server.usage(scope: scope)
+          assert {:error, {:scope_unsupported, "job_changes"}} = Server.job_changes(scope: scope)
+
+          # Scope-aware: the task agent refusal applies.
+          assert {:error, {:unknown_agent, _}} = Server.submit(agent, "repeat", scope: scope)
+          assert {:error, {:unknown_agent, _}} = Server.notify(agent, "repeat", scope: scope)
+
+          # Anything but a Scope struct is refused.
+          bad = %{"agents" => [agent]}
+
+          for call <- [
+                fn -> Server.message(agent, "x", scope: bad) end,
+                fn -> Server.submit(agent, "x", scope: bad) end,
+                fn -> Server.notify(agent, "x", scope: bad) end,
+                fn -> Server.run("x", scope: bad) end,
+                fn -> Server.monitor(scope: bad) end,
+                fn -> Server.usage(scope: bad) end,
+                fn -> Server.list_agents(scope: bad) end,
+                fn -> Server.get_agent(agent, scope: bad) end,
+                fn -> Server.list_jobs(scope: bad) end,
+                fn -> Server.get_job(task["job_id"], scope: bad) end,
+                fn -> Server.cancel(task["job_id"], scope: bad) end,
+                fn -> Server.list_personas(scope: bad) end
+              ] do
+            assert_raise ArgumentError, ~r/scope/, call
+          end
+        end
+
+        test "the task process never receives the key itself" do
+          task = finish!(start!("x", runner_access: true))
+          k = key(task)
+          pid = Process.whereis(GenAgentServer.Tasks)
+          :erlang.trace(pid, true, [:receive])
+
+          try do
+            {:ok, _} = Server.task_update(task["id"], actor: :runner, report_key: k, report: "r")
+
+            {:error, _} =
+              Server.task_update(task["id"], actor: :runner, report_key: "x", report: "r")
+          after
+            :erlang.trace(pid, false, [:receive])
+          end
+
+          received = collect_trace(pid, [])
+          assert received != []
+          refute inspect(received) =~ k
+          assert inspect(received) =~ GenAgentServer.Tasks.key_hash(k)
+        end
+
+        test "a worker that repeats its prompt does not put its key in the report" do
+          task = finish!(start!("x", runner_access: true))
+          k = key(task)
+          assert get!(task["id"])["last_report"] =~ ~s(report_key "[redacted]")
+          refute inspect(get!(task["id"])) =~ k
+
+          # The exact key, anywhere in an explicit report or question.
+          for text <- [~s({"report_key":"#{k}"}), "key=#{k}.", k] do
+            {:ok, _} =
+              Server.task_update(task["id"],
+                actor: :runner,
+                report_key: k,
+                report: text,
+                question: text,
+                state: "needs_input"
+              )
+
+            stored = get!(task["id"])
+            refute inspect(stored) =~ k
+            assert stored["last_report"] =~ "[redacted]"
+          end
+
+          # Not in the request either: the task process only sees it redacted.
+          pid = Process.whereis(GenAgentServer.Tasks)
+          :erlang.trace(pid, true, [:receive])
+
+          try do
+            {:ok, _} =
+              Server.task_update(task["id"],
+                actor: :runner,
+                report_key: k,
+                report: "k #{k}",
+                options: ["yes #{k}", "no"],
+                outputs: [%{label: "l #{k}", url: "https://x/#{k}"}]
+              )
+          after
+            :erlang.trace(pid, false, [:receive])
+          end
+
+          refute inspect(collect_trace(pid, [])) =~ k
+          refute inspect(get!(task["id"])) =~ k
+          assert get!(task["id"])["options"] == ["yes [redacted]", "no"]
+
+          # Stored without it even when the caller did not pass its key
+          # (an admin needs none), in every field.
+          {:ok, _} =
+            Server.task_update(task["id"],
+              options: [k],
+              outputs: [%{label: "o", url: "https://x/#{k}"}]
+            )
+
+          stored = get!(task["id"])
+          refute inspect(stored) =~ k
+          assert [%{"url" => "https://x/[redacted]"}] = stored["outputs"]
+
+          # Other key-shaped text is left alone.
+          other = String.duplicate("a", 24)
+          {:ok, _} = Server.task_update(task["id"], report: other)
+          assert get!(task["id"])["last_report"] == other
+        end
+
+        test "the key is kept as a hash, and the job's prompt preview leaves it out" do
+          task = finish!(start!("short", runner_access: true))
+          k = key(task)
+          # The fake agent echoes its prompt into the report: replace it.
+          {:ok, _} = Server.task_update(task["id"], report: "r")
+          t = :sys.get_state(GenAgentServer.Tasks)
+          {:ok, stored} = t.mod.get(t.ref, task["id"])
+          refute Map.has_key?(stored, "report_key")
+          refute inspect(stored) =~ k
+
+          assert stored["report_key_hash"] ==
+                   :crypto.hash(:sha256, k) |> Base.encode16(case: :lower)
+
+          {:ok, job} = Server.get_job(task["job_id"])
+          assert job["prompt"] == "short"
+        end
+
+        test "a task stored without a report key keeps the reach rules until it closes",
+             %{runner: runner} do
+          task = finish!(start!("x", runner_access: true))
+          strip_key!(task["id"])
+
+          assert {false, _} =
+                   call(runner, "task_update", %{"task_id" => task["id"], "report" => "legacy"})
+
+          # A key given for such a task matches nothing.
+          assert {true, _} =
+                   call(runner, "task_update", %{
+                     "task_id" => task["id"],
+                     "report" => "no",
+                     "report_key" => "anything"
+                   })
+
+          assert get!(task["id"])["last_report"] == "legacy"
+
+          {:ok, scope} = Server.Scope.new("w", %{"agents" => [task["agent"]]})
+          assert {:ok, _} = Server.task_update(task["id"], scope: scope, report: "scoped")
+          assert {:ok, _} = Server.task_update(task["id"], report: "admin")
+
+          assert {:error, {:unknown_task, _}} =
+                   Server.task_update(task["id"], report: "no", report_key: "anything")
+
+          {:ok, _} = Server.task_close(task["id"], "done")
+
+          assert {:error, {:unknown_task, _}} =
+                   Server.task_update(task["id"], actor: :runner, report: "late")
         end
 
         test "a runner reaches only tasks whose agent it may reach", %{runner: runner} do
@@ -636,13 +1020,13 @@ defmodule GenAgentServer.TasksCase do
           finish!(closed)
           finish!(open)
 
-          args = %{"task_id" => open["id"], "report" => "mine"}
+          args = %{"task_id" => open["id"], "report" => "mine", "report_key" => key(open)}
           assert {false, %{"task" => task}} = call(runner, "task_update", args)
           refute Map.has_key?(task, "last_report")
           assert get!(open["id"])["last_report"] == "mine"
 
           for tool <- ["task_update", "task_get"] do
-            args = %{"task_id" => closed["id"], "report" => "no"}
+            args = %{"task_id" => closed["id"], "report" => "no", "report_key" => key(closed)}
             assert {true, message} = call(runner, tool, args)
             assert message =~ "unknown task"
           end
@@ -947,6 +1331,21 @@ defmodule GenAgentServer.TasksRestartTest do
     assert again["id"] == task["id"]
   end
 
+  test "a task's report key survives a restart", %{opts: opts} do
+    start_supervised!({Server, opts})
+    {:ok, task} = Server.task_start("t", "quick", persona: "worker")
+    {:ok, job} = Server.await(task["job_id"], 5_000)
+    [_, key] = Regex.run(~r/report_key "([^"]+)"/, job["result"]["text"])
+    :ok = stop_supervised(Server)
+    start_supervised!({Server, opts})
+
+    # A key given is checked for any caller: only the stored one matches.
+    assert {:error, {:unknown_task, _}} =
+             Server.task_update(task["id"], report_key: key <> "x", report: "no")
+
+    assert {:ok, _} = Server.task_update(task["id"], report_key: key, report: "yes")
+  end
+
   test "records, events and cursors survive; a working task becomes stopped", %{opts: opts} do
     start_supervised!({Server, opts})
 
@@ -984,6 +1383,35 @@ defmodule GenAgentServer.TasksRestartTest do
     :ok = stop_supervised(Server)
     start_supervised!({Server, opts})
     assert {:ok, %{"events" => []}} = Server.task_changes(cursor: settled)
+  end
+
+  test "a first job lost to a restart before it started is retried with a new key", %{
+    opts: opts,
+    tmp_dir: dir
+  } do
+    opts =
+      [
+        job_store: {Server.JobStore.File, path: Path.join(dir, "jobs")},
+        store: {Server.Store.File, path: Path.join(dir, "agents.json")},
+        max_concurrent: 1,
+        job_ttl_ms: 0
+      ] ++ opts
+
+    start_supervised!({Server, opts})
+    {:ok, _busy} = Server.task_start("t", "slow:30000", persona: "worker")
+    {:ok, task} = Server.task_start("t", "do it", persona: "worker")
+    :ok = stop_supervised(Server)
+    start_supervised!({Server, opts})
+
+    assert {:ok, %{"state" => "stopped"}} = Server.task_get(task["id"])
+    send(Process.whereis(Server.Jobs), :sweep)
+    Process.sleep(50)
+    assert {:error, {:unknown_job, _}} = Server.get_job(task["job_id"])
+
+    {:ok, %{"job_id" => next}} = Server.task_message(task["id"], "go on")
+    {:ok, job} = Server.await(next, 5_000)
+    assert [_, key] = Regex.run(~r/report_key "([\w-]{24})"/, job["result"]["text"])
+    assert {:ok, _} = Server.task_update(task["id"], report_key: key, report: "r")
   end
 
   test "a task whose job the job store kept as lost says the server restarted", %{

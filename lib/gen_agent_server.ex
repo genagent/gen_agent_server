@@ -187,16 +187,23 @@ defmodule GenAgentServer do
   # ------------------------------------------------------------- personas
 
   @doc "Names of available backends."
-  def backends(opts \\ []), do: GenServer.call(manager(opts), :backends)
+  def backends(opts \\ []) do
+    with :ok <- unsupported(opts, "backends"), do: GenServer.call(manager(opts), :backends)
+  end
 
   @doc "The registered spec (`%{module: ..}`) for a backend name."
-  def backend_spec(name, opts \\ []), do: GenServer.call(manager(opts), {:backend_spec, name})
+  def backend_spec(name, opts \\ []) do
+    with :ok <- unsupported(opts, "backend_spec"),
+         do: GenServer.call(manager(opts), {:backend_spec, name})
+  end
 
   @doc """
   All personas as `%{name => persona}`. With `:scope` (a
   `GenAgentServer.Scope`), runner reads of only the personas the scope lists.
   """
   def list_personas(opts \\ []) do
+    scope!(opts)
+
     case opts[:scope] do
       %Scope{} = scope ->
         GenServer.call(manager(opts), {:persona_list, :runner})
@@ -208,6 +215,8 @@ defmodule GenAgentServer do
   end
 
   def get_persona(name, opts \\ []) do
+    scope!(opts)
+
     case opts[:scope] do
       %Scope{} = scope ->
         if Scope.persona?(scope, name),
@@ -227,10 +236,15 @@ defmodule GenAgentServer do
   (`{:error, {:invalid_descendant, name, reason}}`).
   Running agents pick up changes on `update_agent/3`.
   """
-  def put_persona(name, attrs, opts \\ []),
-    do: GenServer.call(manager(opts), {:persona_put, name, stringify(attrs)})
+  def put_persona(name, attrs, opts \\ []) do
+    with :ok <- unsupported(opts, "put_persona"),
+         do: GenServer.call(manager(opts), {:persona_put, name, stringify(attrs)})
+  end
 
-  def delete_persona(name, opts \\ []), do: GenServer.call(manager(opts), {:persona_delete, name})
+  def delete_persona(name, opts \\ []) do
+    with :ok <- unsupported(opts, "delete_persona"),
+         do: GenServer.call(manager(opts), {:persona_delete, name})
+  end
 
   # --------------------------------------------------------------- agents
 
@@ -240,30 +254,32 @@ defmodule GenAgentServer do
   `:labels` (a map of string keys and values, see `GenAgentServer.Labels`).
   """
   def start_agent(name, opts \\ []) do
-    attrs = %{
-      "persona" => opts[:persona],
-      "backend" => opts[:backend],
-      "options" => stringify(opts[:options] || %{})
-    }
+    with :ok <- unsupported(opts, "start_agent") do
+      attrs = %{
+        "persona" => opts[:persona],
+        "backend" => opts[:backend],
+        "options" => stringify(opts[:options] || %{})
+      }
 
-    # Defaults to false in the manager when absent; a supplied value must be a boolean.
-    attrs =
-      if Keyword.has_key?(opts, :runner_access),
-        do: Map.put(attrs, "runner_access", opts[:runner_access]),
-        else: attrs
+      # Defaults to false in the manager when absent; a supplied value must be a boolean.
+      attrs =
+        if Keyword.has_key?(opts, :runner_access),
+          do: Map.put(attrs, "runner_access", opts[:runner_access]),
+          else: attrs
 
-    attrs =
-      if is_nil(opts[:labels]),
-        do: attrs,
-        else: Map.put(attrs, "labels", string_keys(opts[:labels]))
+      attrs =
+        if is_nil(opts[:labels]),
+          do: attrs,
+          else: Map.put(attrs, "labels", string_keys(opts[:labels]))
 
-    # Internal: set by tasks, see `GenAgentServer.Tasks`.
-    attrs =
-      if opts[:incarnation],
-        do: Map.put(attrs, "incarnation", opts[:incarnation]),
-        else: attrs
+      # Internal: set by tasks, see `GenAgentServer.Tasks`.
+      attrs =
+        if opts[:incarnation],
+          do: Map.put(attrs, "incarnation", opts[:incarnation]),
+          else: attrs
 
-    GenServer.call(manager(opts), {:agent_start, name, attrs}, @call)
+      GenServer.call(manager(opts), {:agent_start, name, attrs}, @call)
+    end
   end
 
   @doc """
@@ -274,25 +290,33 @@ defmodule GenAgentServer do
   Switching backend always starts a new session. An update that changes only
   `"labels"` does not restart the agent and works while it is busy.
   """
-  def update_agent(name, changes, opts \\ []),
-    do: GenServer.call(manager(opts), {:agent_update, name, stringify(changes)}, @call)
+  def update_agent(name, changes, opts \\ []) do
+    with :ok <- unsupported(opts, "update_agent"),
+         do: GenServer.call(manager(opts), {:agent_update, name, stringify(changes)}, @call)
+  end
 
   @doc "Stop and forget an agent."
   def stop_agent(name, opts \\ []) do
-    # Internal `:incarnation`: leave a later agent of the same name alone.
-    message =
-      if inc = opts[:incarnation],
-        do: {:agent_stop, name, inc},
-        else: {:agent_stop, name}
+    with :ok <- unsupported(opts, "stop_agent") do
+      # Internal `:incarnation`: leave a later agent of the same name alone.
+      message =
+        if inc = opts[:incarnation],
+          do: {:agent_stop, name, inc},
+          else: {:agent_stop, name}
 
-    GenServer.call(manager(opts), message, @call)
+      GenServer.call(manager(opts), message, @call)
+    end
   end
 
   @doc "Delete an agent, including a quarantined definition."
-  def delete_agent(name, opts \\ []), do: stop_agent(name, opts)
+  def delete_agent(name, opts \\ []) do
+    with :ok <- unsupported(opts, "delete_agent"), do: stop_agent(name, opts)
+  end
 
-  def get_agent(name, opts \\ []),
-    do: GenServer.call(manager(opts), {:agent_get, name, role(opts)})
+  def get_agent(name, opts \\ []) do
+    scope!(opts)
+    GenServer.call(manager(opts), {:agent_get, name, role(opts)})
+  end
 
   @doc """
   List agents. `:labels` filters by labels: only agents carrying every given
@@ -300,6 +324,7 @@ defmodule GenAgentServer do
   `{:error, {:invalid_labels, reason}}`.
   """
   def list_agents(opts \\ []) do
+    scope!(opts)
     filter = string_keys(opts[:labels] || %{})
 
     with :ok <- GenAgentServer.Labels.validate(filter) do
@@ -308,24 +333,30 @@ defmodule GenAgentServer do
   end
 
   @doc false
-  def agent_incarnation(name, opts \\ []),
-    do: GenServer.call(manager(opts), {:incarnation, name})
+  def agent_incarnation(name, opts \\ []) do
+    with :ok <- internal!(opts), do: GenServer.call(manager(opts), {:incarnation, name})
+  end
 
   @doc false
-  def runner_incarnations(opts \\ []),
-    do: GenServer.call(manager(opts), :runner_incarnations)
+  def runner_incarnations(opts \\ []) do
+    with :ok <- internal!(opts), do: GenServer.call(manager(opts), :runner_incarnations)
+  end
 
   @doc false
   # Agents (with their current launch) that `scope` reaches.
-  def scope_incarnations(%Scope{} = scope, opts \\ []),
-    do: GenServer.call(manager(opts), {:scoped_incarnations, scope}, @call)
+  def scope_incarnations(%Scope{} = scope, opts \\ []) do
+    with :ok <- internal!(opts),
+         do: GenServer.call(manager(opts), {:scoped_incarnations, scope}, @call)
+  end
 
   @doc false
   # The job with its server-defined error code, read together.
   def job_record(job_id, opts \\ []) do
-    case :ets.lookup(GenAgentServer.Jobs.table(jobs(opts)), job_id) do
-      [{_, job, priv}] -> {job, priv[:error_code]}
-      [] -> nil
+    with :ok <- raw_read!(opts) do
+      case :ets.lookup(GenAgentServer.Jobs.table(jobs(opts)), job_id) do
+        [{_, job, priv}] -> {job, priv[:error_code]}
+        [] -> nil
+      end
     end
   end
 
@@ -336,8 +367,9 @@ defmodule GenAgentServer do
   and `GenAgentServer.RunnerView` reads jobs with it and the runner
   projection together. Scoped principals follow the scope rules instead.
   """
-  def job_hidden_from_runners?(job_id, opts \\ []),
-    do: reject_hidden([%{"id" => job_id}], opts) == []
+  def job_hidden_from_runners?(job_id, opts \\ []) do
+    with :ok <- internal!(opts), do: reject_hidden([%{"id" => job_id}], opts) == []
+  end
 
   # Jobs the plain runner role sees. Always: a task agent's job only while
   # the runner reaches that launch of the agent, like the task itself. With
@@ -386,7 +418,9 @@ defmodule GenAgentServer do
   @doc false
   # The plain runner's reach (agent name to launch), fetched once for a
   # request that checks many jobs: pass it back as `runner_reach:`.
-  def runner_reach(opts \\ []), do: reachable_incarnations(opts)
+  def runner_reach(opts \\ []) do
+    with :ok <- internal!(opts), do: reachable_incarnations(opts)
+  end
 
   # The kind of job and the agent launch it ran on. The first matching clause
   # wins: a task job without an incarnation still reads as a task job. Own:
@@ -415,28 +449,35 @@ defmodule GenAgentServer do
 
   @doc false
   # Who created the job (`:admin` or `:runner`); kept out of the job map.
-  def job_created_by(job_id, opts \\ []), do: job_private(job_id, :created_by, opts)
+  def job_created_by(job_id, opts \\ []) do
+    with :ok <- raw_read!(opts), do: job_private(job_id, :created_by, opts)
+  end
 
   @doc false
   # A server-defined code for a failed job (never backend text).
-  def job_error_code(job_id, opts \\ []), do: job_private(job_id, :error_code, opts)
+  def job_error_code(job_id, opts \\ []) do
+    with :ok <- raw_read!(opts), do: job_private(job_id, :error_code, opts)
+  end
 
   @doc false
   def job_private(job_id, key, opts) do
-    case :ets.lookup(GenAgentServer.Jobs.table(jobs(opts)), job_id) do
-      [{_, _, priv}] -> Map.get(priv, key)
-      [] -> nil
+    with :ok <- raw_read!(opts) do
+      case :ets.lookup(GenAgentServer.Jobs.table(jobs(opts)), job_id) do
+        [{_, _, priv}] -> Map.get(priv, key)
+        [] -> nil
+      end
     end
   end
 
   @doc "Push an external event into an agent (`handle_event/2` turns it into a turn)."
   def notify(name, event, opts \\ []) do
+    scope!(opts)
     # With `actor: :runner` the access check and the pid lookup are one
     # manager operation: the notify goes to the instance that was checked.
     msg =
       case role(opts, :actor) do
         :admin -> {:whereis, name}
-        role -> {:whereis, name, role}
+        role -> {:whereis, name, role, :steer}
       end
 
     case GenServer.call(manager(opts), msg) do
@@ -456,7 +497,9 @@ defmodule GenAgentServer do
       agent has hooks enabled: it is queued for the next tool call or prompt.
 
   Options: `:from` (a self-asserted sender label, default `"unknown"`),
-  `:actor` (`:runner` limits this to agents runners may reach). Returns
+  `:actor` (`:runner` limits this to agents runners may reach, other than
+  task agents). `:scope` is refused with `{:error, {:scope_unsupported,
+  "agent_message"}}`. Returns
   `{:ok, %{"route" => route}}`, plus `"pending"` for the hook route.
   `{:error, {:delivery_failed, name, kind}}` means live delivery failed and
   no other route was tried.
@@ -465,9 +508,11 @@ defmodule GenAgentServer do
   # just before each route, but delivery is by name, so an agent replaced
   # between the two still receives the text.
   def message(name, text, opts \\ []) do
-    role = if opts[:actor] == :runner, do: :runner, else: :admin
+    role = role(opts, :actor)
 
-    with {:ok, from} <- GenAgentServer.Hooks.validate(text, opts[:from]) do
+    with :ok <- scope_unsupported(role, "agent_message"),
+         {:ok, from} <- GenAgentServer.Hooks.validate(text, opts[:from]),
+         :ok <- runner_may_steer(name, role, opts) do
       case deliver_live(name, text, from, role, opts) do
         :fallback -> queue_for_hooks(name, text, from, role, opts, false)
         :no_session -> queue_for_hooks(name, text, from, role, opts, true)
@@ -499,6 +544,16 @@ defmodule GenAgentServer do
         error -> delivery_error(name, error)
       end
     end
+  end
+
+  # A task agent is steered by admins only: its session holds the task's
+  # report key.
+  defp runner_may_steer(_name, :admin, _opts), do: :ok
+
+  defp runner_may_steer(name, :runner, opts) do
+    if GenServer.call(manager(opts), {:task_agent?, name}),
+      do: {:error, {:unknown_agent, name}},
+      else: :ok
   end
 
   defp same_launch(name, opts) do
@@ -554,12 +609,15 @@ defmodule GenAgentServer do
   # `:generation` is the launch generation from the hook command; a missing
   # or stale one gets no output and drains nothing.
   def hook_event(name, event, opts \\ []) do
-    role = if opts[:actor] == :runner, do: :runner, else: :admin
-    server = hooks_server(opts)
+    role = role(opts, :actor)
 
-    case GenAgentServer.Hooks.event(server, name, event, opts[:generation], role) do
-      {:error, :not_enabled} -> not_enabled(name, role, opts)
-      other -> other
+    with :ok <- scope_unsupported(role, "hook_event") do
+      server = hooks_server(opts)
+
+      case GenAgentServer.Hooks.event(server, name, event, opts[:generation], role) do
+        {:error, :not_enabled} -> not_enabled(name, role, opts)
+        other -> other
+      end
     end
   end
 
@@ -587,6 +645,8 @@ defmodule GenAgentServer do
   `{:error, {:invalid_parent_job, :unknown | :not_running}}`.
   """
   def submit(agent, prompt, opts \\ []) when is_binary(prompt) do
+    scope!(opts)
+
     with {:ok, label} <- normalize_label(opts[:label]) do
       opts = if opts[:scope], do: Keyword.put(opts, :actor, :runner), else: opts
       meta = Map.new(Keyword.take(opts, submit_meta_keys(opts[:actor])))
@@ -594,10 +654,13 @@ defmodule GenAgentServer do
     end
   end
 
-  # `:task_id` and `:incarnation` mark a job as a task's own. Only the Tasks
-  # process sets them, and it never submits as a runner.
+  # `:task_id` and `:incarnation` mark a job as a task's own, and `:preview`
+  # replaces its prompt preview. Only the Tasks process sets them, and it never
+  # submits as a runner.
   defp submit_meta_keys(:runner), do: [:ephemeral, :actor, :parent_job, :scope]
-  defp submit_meta_keys(_actor), do: [:ephemeral, :actor, :incarnation, :task_id, :parent_job]
+
+  defp submit_meta_keys(_actor),
+    do: [:ephemeral, :actor, :incarnation, :task_id, :parent_job, :preview]
 
   defp normalize_label(nil), do: {:ok, nil}
 
@@ -664,6 +727,8 @@ defmodule GenAgentServer do
   selector never matches a run agent.
   """
   def run(prompt, opts \\ []) do
+    scope!(opts)
+
     attrs = %{
       "persona" => opts[:persona],
       "backend" => opts[:backend],
@@ -721,6 +786,8 @@ defmodule GenAgentServer do
   `GenAgentServer.RunnerView.await/3` returns what a runner may read of it.
   """
   def await(job_id, timeout \\ 300_000, opts \\ []) do
+    scope!(opts)
+
     with {:ok, view} <- job_view(opts),
          :ok <- scope_visible(job_id, opts),
          {:ok, job} <- GenServer.call(jobs(opts), {:await, job_id, timeout}, timeout + @call),
@@ -740,6 +807,8 @@ defmodule GenAgentServer do
   it.
   """
   def get_job(job_id, opts \\ []) do
+    scope!(opts)
+
     with {:ok, view} <- job_view(opts),
          :ok <- scope_visible(job_id, opts) do
       table = GenAgentServer.Jobs.table(jobs(opts))
@@ -771,6 +840,7 @@ defmodule GenAgentServer do
   when the job was submitted, for a `:scope` only the principal's own jobs.
   """
   def list_jobs(opts \\ []) do
+    scope!(opts)
     filter = string_keys(opts[:labels] || %{})
 
     with :ok <- GenAgentServer.Labels.validate(filter) do
@@ -841,6 +911,7 @@ defmodule GenAgentServer do
   MCP adapter does for runner responses.
   """
   def job_labels_visible?(job_id, opts \\ []) do
+    scope!(opts)
     table = GenAgentServer.Jobs.table(jobs(opts))
     spec = [{{job_id, :_, %{principal: :"$1", runner_labels: :"$2"}}, [], [{{:"$1", :"$2"}}]}]
 
@@ -856,6 +927,7 @@ defmodule GenAgentServer do
   @doc false
   # `:labels` must already be validated (the MCP adapter does it).
   def list_job_summaries(opts, role) when role in [:admin, :runner] do
+    scope!(opts)
     opts = Keyword.put(opts, :labels, string_keys(opts[:labels] || %{}))
 
     case opts[:scope] do
@@ -865,7 +937,7 @@ defmodule GenAgentServer do
         |> visible_jobs(opts, :runner)
         |> Enum.map(fn job ->
           # Progress counters only for the principal's own jobs.
-          if job_private(job["id"], :principal, opts) == scope.name,
+          if job_private(job["id"], :principal, server_only(opts)) == scope.name,
             do: job,
             else: Map.delete(job, "progress")
         end)
@@ -891,8 +963,9 @@ defmodule GenAgentServer do
   # A scoped principal sees its own jobs, the jobs of its session agent (the
   # parents of its delegated jobs), and jobs that ran on an agent launch its
   # scope reaches now.
-  def job_visible_to_scope?(job_id, %Scope{} = scope, opts \\ []),
-    do: scoped_jobs([%{"id" => job_id}], scope, opts) != []
+  def job_visible_to_scope?(job_id, %Scope{} = scope, opts \\ []) do
+    with :ok <- internal!(opts), do: scoped_jobs([%{"id" => job_id}], scope, opts) != []
+  end
 
   # With `:scope` or `actor: :runner`, a job the caller may not read is an
   # unknown job.
@@ -920,7 +993,7 @@ defmodule GenAgentServer do
 
     reachable =
       try do
-        scope_incarnations(scope, opts)
+        scope_incarnations(scope, server_only(opts))
       catch
         :exit, _ -> %{}
       end
@@ -942,12 +1015,56 @@ defmodule GenAgentServer do
   # The access role of a call: `{:scoped, scope}` when a scope is given,
   # else `:role` as given, or for `:actor` (as before) `:runner` or `:admin`.
   defp role(opts, key \\ :role) do
+    scope!(opts)
+
     case {opts[:scope], key} do
       {%Scope{} = scope, _} -> {:scoped, scope}
       {nil, :actor} -> if(opts[:actor] == :runner, do: :runner, else: :admin)
       {nil, :role} -> Keyword.get(opts, :role, :admin)
     end
   end
+
+  # `scope:` is a `GenAgentServer.Scope` or absent. Anything else (a decoded
+  # config map) must not be read as no scope, which is admin.
+  defp scope!(opts) when is_list(opts) do
+    case opts[:scope] do
+      nil -> :ok
+      %Scope{} -> :ok
+      _ -> raise ArgumentError, "scope: must be a GenAgentServer.Scope or nil"
+    end
+  end
+
+  defp scope!(_opts), do: :ok
+
+  # A function that is not scope-aware: a scope is refused, never ignored
+  # (ignoring it would run the call as admin).
+  defp unsupported(opts, tool) do
+    scope!(opts)
+    if is_list(opts) and opts[:scope], do: {:error, {:scope_unsupported, tool}}, else: :ok
+  end
+
+  # Internal helpers and plain-runner predicates answer the same whoever
+  # calls (no role is read), so a scope changes nothing; a malformed one is
+  # still refused.
+  defp internal!(opts), do: scope!(opts)
+
+  # Reads that return a job's raw record or private fields: no caller
+  # identity applies to them, so a scope is a programming error, not a
+  # filter that could be silently ignored.
+  defp raw_read!(opts) do
+    if is_list(opts) and not is_nil(opts[:scope]),
+      do: raise(ArgumentError, "scope: is not accepted here: this read returns raw job data"),
+      else: :ok
+  end
+
+  # Only the instance, for internal helpers called on a caller's behalf.
+  defp server_only(opts) when is_list(opts), do: Keyword.take(opts, [:server])
+  defp server_only(opts), do: opts
+
+  # Functions that are not scope-aware yet refuse a scope rather than
+  # ignore it.
+  defp scope_unsupported({:scoped, _}, tool), do: {:error, {:scope_unsupported, tool}}
+  defp scope_unsupported(_role, _tool), do: :ok
 
   defp take_recent_jobs(jobs, opts) do
     jobs
@@ -956,7 +1073,9 @@ defmodule GenAgentServer do
   end
 
   @doc "Concurrency limits and current load: running, running_by_backend, queued."
-  def capacity(opts \\ []), do: GenServer.call(jobs(opts), :capacity, @call)
+  def capacity(opts \\ []) do
+    with :ok <- unsupported(opts, "capacity"), do: GenServer.call(jobs(opts), :capacity, @call)
+  end
 
   @doc """
   Take a bounded snapshot of live jobs and retained terminal counts.
@@ -965,6 +1084,10 @@ defmodule GenAgentServer do
   `{:error, :invalid_limit}` or `{:error, :invalid_role}`.
   """
   def monitor(opts \\ []) do
+    with :ok <- scope_unsupported(role(opts), "monitor"), do: do_monitor(opts)
+  end
+
+  defp do_monitor(opts) do
     limit = Keyword.get(opts, :limit, 10)
 
     role = Keyword.get(opts, :role, :admin)
@@ -1014,6 +1137,10 @@ defmodule GenAgentServer do
   default `:admin`.
   """
   def job_changes(opts \\ []) do
+    with :ok <- scope_unsupported(role(opts), "job_changes"), do: do_job_changes(opts)
+  end
+
+  defp do_job_changes(opts) do
     limit = Keyword.get(opts, :limit, 10)
 
     cond do
@@ -1075,40 +1202,42 @@ defmodule GenAgentServer do
   not running, like other calls.
   """
   def subscribe_job_changes(opts \\ []) do
-    limit = Keyword.get(opts, :limit, 10)
-    name = jobs(opts)
+    with :ok <- unsupported(opts, "subscribe_job_changes") do
+      limit = Keyword.get(opts, :limit, 10)
+      name = jobs(opts)
 
-    cond do
-      Keyword.get(opts, :role, :admin) != :admin ->
-        {:error, :invalid_role}
+      cond do
+        Keyword.get(opts, :role, :admin) != :admin ->
+          {:error, :invalid_role}
 
-      not is_integer(limit) or limit not in 1..50 ->
-        {:error, :invalid_limit}
+        not is_integer(limit) or limit not in 1..50 ->
+          {:error, :invalid_limit}
 
-      Keyword.has_key?(opts, :from) and opts[:from] != :oldest ->
-        {:error, :invalid_from}
+        Keyword.has_key?(opts, :from) and opts[:from] != :oldest ->
+          {:error, :invalid_from}
 
-      pid = GenServer.whereis(name) ->
-        # The alias makes messages stop as soon as the monitor is removed.
-        ref = Process.monitor(pid, alias: :demonitor)
+        pid = GenServer.whereis(name) ->
+          # The alias makes messages stop as soon as the monitor is removed.
+          ref = Process.monitor(pid, alias: :demonitor)
 
-        try do
-          GenServer.call(
-            pid,
-            {:subscribe_changes, self(), ref, limit, Keyword.get(opts, :from, :now)},
-            @call
-          )
-        catch
-          :exit, reason ->
-            # The call may still be handled after a timeout: drop the
-            # subscription it would leave behind.
-            Process.demonitor(ref, [:flush])
-            GenServer.cast(pid, {:unsubscribe_changes, self(), ref})
-            exit(reason)
-        end
+          try do
+            GenServer.call(
+              pid,
+              {:subscribe_changes, self(), ref, limit, Keyword.get(opts, :from, :now)},
+              @call
+            )
+          catch
+            :exit, reason ->
+              # The call may still be handled after a timeout: drop the
+              # subscription it would leave behind.
+              Process.demonitor(ref, [:flush])
+              GenServer.cast(pid, {:unsubscribe_changes, self(), ref})
+              exit(reason)
+          end
 
-      true ->
-        exit({:noproc, {GenServer, :call, [name, :subscribe_changes, 5_000]}})
+        true ->
+          exit({:noproc, {GenServer, :call, [name, :subscribe_changes, 5_000]}})
+      end
     end
   end
 
@@ -1119,17 +1248,21 @@ defmodule GenAgentServer do
   longer running, return `:ok`.
   """
   def unsubscribe_job_changes(ref, opts \\ []) when is_reference(ref) do
-    Process.demonitor(ref, [:flush])
+    with :ok <- unsupported(opts, "unsubscribe_job_changes") do
+      Process.demonitor(ref, [:flush])
 
-    try do
-      GenServer.call(jobs(opts), {:unsubscribe_changes, self(), ref}, @call)
-    catch
-      :exit, {:noproc, _} -> :ok
+      try do
+        GenServer.call(jobs(opts), {:unsubscribe_changes, self(), ref}, @call)
+      catch
+        :exit, {:noproc, _} -> :ok
+      end
     end
   end
 
   @doc "Cancel a queued job or interrupt a running one."
   def cancel(job_id, opts \\ []) do
+    scope!(opts)
+
     msg =
       case role(opts, :actor) do
         :admin -> {:cancel, job_id}
@@ -1147,6 +1280,10 @@ defmodule GenAgentServer do
   apply together to every breakdown and the overall total.
   """
   def usage(opts \\ []) do
+    with :ok <- scope_unsupported(role(opts), "usage"), do: do_usage(opts)
+  end
+
+  defp do_usage(opts) do
     opts = Keyword.delete(opts, :reachable)
 
     # A runner's totals leave out task agents it cannot reach. The manager is
@@ -1188,14 +1325,16 @@ defmodule GenAgentServer do
   reached.
   """
   def task_start(title, prompt, opts \\ []) do
-    keys = ~w(persona owner tags priority provider role parent_id idempotency_key options
-              runner_access labels)a
+    with :ok <- unsupported(opts, "task_start") do
+      keys = ~w(persona owner tags priority provider role parent_id idempotency_key options
+                runner_access labels)a
 
-    # Labels are checked as agent labels here, so a malformed value is
-    # `{:invalid_labels, _}` as on `start_agent/2`, not a plain-data error.
-    with :ok <- task_labels(opts) do
-      input = opts |> task_input(keys) |> Map.merge(%{title: title, prompt: prompt})
-      task_call(input, &{:start, &1}, opts)
+      # Labels are checked as agent labels here, so a malformed value is
+      # `{:invalid_labels, _}` as on `start_agent/2`, not a plain-data error.
+      with :ok <- task_labels(opts) do
+        input = opts |> task_input(keys) |> Map.merge(%{title: title, prompt: prompt})
+        task_call(input, &{:start, &1}, opts)
+      end
     end
   end
 
@@ -1213,8 +1352,10 @@ defmodule GenAgentServer do
   without their free text.
   """
   def task_get(task_id, opts \\ []) do
-    role = task_role(opts[:role])
-    task_call(%{task_id: task_id}, &{:get, &1["task_id"], role}, opts)
+    with :ok <- unsupported(opts, "task_get") do
+      role = task_role(opts[:role])
+      task_call(%{task_id: task_id}, &{:get, &1["task_id"], role}, opts)
+    end
   end
 
   @doc """
@@ -1223,9 +1364,11 @@ defmodule GenAgentServer do
   (1–200, default 50). `role: :runner` as in `task_get/2`.
   """
   def task_list(opts \\ []) do
-    input = task_input(opts, [:state, :tag, :owner, :updated_since, :limit])
-    role = task_role(opts[:role])
-    task_call(input, &{:list, &1, role}, opts)
+    with :ok <- unsupported(opts, "task_list") do
+      input = task_input(opts, [:state, :tag, :owner, :updated_since, :limit])
+      role = task_role(opts[:role])
+      task_call(input, &{:list, &1, role}, opts)
+    end
   end
 
   @doc """
@@ -1235,9 +1378,12 @@ defmodule GenAgentServer do
 
   Who may report:
 
+    * `report_key: key` is the key in the closing line of the worker's
+      prompt. Runner and scoped callers must give it; admin callers may leave
+      it out. A key that is given must be the task's, whoever gives it, and
+      one that is not a string of 1 to 128 bytes is `invalid_task`. A task
+      started before report keys has none and keeps the rules below alone.
     * `actor: :runner` limits this to tasks whose agent runners may reach.
-      The plain runner carries no caller identity, so it can report on any
-      such task, not only its own.
     * `scope: scope` (a `GenAgentServer.Scope`) limits it to tasks whose
       agent the scope reaches (its `agents` or `agent_labels`, with
       `runner_access`), on the agent's current launch. With the scope's
@@ -1252,13 +1398,23 @@ defmodule GenAgentServer do
   `GenAgentServer.Scope` or `nil`.
   """
   def task_update(task_id, opts) do
+    scope!(opts)
+
     case opts[:scope] do
       nil -> do_task_update(task_id, opts, task_role(opts[:actor]))
       %Scope{} = scope -> do_task_update(task_id, opts, {:scoped, scope})
-      # Anything else (a decoded config map) must not fall back to admin.
-      _ -> {:error, {:invalid_task, "scope must be a GenAgentServer.Scope"}}
     end
   end
+
+  # Any field that repeats the caller's key loses it here, so the key never
+  # travels in the request.
+  defp scrub_key(text, key) when is_binary(text), do: String.replace(text, key, "[redacted]")
+  defp scrub_key(list, key) when is_list(list), do: Enum.map(list, &scrub_key(&1, key))
+
+  defp scrub_key(%{} = map, key) when not is_struct(map),
+    do: Map.new(map, fn {k, v} -> {scrub_key(k, key), scrub_key(v, key)} end)
+
+  defp scrub_key(other, _key), do: other
 
   defp do_task_update(task_id, opts, role) do
     input = task_input(opts, [:state, :report, :question, :options, :outputs])
@@ -1269,11 +1425,29 @@ defmodule GenAgentServer do
     given = if Keyword.has_key?(opts, :session_agent), do: [opts[:session_agent]], else: []
     sessions = given ++ if(is_nil(bound), do: [], else: [bound])
 
-    if Enum.all?(sessions, &is_binary/1) do
-      message = &{:update, &1["task_id"], Map.delete(&1, "task_id"), role, sessions}
-      task_call(Map.put(input, :task_id, task_id), message, opts)
-    else
-      {:error, {:invalid_task, "session_agent must be an agent name"}}
+    # The key is hashed here, so the task process (and its crash reports)
+    # never holds it.
+    key = opts[:report_key]
+
+    cond do
+      not Enum.all?(sessions, &is_binary/1) ->
+        {:error, {:invalid_task, "session_agent must be an agent name"}}
+
+      not (is_nil(key) or (is_binary(key) and byte_size(key) in 1..128)) ->
+        {:error, {:invalid_task, "report_key must be the key from the task's prompt"}}
+
+      true ->
+        input =
+          if key,
+            do:
+              input
+              |> scrub_key(key)
+              |> Map.put(:report_key_hash, GenAgentServer.Tasks.key_hash(key)),
+            else: input
+
+        message = &{:update, &1["task_id"], Map.delete(&1, "task_id"), role, sessions}
+        # The scope is in the message's role; task_call refuses one in opts.
+        task_call(Map.put(input, :task_id, task_id), message, Keyword.delete(opts, :scope))
     end
   end
 
@@ -1283,14 +1457,18 @@ defmodule GenAgentServer do
   (route `"prompt"`), which clears the question. Option `:from`.
   """
   def task_message(task_id, text, opts \\ []) do
-    input = %{task_id: task_id, text: text, from: opts[:from]}
-    task_call(input, &{:message, &1["task_id"], &1["text"], &1["from"]}, opts)
+    with :ok <- unsupported(opts, "task_message") do
+      input = %{task_id: task_id, text: text, from: opts[:from]}
+      task_call(input, &{:message, &1["task_id"], &1["text"], &1["from"]}, opts)
+    end
   end
 
   @doc "Experimental. Cancel the task's job and mark it stopped. Option `:reason`."
   def task_stop(task_id, opts \\ []) do
-    input = %{task_id: task_id, reason: opts[:reason]}
-    task_call(input, &{:stop, &1["task_id"], &1["reason"]}, opts)
+    with :ok <- unsupported(opts, "task_stop") do
+      input = %{task_id: task_id, reason: opts[:reason]}
+      task_call(input, &{:stop, &1["task_id"], &1["reason"]}, opts)
+    end
   end
 
   @doc """
@@ -1298,8 +1476,10 @@ defmodule GenAgentServer do
   agent. A closed task accepts no further changes. Option `:note`.
   """
   def task_close(task_id, outcome, opts \\ []) do
-    input = %{task_id: task_id, outcome: outcome, note: opts[:note]}
-    task_call(input, &{:close, &1["task_id"], &1["outcome"], &1["note"]}, opts)
+    with :ok <- unsupported(opts, "task_close") do
+      input = %{task_id: task_id, outcome: outcome, note: opts[:note]}
+      task_call(input, &{:close, &1["task_id"], &1["outcome"], &1["note"]}, opts)
+    end
   end
 
   @doc """
@@ -1309,9 +1489,11 @@ defmodule GenAgentServer do
   cursor stays valid across restarts when the store is durable.
   """
   def task_changes(opts \\ []) do
-    if Keyword.get(opts, :role, :admin) == :admin,
-      do: task_call(task_input(opts, [:cursor, :owner, :tag, :limit]), &{:changes, &1}, opts),
-      else: {:error, :invalid_role}
+    with :ok <- unsupported(opts, "task_changes") do
+      if Keyword.get(opts, :role, :admin) == :admin,
+        do: task_call(task_input(opts, [:cursor, :owner, :tag, :limit]), &{:changes, &1}, opts),
+        else: {:error, :invalid_role}
+    end
   end
 
   defp task_input(opts, keys), do: opts |> Keyword.take(keys) |> Map.new()
@@ -1320,14 +1502,18 @@ defmodule GenAgentServer do
   defp task_role(_), do: :admin
 
   # `message` is built from the input once it is known to be plain data.
+  # A scope reaches the task process only inside a message's role
+  # (`task_update/2`); one left in `opts` is refused here, whatever the caller.
   defp task_call(input, message, opts) do
-    case Process.whereis(Module.concat(instance(opts), Tasks)) do
-      nil ->
-        {:error, :tasks_disabled}
+    with :ok <- unsupported(opts, "task_*") do
+      case Process.whereis(Module.concat(instance(opts), Tasks)) do
+        nil ->
+          {:error, :tasks_disabled}
 
-      pid ->
-        with {:ok, attrs} <- GenAgentServer.Tasks.input(input),
-             do: GenServer.call(pid, message.(attrs), 60_000)
+        pid ->
+          with {:ok, attrs} <- GenAgentServer.Tasks.input(input),
+               do: GenServer.call(pid, message.(attrs), 60_000)
+      end
     end
   end
 
