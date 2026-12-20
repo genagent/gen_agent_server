@@ -658,30 +658,38 @@ defmodule GenAgentServer.TasksCase do
         # #236
         test "a Manager stall holds up the updating caller, not the task process" do
           task = finish!(start!("x", runner_access: true))
+          {:ok, scope} = Server.Scope.new("w", %{"agents" => [task["agent"]]})
           manager = Process.whereis(Module.concat(GenAgentServer, Manager))
           :ok = :sys.suspend(manager)
 
-          try do
-            stuck =
-              for opts <- [
-                    [session_agent: task["agent"]],
-                    [actor: :runner, report_key: key(task)]
-                  ] do
-                Task.async(fn -> Server.task_update(task["id"], opts ++ [report: "late"]) end)
-              end
+          stuck =
+            try do
+              stuck =
+                for opts <- [
+                      [session_agent: task["agent"]],
+                      [actor: :runner, report_key: key(task)],
+                      [scope: scope, report_key: key(task)]
+                    ] do
+                  Task.async(fn -> Server.task_update(task["id"], opts ++ [report: "late"]) end)
+                end
 
-            Process.sleep(100)
+              # Each stuck caller waits on the Manager itself.
+              wait_queued(manager, 3)
 
-            # An admin update and a read go straight through the task process.
-            {elapsed, {:ok, _}} =
-              :timer.tc(fn -> Server.task_update(task["id"], report: "now") end, :millisecond)
+              # An admin update and a read go straight through the task process.
+              {elapsed, {:ok, _}} =
+                :timer.tc(fn -> Server.task_update(task["id"], report: "now") end, :millisecond)
 
-            assert elapsed < 1_000
-            assert {:ok, %{"last_report" => "now"}} = Server.task_get(task["id"])
-            assert Enum.all?(stuck, &is_nil(Task.yield(&1, 0)))
-          after
-            :sys.resume(manager)
-          end
+              assert elapsed < 1_000
+              assert {:ok, %{"last_report" => "now"}} = Server.task_get(task["id"])
+              assert Enum.all?(stuck, &is_nil(Task.yield(&1, 0)))
+              stuck
+            after
+              :sys.resume(manager)
+            end
+
+          # Once the Manager answers, the stalled updates go through.
+          for t <- stuck, do: assert({:ok, _} = Task.await(t))
         end
 
         test "a caller bound to its session agent does not learn its task's parent" do

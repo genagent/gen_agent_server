@@ -1545,16 +1545,24 @@ defmodule GenAgentServer do
   # A scope reaches the task process only inside a message's role
   # (`task_update/2`); one left in `opts` is refused here, whatever the caller.
   defp task_call(input, message, opts) do
-    with :ok <- unsupported(opts, "task_*") do
-      case Process.whereis(Module.concat(instance(opts), Tasks)) do
-        nil ->
-          {:error, :tasks_disabled}
+    name = Module.concat(instance(opts), Tasks)
 
-        pid ->
-          with {:ok, attrs} <- GenAgentServer.Tasks.input(input),
-               do: GenServer.call(pid, message.(attrs), 60_000)
+    with :ok <- unsupported(opts, "task_*") do
+      if Process.whereis(name) do
+        with {:ok, attrs} <- GenAgentServer.Tasks.input(input),
+             do: call_tasks(name, message.(attrs))
+      else
+        {:error, :tasks_disabled}
       end
     end
+  end
+
+  # By name, since building the message can take a while (an update's Manager
+  # lookups) and the process may restart meanwhile.
+  defp call_tasks(name, message) do
+    GenServer.call(name, message, 60_000)
+  catch
+    :exit, {:noproc, _} -> {:error, :server_unavailable}
   end
 
   # -------------------------------------------------------------- helpers

@@ -138,6 +138,8 @@ defmodule GenAgentServer.Tasks do
   #
   # The caller's reach is read once, at the start, like a job read: an agent
   # relabelled out of the scope while the update runs does not stop it.
+  # `lookups` were read by the caller before its request waited here
+  # (update_lookups/3), which is the "read once, at the start" of an update.
   def handle_call({:update, id, attrs, role, sessions, lookups}, _from, s) do
     key = attrs["report_key_hash"]
 
