@@ -303,6 +303,13 @@ Alternatively set `GEN_AGENT_SERVER_JOB_STATE` or pass
 The default is `GenAgentServer.JobStore.Memory`. Implement
 `GenAgentServer.JobStore` to use another store.
 
+The file store appends one JSON line per write. A write that fails part way
+is cut back to the previous line; if that cut fails too, the write reports
+both errors (counted in `job_store` health), and the next write first cuts
+the unterminated tail back to the last complete line. While that cut fails,
+the store refuses every write, so a submit gets `job_store_unavailable`
+rather than a log that would not replay.
+
 After a restart, use `job_get` or `job_wait` with the original ID. **Lost**
 means the server or job scheduler restarted while the job was queued or
 running. With intact history written by this version, a lost job without

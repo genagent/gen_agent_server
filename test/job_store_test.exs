@@ -456,6 +456,59 @@ defmodule GenAgentServer.JobStoreTest do
     assert File.read!(path) == corrupt
   end
 
+  test "a fragment left by a failed rollback is cut before the next append", %{
+    opts: opts,
+    path: path
+  } do
+    boot(opts)
+    {:ok, first} = Server.ask(@agent, "hello")
+    drain()
+    # What a short write leaves when the truncate that should undo it fails.
+    File.write!(path, ~s({"delete":["jo), [:append])
+    {:ok, second} = Server.ask(@agent, "again")
+    drain()
+    stop_supervised!(Server)
+    GenAgent.stop(@agent, GenAgentServer.Agents)
+
+    # Replay succeeds: the fragment is gone, both jobs are there.
+    refute File.read!(path) =~ ~s({"delete":["jo)
+    start_supervised!({Server, opts}, restart: :temporary)
+    ids = Server.list_jobs() |> Enum.map(& &1["id"]) |> Enum.sort()
+    assert ids == Enum.sort([first["id"], second["id"]])
+  end
+
+  test "the file store cuts an unterminated tail before put, delete and synced delete", %{
+    path: path
+  } do
+    {:ok, ref} = Server.JobStore.File.init(path: path)
+
+    record = fn id ->
+      %{
+        "created_by" => "admin",
+        "job" => %{
+          "id" => id,
+          "agent" => "a",
+          "status" => "queued",
+          "progress" => %{"events" => 0, "tool_calls" => 0},
+          "submitted_at" => "2026-01-01T00:00:00Z",
+          "finished_at" => nil
+        }
+      }
+    end
+
+    for {write, id} <- [
+          {&Server.JobStore.File.put(ref, record.(&1)), "j1"},
+          {&Server.JobStore.File.put_durable(ref, record.(&1)), "j2"},
+          {&Server.JobStore.File.delete(ref, [&1]), "j1"},
+          {&Server.JobStore.File.delete_durable(ref, [&1]), "none"}
+        ] do
+      File.write!(path, ~s({"put":{"created_by"), [:append])
+      assert :ok = write.(id)
+    end
+
+    assert {:ok, [%{"job" => %{"id" => "j2"}}]} = Server.JobStore.File.load(ref)
+  end
+
   test "acceptance and settlement wait for the store; a failed acceptance refuses the job", %{
     opts: opts
   } do
@@ -829,6 +882,9 @@ defmodule GenAgentServer.JobStoreTest do
       end)
 
     arbiter_mon = Process.monitor(arbiter)
+    # Held until the replacement writer's table exists, so the claim at its
+    # deadline always runs against a name that now means the new table.
+    :erlang.suspend_process(arbiter)
 
     capture_log(fn ->
       :persistent_term.erase({Stalling, :stalled})
@@ -847,8 +903,15 @@ defmodule GenAgentServer.JobStoreTest do
       await_replacement(old_jobs, 1000)
     end)
 
-    # The old deadline process claims at its deadline (500 ms): it must use
-    # the old writer's table, by id, and so leave nothing in the new one.
+    # The replacement table exists before the old deadline process runs.
+    assert :ets.whereis(Writer.claims(writer_name())) != :undefined
+    assert Process.alive?(arbiter)
+    refute_received {:DOWN, ^arbiter_mon, _, _, _}
+    Process.sleep(600)
+    :erlang.resume_process(arbiter)
+
+    # Its deadline (500 ms) has passed: it claims at once. It must use the old
+    # writer's table, by id, and so leave nothing in the new one.
     assert_receive {:DOWN, ^arbiter_mon, _, _, _}, 2000
 
     drain()

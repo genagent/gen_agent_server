@@ -94,15 +94,17 @@ defmodule GenAgentServer.JobStore.File do
   def delete_durable(path, ids), do: append(path, %{"delete" => ids}, true)
 
   # A short write (e.g. disk full) must not become a corrupt interior line
-  # when the next append succeeds. Roll back to the previous boundary.
+  # when the next append succeeds. Roll back to the previous boundary; if
+  # that fails too, the next append first cuts the unterminated tail back to
+  # the last line boundary, and refuses to write while it cannot.
   defp append(path, entry, sync?) do
     line = [JSON.encode!(entry), "\n"]
 
-    with {:ok, io} <- :file.open(path, [:raw, :binary, :read, :write, :append]) do
+    with {:ok, io} <- :file.open(path, [:raw, :binary, :read, :write]) do
       result =
         with :ok <- File.chmod(path, 0o600),
-             {:ok, offset} <- :file.position(io, :eof) do
-          io |> :file.write(line) |> after_write(io, offset, sync?)
+             {:ok, offset} <- boundary(io) do
+          io |> :file.pwrite(offset, line) |> after_write(io, offset, sync?)
         end
 
       close = :file.close(io)
@@ -118,8 +120,61 @@ defmodule GenAgentServer.JobStore.File do
   defp after_write(error, io, offset, _sync?), do: rollback(io, offset, error)
 
   defp rollback(io, offset, error) do
+    case truncate(io, offset) do
+      :ok -> error
+      {:error, reason} -> {:error, {:rollback_failed, error, reason}}
+    end
+  end
+
+  defp truncate(io, offset) do
     with {:ok, _} <- :file.position(io, offset), do: :file.truncate(io)
-    error
+  end
+
+  # The end of the last complete line. A tail with no newline is a write
+  # that failed and could not be rolled back: it is cut off first (it was
+  # never acknowledged), so the new line starts on a boundary.
+  defp boundary(io) do
+    case cut_tail(io) do
+      {:ok, _} = ok -> ok
+      {:error, reason} -> {:error, {:job_log_boundary, reason}}
+    end
+  end
+
+  defp cut_tail(io) do
+    with {:ok, eof} <- :file.position(io, :eof),
+         {:ok, last} <- last_newline(io, eof) do
+      if last == eof, do: {:ok, eof}, else: with(:ok <- truncate(io, last), do: {:ok, last})
+    end
+  end
+
+  # Offset just past the last "\n" at or before `eof` (0 if none).
+  defp last_newline(_io, 0), do: {:ok, 0}
+
+  defp last_newline(io, eof) do
+    case :file.pread(io, eof - 1, 1) do
+      {:ok, "\n"} -> {:ok, eof}
+      {:ok, _} -> scan_back(io, eof - 1)
+      {:error, _} = e -> e
+      :eof -> {:ok, eof}
+    end
+  end
+
+  @chunk 65_536
+  defp scan_back(_io, 0), do: {:ok, 0}
+
+  defp scan_back(io, to) do
+    from = max(to - @chunk, 0)
+
+    case :file.pread(io, from, to - from) do
+      {:ok, data} ->
+        case :binary.matches(data, "\n") do
+          [] -> scan_back(io, from)
+          matches -> {:ok, from + (matches |> List.last() |> elem(0)) + 1}
+        end
+
+      {:error, _} = e ->
+        e
+    end
   end
 
   defp rewrite(path, records) do
