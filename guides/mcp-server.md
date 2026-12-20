@@ -643,10 +643,38 @@ new agent receives the text.
 | `task_get` | admin, runner | The record, its job's status and its last 10 events. |
 | `task_list` | admin, runner | Compact rows by `state`, `tag`, `owner`, `updated_since`, newest first. |
 | `task_update` | admin, runner, scoped (see Scoped principals) | The worker's report: `state`, `report` (4 KiB), `question` (1 KiB), up to 8 `options` of 200 bytes, up to 20 `outputs` of `{label, url}`. `report_key` is the key in the worker's prompt: required for runner and scoped callers. |
-| `task_message` | admin | While the job is unfinished, `agent_message`; otherwise the next prompt. |
+| `task_message` | admin | While the job is unfinished, `agent_message`; otherwise the next prompt. With `expected_question`, only if that is still the task's question (see below). |
 | `task_stop` | admin | Cancel the job, state `stopped`. |
 | `task_close` | admin | `done` or `dropped`, with an optional `note`; stops the job and the agent. |
 | `task_changes` | admin | Events after a `cursor`; without one, a snapshot of open tasks and a cursor. |
+
+To answer a `needs_input` question, pass the question with the answer as
+`expected_question`, exactly as `task_get` returned it. The task must still be
+in `needs_input` with that question. If its question is different, it has
+none (cleared by a new state or by a next prompt, or the job ended and the
+task stopped), or it has moved to another state while keeping the text,
+nothing is sent and the error is `question_changed` (the MCP error text ends
+in `(question_changed)`); read the task again and decide. The match is on
+the exact text (tasks have no question id or revision). The check and the
+send are one step of the task process, which also handles the worker's
+`task_update`, so a report the server received after you read the task
+cannot let your answer reach a newer question. A report still on its way
+from the worker has not changed the question yet.
+
+An answer with `expected_question` is read at once or not sent: it joins the
+running turn (route `live`) or, when the job has finished, becomes the next
+prompt (route `prompt`, which clears the question). It is never queued for
+a hook or a later turn, where the worker could read it after asking another
+question. It becomes the next prompt only once the task's job has finished:
+a job still queued (behind the concurrency limit) or whose result is not yet
+recorded would run beside it. When the answer can be neither, the error is
+`delivery_failed` with kind `not_live` (the MCP error text ends in
+`(delivery_failed: not_live)`), and nothing is sent; try again later. A `live` answer
+does not clear the question, so the same `expected_question` still matches
+until the worker reports; it does not detect an answer already given.
+
+Without `expected_question` (or with it `null`), `task_message` sends
+whatever the question is, by any route.
 
 `labels` on `task_start` are the task agent's labels, validated as on
 `agent_start` and set when it starts, so the first job and every later one

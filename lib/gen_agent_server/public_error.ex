@@ -62,6 +62,12 @@ defmodule GenAgentServer.PublicError do
     do:
       "agent #{inspect(label(agent))} does not have hooks enabled; use submit (a new prompt) or agent_notify (an event) instead"
 
+  def describe({:delivery_failed, agent, :not_live}) do
+    "agent #{inspect(label(agent))}: the running turn cannot take an answer now, and an " <>
+      "answer with expected_question is never queued; it was not sent, so try again when " <>
+      "the task's job has finished (delivery_failed: not_live)"
+  end
+
   def describe({:delivery_failed, agent, kind}) do
     "live delivery to agent #{inspect(label(agent))} failed: #{delivery_failure(kind)}. " <>
       "No other route was tried, so the message is never delivered twice"
@@ -128,6 +134,10 @@ defmodule GenAgentServer.PublicError do
     do: "the server did not answer in time; the outcome is unknown, so check before retrying"
 
   def describe(:task_closed), do: "the task is closed and accepts no further changes"
+
+  def describe(:question_changed),
+    do: "the task's question is no longer the expected one; nothing was sent (question_changed)"
+
   def describe({:invalid_task, message}) when is_binary(message), do: message
 
   def describe(:idempotency_conflict),
@@ -163,6 +173,7 @@ defmodule GenAgentServer.PublicError do
   end
 
   defp delivery_failure(:halted), do: "the agent is halted; it was not sent"
+
   defp delivery_failure(:not_found), do: "the agent stopped; it was not sent"
 
   defp delivery_failure(_unknown),
