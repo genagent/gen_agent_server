@@ -898,6 +898,17 @@ defmodule GenAgentServer.TasksCrashTest do
           assert result["status"] == "interrupted"
         end
 
+        wait_for(fn ->
+          {:messages, messages} = Process.info(manager, :messages)
+
+          Enum.all?(tasks, fn %{"agent" => agent} ->
+            Enum.any?(messages, &match?({:"$gen_call", _, {:agent_stop, ^agent, _}}, &1))
+          end)
+        end)
+
+        gates = :sys.get_state(jobs).closing_agents
+        for %{"id" => id} <- tasks, do: assert(Map.has_key?(gates, id))
+
         for job <- later do
           assert {:ok, %{"status" => "queued", "started_at" => nil}} = Server.get_job(job)
         end
