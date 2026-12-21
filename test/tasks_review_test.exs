@@ -2086,7 +2086,7 @@ defmodule GenAgentServer.TasksCrashTest do
     assert {:error, :task_closed} = Server.task_close(task["id"], "done")
   end
 
-  defp boot_close_with_failed_recovery_read(dir) do
+  defp boot_close_with_failed_recovery_read(dir, before_failure \\ fn -> :ok end) do
     test = self()
     fail_read = :atomics.new(1, [])
 
@@ -2106,6 +2106,7 @@ defmodule GenAgentServer.TasksCrashTest do
     before_read = fn id ->
       if :atomics.exchange(fail_read, 1, 0) == 1 do
         send(test, {:retirement_read_failed, id, self()})
+        before_failure.()
         {:error, :disk}
       else
         :ok
@@ -2142,21 +2143,48 @@ defmodule GenAgentServer.TasksCrashTest do
   test "a close hold interrupts the running job before recovery retires the agent", %{
     tmp_dir: dir
   } do
-    boot_close_with_failed_recovery_read(dir)
+    boot_close_with_failed_recovery_read(dir, fn ->
+      receive do
+        :fail_recovery_read -> :ok
+      after
+        5_000 -> flunk("the first recovery read was not released")
+      end
+    end)
+
     %{"id" => id, "agent" => agent, "job_id" => job} = start!("slow:30000")
     wait_for(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(job)) end)
+    incarnation = Server.agent_incarnation(agent)
     jobs = Process.whereis(Server.Jobs)
     manager = Process.whereis(Server.Manager)
     close = Task.async(fn -> catch_exit(Server.task_close(id, "done")) end)
     assert_receive {:close_committed, tasks}, 1_000
+    trace_session = :trace.session_create(:task_close_recovery, self(), [])
     assert :ok = :sys.suspend(manager)
 
     try do
+      :trace.process(trace_session, jobs, true, [:receive, :send])
       Process.exit(tasks, :kill)
       assert_receive {:retirement_read_failed, ^id, recovered_tasks}, 1_000
       assert recovered_tasks != tasks
+
+      # Queue the fallback before returning the error that schedules the hold retry.
+      send(recovered_tasks, {:recover_closed_agent, id, agent, incarnation})
+      send(recovered_tasks, :fail_recovery_read)
+
+      assert_receive {:trace, ^jobs, :receive,
+                      {:"$gen_cast",
+                       {:retire_closed_task_agent, ^recovered_tasks, ^id, ^agent, ^incarnation}}},
+                     1_000
+
+      :sys.get_state(jobs)
+      trace = :trace.delivered(trace_session, jobs)
+      assert_receive {:trace_delivered, ^jobs, ^trace}, 1_000
+
+      refute_received {:trace, ^jobs, :send,
+                       {:"$gen_cast", {:retire_task_agent, ^agent, ^incarnation}}, _manager}
     after
       :ok = :sys.resume(manager)
+      :trace.session_destroy(trace_session)
     end
 
     Task.await(close)
