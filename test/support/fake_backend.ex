@@ -154,6 +154,16 @@ defmodule GenAgentServer.FakeBackend do
 
             terminal =
               case prompt do
+                "claude-output:" <> json ->
+                  Event.new(:result, %{
+                    text: "The provider's display text.",
+                    session_id: sid,
+                    raw: %{"structured_output" => JSON.decode!(json)}
+                  })
+
+                "codex-output:" <> _ ->
+                  Event.new(:result, Map.delete(result, :text))
+
                 "reply-bytes:" <> encoded ->
                   Event.new(:result, %{result | text: Base.decode64!(encoded)})
 
@@ -209,12 +219,19 @@ defmodule GenAgentServer.FakeBackend do
                   Event.new(:result, result)
               end
 
-            {tools ++
-               [
-                 Event.new(:text, %{text: text}),
-                 Event.new(:usage, usage),
-                 terminal
-               ], :done}
+            messages =
+              case prompt do
+                "codex-output:" <> answer ->
+                  [
+                    Event.new(:text, %{text: "Inspecting the files.", message_boundary: true}),
+                    Event.new(:text, %{text: answer, message_boundary: true})
+                  ]
+
+                _ ->
+                  [Event.new(:text, %{text: text})]
+              end
+
+            {tools ++ messages ++ [Event.new(:usage, usage), terminal], :done}
 
           :done ->
             {:halt, :done}

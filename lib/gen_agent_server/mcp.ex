@@ -542,6 +542,7 @@ if Code.ensure_loaded?(Snodo.Server) do
       })
 
       argument("wait_seconds", :integer, minimum: 0, maximum: 600)
+      argument("output_contract", GenAgentServer.MCP.Schemas.output_contract_argument())
       argument("label", :string, description: "Short label to recognize the job later.")
 
       argument("labels", %{
@@ -568,6 +569,7 @@ if Code.ensure_loaded?(Snodo.Server) do
             label: a["label"],
             labels: a["labels"],
             parent_job: a["parent_job"],
+            output_contract: a["output_contract"],
             actor: GenAgentServer.MCP.Helpers.actor(ctx),
             scope: GenAgentServer.MCP.Helpers.scope(ctx),
             server: inst
@@ -583,6 +585,7 @@ if Code.ensure_loaded?(Snodo.Server) do
       argument("agent", :string, required: true)
       argument("prompt", :string, required: true)
       argument("wait_seconds", :integer, minimum: 0, maximum: 600)
+      argument("output_contract", GenAgentServer.MCP.Schemas.output_contract_argument())
       argument("label", :string)
 
       argument("parent_job", :string,
@@ -598,6 +601,7 @@ if Code.ensure_loaded?(Snodo.Server) do
           GenAgentServer.submit(n, p,
             label: a["label"],
             parent_job: a["parent_job"],
+            output_contract: a["output_contract"],
             actor: GenAgentServer.MCP.Helpers.actor(ctx),
             scope: GenAgentServer.MCP.Helpers.scope(ctx),
             server: inst

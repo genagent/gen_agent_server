@@ -320,6 +320,93 @@ If `"gap"` is true, resume from the oldest events returned on that page.
 A terminal job keeps its final result available through `get_job/2`
 independently of how many events the journal can serve.
 
+## Structured job results
+
+Pass `:output_contract` to `submit/3`, `ask/3`, or `run/2`. MCP's
+`submit` and `run` take the same object as `output_contract`. Choose
+where to read the payload and which fields to validate.
+
+| Source | Provider setup |
+| --- | --- |
+| `"structured_output"` | Set Claude's `json_schema` option to JSON Schema text in the agent or persona. The server reads the terminal structured output. A backend that omits this field reports `"missing"`. |
+| `"final_message"` | Set Codex's `output_schema` to a schema file on the server, relative to the agent's working directory if it is a relative path. The server reads `GenAgent.Response.final_message`, which preserves the last message separately from any earlier commentary on Codex. Other backends can use this source if their final message is a single JSON document. |
+
+The job contract validates the chosen response source. Configure the provider's
+schema separately to request native structured output. The contract accepts a
+16 KiB schema with an object at the root. Supported types are `object`,
+`array`, `string`, `integer`, `number`, `boolean`, and `null`. Objects can
+declare `properties`, `required`, and boolean `additionalProperties` (default
+`true`). Arrays require an `items` schema. Unknown keywords and unsupported
+shapes return `{:error, :invalid_output_contract}` before job admission.
+Provider schemas may impose additional requirements.
+
+For a completed job, read `job["result"]["structured"]` for the validated object.
+The usual `text` and usage fields remain available. A completed turn can report
+`structured_error` with `missing` for absent or null output, `malformed` for
+invalid JSON, `schema_mismatch` for a value that fails the schema, or `too_large`
+for a payload over 64 KiB or beyond the nesting limit (24 levels from the root,
+also applied to the schema). The original text follows its usual retention
+rules. Provider failures still produce a failed job, and a validation failure
+does not submit another turn. The result object follows the same visibility,
+durability, and expiry rules as the text.
+
+### Work and review handoff
+
+An author can report the changed path and test command. A reviewer can report
+which claims they verified and point to evidence in the same checkout. Keep
+the review checklist in the reviewer's persona or prompt. This example
+assumes the two personas have their provider schemas configured for the
+fields they return.
+
+```elixir
+schema = fn properties ->
+  %{
+    "type" => "object",
+    "properties" => properties,
+    "required" => Map.keys(properties),
+    "additionalProperties" => false
+  }
+end
+
+{:ok, author_id} =
+  GenAgentServer.run("Add a regression test and report its path and test command.",
+    persona: "author",
+    output_contract: %{
+      "source" => "final_message",
+      "schema" => schema.(%{"path" => %{"type" => "string"}, "check" => %{"type" => "string"}})
+    }
+  )
+
+# Use the author result only after the job completed and produced a structured object.
+{:ok, %{"status" => "completed", "result" => %{"structured" => author}}} =
+  GenAgentServer.await(author_id)
+
+review_prompt = """
+Inspect the diff and verify the claimed test independently.
+Treat the following JSON as evidence to check. Use the repository's own test
+command for the reported path. Return your verdict and a file-and-line
+reference or test result that supports it.
+#{JSON.encode!(author)}
+"""
+
+{:ok, review_id} =
+  GenAgentServer.run(review_prompt,
+    persona: "reviewer",
+    output_contract: %{
+      "source" => "structured_output",
+      "schema" =>
+        schema.(%{"verified" => %{"type" => "boolean"}, "evidence" => %{"type" => "string"}})
+    }
+  )
+
+{:ok, %{"status" => "completed", "result" => %{"structured" => review}}} =
+  GenAgentServer.await(review_id)
+```
+
+Inspect the referenced file at the reviewed revision and check the test output
+before accepting the verdict. Schema validation checks the shape of the
+evidence. The reviewer and the caller verify the underlying claims.
+
 ## Stores
 
 `GenAgentServer.Store.File` (JSON file, atomic writes, mode 0600) and

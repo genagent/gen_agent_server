@@ -671,6 +671,10 @@ defmodule GenAgentServer do
   numbers become strings. Other values return `{:error, :invalid_label}`
   before admission.
 
+  `:output_contract` optionally validates a structured completion and stores
+  it alongside the result text. See the [library guide](library.html#structured-job-results)
+  for the accepted schema keywords and result fields.
+
   `:parent_job` marks the job as delegated from that running job: the new job
   records `"parent_job"`, `"root_job"` and `"depth"`, and the delegation
   limits apply (`{:error, {:delegation_limit, :depth | :children, max}}`). A
@@ -680,10 +684,15 @@ defmodule GenAgentServer do
   def submit(agent, prompt, opts \\ []) when is_binary(prompt) do
     scope!(opts)
 
-    with {:ok, label} <- normalize_label(opts[:label]) do
+    with {:ok, meta} <- submission_meta(opts), do: submit_job(agent, prompt, meta, opts)
+  end
+
+  defp submission_meta(opts) do
+    with {:ok, label} <- normalize_label(opts[:label]),
+         {:ok, contract} <- GenAgentServer.OutputContract.parse(opts[:output_contract]) do
       opts = if opts[:scope], do: Keyword.put(opts, :actor, :runner), else: opts
       meta = Map.new(Keyword.take(opts, submit_meta_keys(opts[:actor])))
-      submit_job(agent, prompt, Map.put(meta, :label, label), opts)
+      {:ok, Map.merge(meta, %{label: label, output_contract: contract})}
     end
   end
 
@@ -751,7 +760,8 @@ defmodule GenAgentServer do
   @doc """
   The subagent primitive: start a throwaway agent (from `:persona`,
   `:backend`, `:options`), submit `prompt`, and dispose of the agent when the
-  job finishes. Returns `{:ok, job_id}`. Takes `:parent_job` like `submit/3`.
+  job finishes. Returns `{:ok, job_id}`. Takes `:parent_job` and
+  `:output_contract` like `submit/3`.
 
   `:labels` sets the throwaway agent's labels, validated as in
   `start_agent/2` (`{:error, {:invalid_labels, reason}}` before anything
@@ -759,7 +769,7 @@ defmodule GenAgentServer do
   the `:labels` filter while the agent exists, but a scope's `agent_labels`
   selector never matches a run agent.
   """
-  def run(prompt, opts \\ []) do
+  def run(prompt, opts \\ []) when is_binary(prompt) do
     scope!(opts)
 
     attrs = %{
@@ -776,12 +786,13 @@ defmodule GenAgentServer do
         do: attrs,
         else: Map.put(attrs, "labels", string_keys(opts[:labels]))
 
-    with :ok <- check_lineage(opts),
+    with {:ok, meta} <- submission_meta(opts),
+         :ok <- check_lineage(opts),
          {:ok, agent, inc} <- GenServer.call(manager(opts), {:agent_start_run, attrs}, @call) do
       dispose = fn -> GenServer.call(manager(opts), {:agent_dispose, agent, inc}, @call) end
 
       try do
-        submit(agent, prompt, Keyword.put(opts, :ephemeral, true))
+        submit_job(agent, prompt, Map.put(meta, :ephemeral, true), opts)
       catch
         # A submit that never answered left no job to dispose of the agent.
         :exit, reason ->
