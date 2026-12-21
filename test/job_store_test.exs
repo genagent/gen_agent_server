@@ -329,6 +329,7 @@ defmodule GenAgentServer.JobStoreTest do
     {:ok, completed} = Server.ask(@agent, "priced", label: "private")
     {:ok, failed} = Server.ask(@agent, "provider-error", actor: :runner)
     {:ok, running} = Server.submit(@agent, "slow:15000", actor: :runner)
+    wait_until(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(running)) end)
     {:ok, queued} = Server.submit(@agent, "pending")
     {:ok, cancelled} = Server.cancel(queued)
     {:ok, _} = Server.cancel(running)
@@ -341,6 +342,7 @@ defmodule GenAgentServer.JobStoreTest do
     refute Map.has_key?(hd(projected), "result")
     assert Enum.at(projected, 1)["error"] == "backend_error"
     {:ok, abandoned} = Server.submit(@agent, "slow:15000")
+    wait_until(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(abandoned)) end)
     drain()
     assert Enum.count(File.stream!(path)) == 13
     assert Bitwise.band(File.stat!(path).mode, 0o777) == 0o600
@@ -1079,6 +1081,12 @@ defmodule GenAgentServer.JobStoreTest do
   } do
     stalled(opts, path, 5000)
     assert {:ok, subscription, _} = Server.subscribe_job_changes()
+    handler = make_ref()
+
+    :ok =
+      :telemetry.attach(handler, [:gen_agent_server, :job, :started], &__MODULE__.event/4, self())
+
+    on_exit(fn -> :telemetry.detach(handler) end)
     stall()
     submitter = Task.async(fn -> Server.submit(@agent, "slow:200") end)
     assert_receive {:saving, writer}, 2000
@@ -1106,6 +1114,12 @@ defmodule GenAgentServer.JobStoreTest do
     assert_receive {:job_change, ^subscription, %{"id" => ^id, "status" => "queued"}}
     assert_receive {:job_change, ^subscription, %{"id" => ^id, "status" => "cancelled"}}
     refute_received {:job_change, ^subscription, %{"id" => ^id, "status" => "running"}}
+    refute_received {:started, ^id}
+    drain()
+
+    assert Enum.map(File.stream!(path), &JSON.decode!(&1)["put"]["job"]["status"]) ==
+             ~w(queued cancelled)
+
     assert Process.whereis(Server.Jobs) == jobs
     assert :sys.get_state(jobs).accepting == %{}
     assert :ets.info(GenAgentServer.JobStore.Writer.claims(writer_name()), :size) == 0

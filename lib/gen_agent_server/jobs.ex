@@ -517,8 +517,7 @@ defmodule GenAgentServer.Jobs do
         # The writer's row can be readable before the queue notification.
         s = if admission, do: record_submission(s, id, job), else: s
 
-        s =
-          complete(s, id, "cancelled", nil, :cancelled)
+        s = complete(s, id, "cancelled", nil, :cancelled)
 
         if is_map_key(s.settling, id),
           do: {:noreply, add_canceller(s, id, from)},
