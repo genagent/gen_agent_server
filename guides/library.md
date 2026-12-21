@@ -343,7 +343,7 @@ for Claude or `{:codex_wrapper, "~> 0.13.0"}` for Codex to their dependencies.
 The catalog matches a working
 directory reported in the first 64 KiB of each transcript against the
 project's configured path. Results contain the provider, project, session ID, archived
-flag, modification time, and rollout ID when available. Codex rollouts
+flag, modification time observed during discovery, and rollout ID when available. Codex rollouts
 of the same thread can have different rollout IDs or archived flags.
 The catalog lists plain JSONL rollouts.
 

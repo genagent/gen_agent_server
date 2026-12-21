@@ -112,8 +112,13 @@ defmodule GenAgentServer.History do
   end
 
   defp native_files("codex", root) do
-    # The released reader builds a wildcard from its root.
-    literal_root = Regex.replace(~r/[\\*?\[\]{}]/, root, &("\\" <> &1))
+    # Bracket expressions quote literal glob characters through Path.expand/1
+    # on both Windows and Unix. A literal backslash needs a Unix glob escape.
+    literal_root =
+      Regex.replace(~r/[\\*?\[\]{}]/, root, fn
+        "\\" -> "\\\\"
+        char -> "[" <> char <> "]"
+      end)
 
     with {:ok, sessions} <- Codex.list_sessions(Codex.at(literal_root), archived: :all) do
       {:ok,
@@ -136,11 +141,13 @@ defmodule GenAgentServer.History do
     do: {-entry.mtime, entry.provider, entry.id, entry.rollout || "", entry.archived?, entry.path}
 
   defp row(entry) do
-    with {:ok, {:ok, bytes, stat}} <-
-           File.open(entry.path, [:read, :raw, :binary], &read_sample(&1, entry)),
-         project when is_binary(project) <- project_from_sample(entry.provider, bytes, stat.size),
+    with {:ok, path, current} <- regular_file(entry.root, entry.path),
+         true <- identity(current) == entry.identity,
+         {:ok, {:ok, bytes, complete?}} <-
+           File.open(path, [:read, :raw, :binary], &read_sample(&1, entry)),
+         project when is_binary(project) <- project_from_sample(entry.provider, bytes, complete?),
          true <- MapSet.member?(entry.projects, project),
-         {:ok, modified} <- DateTime.from_unix(stat.mtime) do
+         {:ok, modified} <- DateTime.from_unix(entry.mtime) do
       [
         %{
           "provider" => entry.provider,
@@ -161,18 +168,21 @@ defmodule GenAgentServer.History do
          %File.Stat{type: :regular} = stat <- File.Stat.from_record(info),
          true <- identity(stat) == entry.identity,
          {:ok, _, current} <- regular_file(entry.root, entry.path),
-         true <- identity(current) == entry.identity,
-         {:ok, bytes} <- :file.read(io, @sample_bytes) do
-      {:ok, bytes, stat}
+         true <- identity(current) == entry.identity do
+      case :file.read(io, @sample_bytes + 1) do
+        {:ok, <<sample::binary-size(@sample_bytes), _>>} -> {:ok, sample, false}
+        {:ok, sample} -> {:ok, sample, true}
+        other -> other
+      end
     end
   end
 
   defp identity(stat), do: {stat.major_device, stat.minor_device, stat.inode}
 
   # A sample cut short must discard the trailing record fragment.
-  defp project_from_sample(provider, bytes, size) do
+  defp project_from_sample(provider, bytes, complete?) do
     lines = :binary.split(bytes, "\n", [:global])
-    lines = if byte_size(bytes) < size, do: Enum.drop(lines, -1), else: lines
+    lines = if complete?, do: lines, else: Enum.drop(lines, -1)
     Enum.find_value(lines, &record_project(provider, &1))
   end
 
@@ -182,7 +192,7 @@ defmodule GenAgentServer.History do
       :error -> nil
     end
   rescue
-    Protocol.UndefinedError -> nil
+    _ in [Protocol.UndefinedError, ArgumentError, UnicodeConversionError] -> nil
   end
 
   defp record_project("codex", line) do
