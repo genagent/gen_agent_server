@@ -1126,10 +1126,31 @@ defmodule GenAgentServer.JobStoreTest do
     assert :ets.info(GenAgentServer.JobStore.Writer.claims(writer_name()), :size) == 0
   end
 
-  test "a missing runner authorization row cannot enter unrestricted cancellation", %{opts: opts} do
-    boot(opts)
-    jobs = Process.whereis(Server.Jobs)
-    id = "job_missing"
+  test "a runner cannot cancel an admission before its authorization row exists", %{
+    opts: opts,
+    path: path
+  } do
+    stalled(opts, path, 5000)
+    stall()
+    submitter = Task.async(fn -> Server.submit(@agent, "pending admission") end)
+    assert_receive {:saving, writer}, 2000
+
+    id =
+      try do
+        jobs = Process.whereis(Server.Jobs)
+        assert [id] = Map.keys(:sys.get_state(jobs).accepting)
+        assert {:error, {:unknown_job, ^id}} = Server.get_job(id)
+        assert_runner_cancel_denied(jobs, id)
+        id
+      after
+        release(writer)
+      end
+
+    assert {:ok, ^id} = Task.await(submitter)
+    assert {:ok, %{"status" => "completed"}} = Server.await(id, 2000)
+  end
+
+  defp assert_runner_cancel_denied(jobs, id) do
     handler = {Server.Jobs, :handle_call, 3}
     pattern = [{[{:cancel, id}, :_, :_], [], []}]
     session = :trace.session_create(:runner_cancel, self(), [])
