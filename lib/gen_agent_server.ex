@@ -215,30 +215,17 @@ defmodule GenAgentServer do
   # OTP calls init/1 again during a live supervisor code change. Keep the
   # original table in the child specs so an eventual child restart reuses it.
   defp supervisor_table(server, kind, create) do
-    key = {__MODULE__, server, kind}
+    owner = self()
 
-    case Process.get(key) do
-      nil ->
-        # A supervisor running an earlier version already owns its tables.
-        owner = self()
+    tables =
+      Enum.filter(:ets.all(), fn table ->
+        :ets.info(table, :owner) == owner and :ets.info(table, :name) == kind
+      end)
 
-        tables =
-          Enum.filter(:ets.all(), fn table ->
-            :ets.info(table, :owner) == owner and :ets.info(table, :name) == kind
-          end)
-
-        case tables do
-          [_, _ | _] ->
-            active_task_table(server, kind, tables)
-
-          _ ->
-            table = List.first(tables) || create.()
-            Process.put(key, table)
-            table
-        end
-
-      table ->
-        table
+    case tables do
+      [] -> create.()
+      [table] -> table
+      tables -> active_task_table(server, kind, tables)
     end
   end
 

@@ -2305,7 +2305,7 @@ defmodule GenAgentServer.TasksCrashTest do
 
       if active != original, do: :ets.insert(active, :ets.tab2list(original))
       :ets.delete_all_objects(stale)
-      Process.delete({Server, Server, name})
+      Process.put({Server, Server, name}, stale)
       send(test, {:active_table, name, active})
       state
     end)
