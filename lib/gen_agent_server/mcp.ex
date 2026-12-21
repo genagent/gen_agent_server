@@ -24,10 +24,21 @@ if Code.ensure_loaded?(Snodo.Server) do
     def put_instance(name), do: :persistent_term.put({__MODULE__, :instance}, name)
     def instance, do: :persistent_term.get({__MODULE__, :instance}, GenAgentServer)
 
-    @doc "Serve over stdin/stdout until EOF. Logs must not go to stdout."
+    @doc """
+    Serve over stdin/stdout until EOF. Logs must not go to stdout.
+
+    `tools:` accepts a map with optional `"allow"` and `"deny"` lists of
+    registered tool names. Omit `"allow"` to start with the full catalog.
+    """
     def serve_stdio(opts \\ []) do
+      {policy, opts} = Keyword.pop(opts, :tools, %{})
+      serve_stdio(runtime_for_tools(policy), opts)
+    end
+
+    @doc false
+    def serve_stdio(%Snodo.Server.Runtime{} = runtime, opts) do
       Snodo.Transport.Stdio.serve(
-        runtime(),
+        runtime,
         Keyword.put_new(opts, :request_timeout, @request_timeout)
       )
     end
@@ -48,6 +59,9 @@ if Code.ensure_loaded?(Snodo.Server) do
     Each token authenticates as a runner narrowed to its scope (see
     `GenAgentServer.Scope`). They need `token`, and every token must differ from
     the admin token, the runner token and each other.
+
+    `tools:` selects this listener's tool catalog using the same policy as
+    `serve_stdio/1`.
     """
     def http_child_spec(opts) do
       ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
@@ -75,7 +89,7 @@ if Code.ensure_loaded?(Snodo.Server) do
 
       {Snodo.Transport.StreamableHTTP.Server,
        [
-         runtime: runtime(),
+         runtime: runtime_for_tools(Keyword.get(opts, :tools, %{})),
          ip: ip,
          port: port,
          request_timeout: @request_timeout,
@@ -83,6 +97,51 @@ if Code.ensure_loaded?(Snodo.Server) do
          allowed_origin_hosts: origin_hosts
        ]}
     end
+
+    @doc false
+    def runtime_for_tools(policy) when is_map(policy) do
+      case Map.keys(policy) -- ["allow", "deny"] do
+        [] ->
+          :ok
+
+        unknown ->
+          raise ArgumentError, "mcp.tools has unknown fields: #{inspect(Enum.sort(unknown))}"
+      end
+
+      if map_size(policy) == 0 do
+        runtime()
+      else
+        router = router()
+        names = Map.keys(router.tools)
+        allowed = tool_names(policy, "allow", names, names)
+        denied = tool_names(policy, "deny", [], names)
+        tools = router.tools |> Map.take(allowed) |> Map.drop(denied)
+        runtime(router: %{router | tools: tools})
+      end
+    end
+
+    def runtime_for_tools(_policy), do: raise(ArgumentError, "mcp.tools must be an object")
+
+    defp tool_names(policy, field, default, catalog) do
+      names = Map.get(policy, field, default)
+
+      unless tool_name_list?(names) do
+        raise ArgumentError, "mcp.tools.#{field} must be a list of tool names"
+      end
+
+      case Enum.uniq(names) -- catalog do
+        [] ->
+          names
+
+        unknown ->
+          raise ArgumentError,
+                "mcp.tools.#{field} has unknown tool names: #{inspect(Enum.sort(unknown))}"
+      end
+    end
+
+    defp tool_name_list?([]), do: true
+    defp tool_name_list?([name | rest]) when is_binary(name), do: tool_name_list?(rest)
+    defp tool_name_list?(_), do: false
 
     # ------------------------------------------------------------- discovery
     resource(GenAgentServer.MCP.Schemas.Index)

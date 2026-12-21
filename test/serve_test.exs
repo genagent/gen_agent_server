@@ -141,6 +141,83 @@ defmodule GenAgentServer.ServeTest do
   end
 
   @tag :tmp_dir
+  test "HTTP config filters both token roles and keeps authorization on enabled tools", %{
+    tmp_dir: dir
+  } do
+    admin = Path.join(dir, "admin")
+    runner = Path.join(dir, "runner")
+    config = %{"mcp" => %{"tools" => %{"allow" => ~w(persona_list persona_put)}}}
+    url = serve(dir, admin, ["--runner-token-file", runner], config)
+
+    clients =
+      for path <- [admin, runner] do
+        headers = [{"authorization", "Bearer " <> File.read!(path)}]
+        assert {:ok, client} = Snodo.Client.connect({:http, url}, headers: headers)
+        assert {:ok, tools} = Snodo.Client.list_tools(client)
+        assert Enum.map(tools, & &1["name"]) == ~w(persona_list persona_put)
+
+        assert {:error, %Snodo.Error{message: "Unknown tool: run"}} =
+                 Snodo.Client.call_tool(client, "run", %{})
+
+        client
+      end
+
+    [admin_client, runner_client] = clients
+    args = %{"persona" => "reviewer", "backend" => "claude", "options" => %{}}
+
+    assert {:ok, %{"isError" => true}} =
+             Snodo.Client.call_tool(runner_client, "persona_put", args)
+
+    assert {:ok, %{"isError" => false}} =
+             Snodo.Client.call_tool(admin_client, "persona_put", args)
+
+    Enum.each(clients, &Snodo.Client.close/1)
+  end
+
+  @tag :tmp_dir
+  test "stdio config applies a deny list to discovery and dispatch", %{tmp_dir: dir} do
+    config = Path.join(dir, "stdio.json")
+    File.write!(config, JSON.encode!(%{"mcp" => %{"tools" => %{"deny" => ["run"]}}}))
+
+    target =
+      {:stdio, System.find_executable("mix"),
+       ["gen_agent_server.serve", "--stdio", "--config", config]}
+
+    assert {:ok, client} =
+             Snodo.Client.connect(target, env: [{"MIX_ENV", "test"}, {"ERL_FLAGS", "+S 2:2"}])
+
+    try do
+      assert {:ok, tools} = Snodo.Client.list_tools(client)
+      names = Enum.map(tools, & &1["name"])
+      assert "persona_list" in names
+      refute "run" in names
+
+      assert {:error, %Snodo.Error{message: "Unknown tool: run"}} =
+               Snodo.Client.call_tool(client, "run", %{})
+    after
+      Snodo.Client.close(client)
+    end
+  end
+
+  @tag :tmp_dir
+  test "an invalid MCP policy prevents HTTP startup", %{tmp_dir: dir} do
+    path = Path.join(dir, "invalid.json")
+    File.write!(path, JSON.encode!(%{"mcp" => %{"tool" => %{"allow" => []}}}))
+
+    assert_raise Mix.Error, ~r/config mcp has unknown fields.*tool/, fn ->
+      Serve.run(["--http", "--no-token", "--config", path])
+    end
+
+    File.write!(path, JSON.encode!(%{"mcp" => %{"tools" => %{"allow" => ["missing"]}}}))
+
+    assert_raise ArgumentError, ~r/mcp.tools.allow has unknown tool names.*missing/, fn ->
+      Serve.run(["--http", "--no-token", "--config", path])
+    end
+
+    refute Process.whereis(GenAgentServer)
+  end
+
+  @tag :tmp_dir
   test "first HTTP start creates a private token and authenticates with it", %{tmp_dir: dir} do
     path = Path.join([dir, "private", "token"])
     url = serve(dir, path, [])
@@ -346,9 +423,9 @@ defmodule GenAgentServer.ServeTest do
     end
   end
 
-  defp serve(dir, token, extra) do
+  defp serve(dir, token, extra, config \\ %{}) do
     cfg = Path.join(dir, "config.json")
-    File.write!(cfg, "{}")
+    File.write!(cfg, JSON.encode!(config))
 
     args =
       [

@@ -18,6 +18,37 @@ personas can grant agents shell access. See `mix help gen_agent_server.serve`.
 which one model family implements and another reviews. See
 [`examples/README.md`](https://github.com/genagent/gen_agent_server/blob/main/examples/README.md).
 
+## Select the tools a listener exposes
+
+Set `mcp.tools` in the `--config` JSON to limit what a stdio or HTTP listener
+lists and accepts. A listener for review jobs can expose the tools to choose
+a persona, start work, and inspect, wait for or cancel it.
+
+```json
+{
+  "mcp": {
+    "tools": {
+      "allow": ["persona_list", "run", "job_get", "job_wait", "job_cancel"]
+    }
+  }
+}
+```
+
+With no `allow` list, selection starts from the full catalog. An empty
+`allow` list disables all tools. Use `deny` to remove names from the
+selection. If a name appears in both lists, `deny` wins. Both lists must use
+registered tool names. The server rejects unknown fields and invalid values
+at startup. An allow list excludes tools added in a later release until you
+opt in. A deny list keeps newly registered tools available.
+
+In Elixir, pass the same map as `tools: %{"allow" => ["persona_list", "run",
+"job_get", "job_wait", "job_cancel"]}` to `GenAgentServer.MCP.serve_stdio/1`
+or `GenAgentServer.MCP.http_child_spec/1`. Restart the listener to change the
+selection. A stdio bridge uses the remote HTTP listener's selection. Enabled
+tools still apply the caller's permissions and response redaction. Configure
+the tools available inside a worker turn separately with the persona's
+`options.tools`.
+
 ## Discovering tool output schemas
 
 Use MCP `resources/list` to discover the schema resources. Read

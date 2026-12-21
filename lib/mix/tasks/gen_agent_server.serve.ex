@@ -23,7 +23,8 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
       dependency). Disabled by default.
     * `--config PATH` — JSON with `base`, `personas`, `agents` and optional
       `delegation` limits (`max_depth`, `max_children`) and
-      `runner_job_visibility` (`"reachable"`, the default, or `"all"`)
+      `runner_job_visibility` (`"reachable"`, the default, or `"all"`) and
+      `mcp.tools` (tool name `allow` and `deny` lists)
       (defaults to the bundled `priv/default_config.json`).
     * `--workdir PATH` — base working directory for agents (default
       `$GEN_AGENT_SERVER_WORKDIR` or the current directory).
@@ -131,8 +132,10 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
         GenAgentServer.MCP.Bridge.run(connect, read_token(token_file(opts), false))
 
       :stdio ->
-        start_runner(opts, opts[:state] || env("GEN_AGENT_SERVER_STATE"))
-        GenAgentServer.MCP.serve_stdio()
+        config = server_config(opts)
+        runtime = GenAgentServer.MCP.runtime_for_tools(tool_policy(config))
+        start_runner(opts, opts[:state] || env("GEN_AGENT_SERVER_STATE"), [], config)
+        GenAgentServer.MCP.serve_stdio(runtime, [])
 
       :http ->
         serve_http(opts)
@@ -142,6 +145,9 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
   # One branch per command-line option.
   # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
   defp serve_http(opts) do
+    config = server_config(opts)
+    policy = tool_policy(config)
+
     state =
       opts[:state] || env("GEN_AGENT_SERVER_STATE") ||
         Path.expand("~/.local/share/gen_agent_server/state.json")
@@ -195,8 +201,6 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
       token_file: runner_path && Path.expand(runner_path)
     ]
 
-    start_runner(opts, state, hooks)
-
     {mod, args} =
       GenAgentServer.MCP.http_child_spec(
         ip: ip,
@@ -204,9 +208,11 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
         token: token,
         runner_token: runner_token,
         principals: principals,
-        allowed_origins: Keyword.get_values(opts, :allowed_origin)
+        allowed_origins: Keyword.get_values(opts, :allowed_origin),
+        tools: policy
       )
 
+    start_runner(opts, state, hooks, config)
     {:ok, _} = Supervisor.start_link([{mod, args}], strategy: :one_for_one)
 
     Mix.shell().info(
@@ -219,8 +225,7 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
 
   # One branch per command-line option.
   # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
-  defp start_runner(opts, state_path, hooks \\ []) do
-    config = load_config(opts[:config] || env("GEN_AGENT_SERVER_CONFIG"))
+  defp start_runner(opts, state_path, hooks, config) do
     workdir = Path.expand(opts[:workdir] || env("GEN_AGENT_SERVER_WORKDIR") || File.cwd!())
 
     base =
@@ -311,10 +316,25 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
     Enum.uniq(from_env ++ Keyword.get_values(opts, :scrub_env))
   end
 
+  defp server_config(opts), do: load_config(opts[:config] || env("GEN_AGENT_SERVER_CONFIG"))
+
   defp load_config(nil),
     do: load_config(Application.app_dir(:gen_agent_server, "priv/default_config.json"))
 
   defp load_config(path), do: path |> File.read!() |> JSON.decode!()
+
+  defp tool_policy(config) do
+    case Map.get(config, "mcp", %{}) do
+      mcp when is_map(mcp) ->
+        case Map.keys(mcp) -- ["tools"] do
+          [] -> Map.get(mcp, "tools", %{})
+          unknown -> Mix.raise("config mcp has unknown fields: #{inspect(Enum.sort(unknown))}")
+        end
+
+      _ ->
+        Mix.raise("config mcp must be an object")
+    end
+  end
 
   # {token, scope} per principal in the file. Token values never appear in
   # error messages.
