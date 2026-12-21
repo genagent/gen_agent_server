@@ -1131,17 +1131,19 @@ defmodule GenAgentServer.JobStoreTest do
     path: path
   } do
     stalled(opts, path, 5000)
-    stall()
-    submitter = Task.async(fn -> Server.submit(@agent, "pending admission") end)
-    assert_receive {:saving, writer}, 2000
+    writer = Process.whereis(writer_name())
+    assert is_pid(writer)
 
-    id =
+    {submitter, id} =
       try do
+        stall()
+        submitter = Task.async(fn -> Server.submit(@agent, "pending admission") end)
+        assert_receive {:saving, ^writer}, 2000
         jobs = Process.whereis(Server.Jobs)
         assert [id] = Map.keys(:sys.get_state(jobs).accepting)
         assert {:error, {:unknown_job, ^id}} = Server.get_job(id)
         assert_runner_cancel_denied(jobs, id)
-        id
+        {submitter, id}
       after
         release(writer)
       end
