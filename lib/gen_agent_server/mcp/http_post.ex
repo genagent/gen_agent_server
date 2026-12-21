@@ -97,22 +97,50 @@ defmodule GenAgentServer.MCP.HTTPPost do
   end
 
   defp add_bundled_path(app) do
-    root = :code.lib_dir()
-    name = Atom.to_charlist(app)
+    root = List.to_string(:code.lib_dir())
 
-    pattern =
-      case :application.get_key(app, :vsn) do
-        {:ok, version} -> name ++ ~c"-" ++ to_charlist(version) ++ ~c"/ebin"
-        :undefined -> name ++ ~c"-*/ebin"
-      end
-
-    with [path] <- :filelib.wildcard(pattern, root),
-         true <- :code.add_pathz(:filename.join(root, path)) do
+    with path when is_binary(path) <- bundled_ebin(root, app, :application.get_key(app, :vsn)),
+         true <- :code.add_pathz(String.to_charlist(path)) do
       :ok
     else
       _ -> {:error, {:tls_application_unavailable, app}}
     end
   end
+
+  @doc false
+  def bundled_ebin(root, app, {:ok, version}) do
+    name = Atom.to_string(app)
+    Enum.find([ebin(root, "#{name}-#{version}"), ebin(root, name)], &app_present?(&1, name))
+  end
+
+  def bundled_ebin(root, app, :undefined) do
+    name = Atom.to_string(app)
+    prefix = name <> "-"
+
+    versions =
+      for dir <- list_bundles(root),
+          String.starts_with?(dir, prefix),
+          version = String.replace_prefix(dir, prefix, ""),
+          Regex.match?(~r/^\d+(?:\.\d+)*$/, version),
+          path = ebin(root, dir),
+          app_present?(path, name) do
+        {Enum.map(String.split(version, "."), &String.to_integer/1), path}
+      end
+
+    unversioned = ebin(root, name)
+    fallback = if app_present?(unversioned, name), do: unversioned
+    versions |> Enum.max(fn -> {[], fallback} end) |> elem(1)
+  end
+
+  defp list_bundles(root) do
+    case File.ls(root) do
+      {:ok, dirs} -> dirs
+      {:error, _} -> []
+    end
+  end
+
+  defp ebin(root, dir), do: Path.join([root, dir, "ebin"])
+  defp app_present?(path, name), do: File.regular?(Path.join(path, name <> ".app"))
 
   defp deadline(timeout), do: System.monotonic_time(:millisecond) + timeout
 

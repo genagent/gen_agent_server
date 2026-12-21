@@ -1,11 +1,17 @@
 defmodule GenAgentServer.HTTPPostTest do
   use ExUnit.Case, async: true
 
+  alias GenAgentServer.MCP.HTTPPost
+
   test "restores bundled TLS applications only for HTTPS on a pruned code path" do
     ebin = Path.join(List.to_string(:code.lib_dir(:gen_agent_server)), "ebin")
 
     script = """
     alias GenAgentServer.MCP.HTTPPost
+
+    ca = System.fetch_env!("GEN_AGENT_SERVER_TEST_CA_FILE") |> String.to_charlist()
+    :ok = :public_key.cacerts_load(ca)
+    false = List.keymember?(Application.started_applications(), :ssl, 0)
 
     for app <- [:asn1, :public_key, :ssl] do
       dir = :code.lib_dir(app)
@@ -35,7 +41,29 @@ defmodule GenAgentServer.HTTPPostTest do
     :ok = :gen_tcp.close(listener)
     """
 
-    {output, status} = System.cmd("elixir", ["-pa", ebin, "-e", script], stderr_to_stdout: true)
+    {output, status} =
+      System.cmd("elixir", ["-pa", ebin, "-e", script],
+        env: [{"GEN_AGENT_SERVER_TEST_CA_FILE", Path.expand("fixtures/bridge_ca.pem", __DIR__)}],
+        stderr_to_stdout: true
+      )
+
     assert status == 0, output
+  end
+
+  @tag :tmp_dir
+  test "bundled TLS lookup follows numeric versions and supports an unversioned app", %{
+    tmp_dir: dir
+  } do
+    path = fn name -> Path.join([dir, name, "ebin"]) end
+
+    for name <- ["ssl", "ssl-9.1", "ssl-11.1"] do
+      File.mkdir_p!(path.(name))
+      File.write!(Path.join(path.(name), "ssl.app"), "")
+    end
+
+    assert HTTPPost.bundled_ebin(dir, :ssl, :undefined) == path.("ssl-11.1")
+    assert HTTPPost.bundled_ebin(dir, :ssl, {:ok, ~c"9.1"}) == path.("ssl-9.1")
+    assert HTTPPost.bundled_ebin(dir, :ssl, {:ok, ~c"0.0"}) == path.("ssl")
+    assert HTTPPost.bundled_ebin(dir, :public_key, :undefined) == nil
   end
 end

@@ -1,7 +1,11 @@
 # Standalone MCP server
 
 Hosting MCP over HTTP or stdio requires the optional `:snodo` dependency.
-The stdio bridge forwards to a remote server and starts OTP's TLS applications when it forwards over HTTPS.
+The stdio bridge forwards to a remote server and starts OTP's TLS applications
+when it forwards over HTTPS. Hosts that assemble a self-contained Mix release
+with HTTPS forwarding should include the TLS applications in load mode:
+`applications: [asn1: :load, public_key: :load, ssl: :load]` in the release
+configuration.
 
 ```sh
 mix gen_agent_server.serve                     # stdio, in-memory: one private runner per client
