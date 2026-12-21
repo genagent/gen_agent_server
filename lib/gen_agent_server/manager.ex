@@ -62,7 +62,18 @@ defmodule GenAgentServer.Manager do
   @impl true
   def handle_continue({:load, opts, backends}, nil) do
     store_writer = store_writer(opts)
-    {:ok, saved} = Writer.load(store_writer)
+
+    {legacy_store, saved} =
+      case {store_writer, opts[:store]} do
+        {nil, {mod, args}} when mod != GenAgentServer.Store.Memory ->
+          {:ok, ref} = mod.init(args)
+          {:ok, saved} = mod.load(ref)
+          {{mod, ref}, saved}
+
+        _ ->
+          {:ok, saved} = Writer.load(store_writer)
+          {nil, saved}
+      end
 
     seeds = Keyword.get(opts, :agents, %{})
     deleted_seeds = saved["deleted_agent_seeds"] || []
@@ -157,30 +168,27 @@ defmodule GenAgentServer.Manager do
     # sessions instead of finding the names taken.
     stop_previous_agents(state)
 
+    state = if legacy_store, do: Map.put(state, :store, legacy_store), else: state
     {:noreply, state, {:continue, {:boot, definitions}}}
   end
 
   def handle_continue({:boot, definitions}, s) do
     s = migrate_personas(s)
     s = Enum.reduce(definitions, s, fn {name, attrs}, acc -> boot_agent(acc, name, attrs) end)
-    if s.store_writer, do: Writer.save_at_boot(s.store_writer, snapshot(s))
+    if s.store_writer, do: Writer.save_at_boot(s.store_writer, snapshot(s)), else: save(s)
     active_incarnations = Map.drop(s.incarnations, Map.keys(s.pending_task_agents))
     :ets.insert(s.incarnation_table, Map.to_list(active_incarnations))
     {:noreply, s}
   end
 
-  # A live upgrade updates the child spec before an earlier supervisor has a
-  # writer child. A later Manager restart can start one under its own link.
   defp store_writer(opts) do
-    case {opts[:store_writer], opts[:store]} do
-      {name, {mod, _} = store} when mod != GenAgentServer.Store.Memory ->
-        if name && Process.whereis(name) do
-          name
-        else
-          writer_opts = if name, do: [name: name, store: store], else: [store: store]
-          {:ok, writer} = Writer.start_link(writer_opts)
-          writer
-        end
+    case {Keyword.fetch(opts, :store_writer), opts[:store]} do
+      {{:ok, name}, _} ->
+        name
+
+      {:error, {mod, _} = store} when mod != GenAgentServer.Store.Memory ->
+        {:ok, writer} = Writer.start_link(store: store)
+        writer
 
       _ ->
         nil

@@ -31,21 +31,28 @@ defmodule GenAgentServer.Store.Writer do
     Process.flag(:trap_exit, true)
     {mod, args} = Keyword.fetch!(opts, :store)
 
-    case mod.init(args) do
-      {:ok, ref} -> {:ok, {mod, ref}}
+    with {:ok, ref} <- mod.init(args),
+         {:ok, saved} <- mod.load(ref) do
+      {:ok, {{mod, ref}, {:initial, saved}}}
+    else
       {:error, reason} -> {:stop, reason}
     end
   end
 
   @impl true
-  def handle_call(:load, _from, {mod, ref} = store), do: {:reply, mod.load(ref), store}
-  def handle_call({:save, snapshot}, _from, store), do: {:reply, persist(store, snapshot), store}
+  def handle_call(:load, _from, {store, {:initial, saved}}),
+    do: {:reply, {:ok, saved}, {store, nil}}
+
+  def handle_call(:load, _from, {{mod, ref}, nil} = state), do: {:reply, mod.load(ref), state}
+
+  def handle_call({:save, snapshot}, _from, {store, _} = state),
+    do: {:reply, persist(store, snapshot), state}
 
   @impl true
-  def handle_cast({:save, snapshot, notify}, store) do
+  def handle_cast({:save, snapshot, notify}, {store, _} = state) do
     result = persist(store, snapshot)
     if notify, do: send_result(notify, result)
-    {:noreply, store}
+    {:noreply, state}
   end
 
   def handle_cast({:saved, notify}, store) do
