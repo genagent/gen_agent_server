@@ -1460,7 +1460,7 @@ defmodule GenAgentServer.Jobs do
     # of the same agent keep their place behind it.
     {s, keep, _held} =
       Enum.reduce(s.pending, {s, [], MapSet.new()}, fn id, {s, keep, held} ->
-        case {s.task_stop_holds[id], :ets.lookup(s.table, id)} do
+        case {s.task_stop_holds[id], row(s, id)} do
           {%{job: %{"agent" => agent}, priv: %{incarnation: incarnation}}, _} ->
             {s, [id | keep], hold_job_agent(held, agent, s.targets[agent], incarnation)}
 

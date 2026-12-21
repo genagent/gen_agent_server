@@ -1077,6 +1077,56 @@ defmodule GenAgentServer.TasksCrashTest do
     assert is_nil(result["started_at"])
   end
 
+  test "releasing a hold cannot dispatch a job whose cancellation is still being written", %{
+    tmp_dir: dir
+  } do
+    test = self()
+
+    pause_close = fn
+      %{"state" => "done"}, _events ->
+        send(test, {:writing_close, self()})
+
+        receive do
+          :refuse_close -> {:error, :disk}
+        after
+          2_000 -> exit(:close_write_test_timeout)
+        end
+
+      _, _events ->
+        :ok
+    end
+
+    boot(dir, {:before_write, pause_close},
+      max_concurrent: 1,
+      job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")}
+    )
+
+    assert {:ok, _} = Server.start_agent("other", persona: "worker")
+    assert {:ok, busy} = Server.submit("other", "slow:30000")
+    task = start!("queued")
+    job = task["job_id"]
+    close = Task.async(fn -> Server.task_close(task["id"], "done") end)
+    assert_receive {:writing_close, tasks}, 1_000
+    assert {:ok, _} = Server.cancel(busy)
+    writer = Process.whereis(Server.JobStore.Writer)
+    :ok = :sys.suspend(writer)
+
+    cancel = Task.async(fn -> Server.cancel(job) end)
+
+    try do
+      wait_for(fn -> Map.has_key?(:sys.get_state(Server.Jobs).settling, job) end)
+      send(tasks, :refuse_close)
+      assert {:error, {:task_store_failed, :disk}} = Task.await(close)
+      refute Map.has_key?(:sys.get_state(Server.Jobs).inflight, job)
+    after
+      :ok = :sys.resume(writer)
+    end
+
+    assert {:ok, result} = Task.await(cancel)
+    assert result["status"] == "cancelled"
+    assert is_nil(result["started_at"])
+  end
+
   test "a failed close leaves an ordinary job in front of later jobs for its agent", %{
     tmp_dir: dir
   } do
