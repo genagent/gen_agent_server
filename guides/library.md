@@ -424,7 +424,9 @@ definition. Runner redaction still applies. No separate full prompt, event
 stream, PID, reference or monitor is saved. **Protect the file** since short
 prompts fit in the preview and results can quote inputs or contain secrets.
 
-Sweeps remove terminal jobs after `job_ttl_ms` (one hour by default) and
+Sweeps remove terminal jobs once `job_ttl_ms` (one hour by default) has
+elapsed since the job's `finished_at` timestamp. A TTL of zero makes a
+terminal job eligible for the first sweep after it finishes. Sweeps also
 evict the oldest outcomes over `max_jobs` (1,000 by default). The server
 compacts the log on load and at a sweep with more than twice as many lines
 as live records. A truncated final write is recoverable. A corrupt interior
