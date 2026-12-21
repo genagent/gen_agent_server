@@ -7,6 +7,7 @@ defmodule GenAgentServer.History do
   @compile {:no_warn_undefined, [Claude, Claude.Entry, Codex]}
   @providers %{"claude" => Claude, "codex" => Codex}
   @sample_bytes 65_536
+  @codex_rollout ~r/^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(?<id>[^_]+)(?:_(?<rollout>.+))?\.jsonl$/
 
   def configure!(sources) when is_map(sources) do
     Map.new(sources, fn
@@ -112,21 +113,23 @@ defmodule GenAgentServer.History do
   end
 
   defp native_files("codex", root) do
-    # Bracket expressions quote literal glob characters through Path.expand/1
-    # on both Windows and Unix. A literal backslash needs a Unix glob escape.
-    literal_root =
-      Regex.replace(~r/[\\*?\[\]{}]/, root, fn
-        "\\" -> "\\\\"
-        char -> "[" <> char <> "]"
-      end)
+    # Keep the configured root out of wildcard matching. The native reader
+    # still interprets the rollout records after discovery.
+    patterns = [
+      {~c"sessions/*/*/*/rollout-*.jsonl", false},
+      {~c"archived_sessions/rollout-*.jsonl", true}
+    ]
 
-    with {:ok, sessions} <- Codex.list_sessions(Codex.at(literal_root), archived: :all) do
-      {:ok,
-       for(
-         %{compressed?: false} = session <- sessions,
-         do: {session.id, session.path, session.rollout_id, session.archived?}
-       )}
-    end
+    entries =
+      for {pattern, archived?} <- patterns,
+          relative <- :filelib.wildcard(pattern, String.to_charlist(root)),
+          path = Path.join(root, List.to_string(relative)),
+          %{"id" => id, "rollout" => rollout} <-
+            [Regex.named_captures(@codex_rollout, Path.basename(path))] do
+        {id, path, if(rollout == "", do: nil, else: rollout), archived?}
+      end
+
+    {:ok, Enum.uniq_by(entries, fn {id, _, rollout, archived?} -> {id, rollout, archived?} end)}
   end
 
   defp regular_file(root, path) do
@@ -188,6 +191,7 @@ defmodule GenAgentServer.History do
 
   defp record_project("claude", line) do
     case Claude.parse_line(line) do
+      {:ok, {:other, _, %{"type" => type}}} when not is_binary(type) -> nil
       {:ok, entry} -> absolute(Claude.Entry.cwd(entry))
       :error -> nil
     end

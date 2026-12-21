@@ -32,12 +32,18 @@ defmodule GenAgentServer.HistoryTest do
     allowed = Path.join(dir, "my-project")
     excluded = Path.join(dir, "my_project")
     claude = Path.join(dir, "projects")
-    codex = Path.join(dir, "codex[work]{active,archive}")
+    codex = Path.join(dir, ".codex[work]{active,archive}")
 
     write_session(
       claude,
       "same-slug/claude-allowed.jsonl",
-      [%{"type" => %{}}, %{"type" => [%{}]}, %{"type" => [0x110000]}, claude_record(allowed)],
+      [
+        %{"type" => %{}},
+        %{"type" => [%{}]},
+        %{"type" => [0x110000]},
+        %{"type" => [], "cwd" => excluded},
+        claude_record(allowed)
+      ],
       10
     )
 
@@ -124,15 +130,12 @@ defmodule GenAgentServer.HistoryTest do
 
   test "accepts final metadata at the sample boundary only when it reaches EOF", %{tmp_dir: dir} do
     root = Path.join(dir, "projects")
-    project = Path.join(dir, "project")
+    project = Path.join(dir, "prójèct")
     path = Path.join(root, "p")
     File.mkdir_p!(path)
 
-    metadata =
-      project
-      |> claude_record()
-      |> JSON.encode!()
-      |> String.pad_trailing(65_536)
+    record = JSON.encode!(claude_record(project))
+    metadata = record <> String.duplicate(" ", 65_536 - byte_size(record))
 
     File.write!(Path.join(path, "at-eof.jsonl"), metadata)
     File.write!(Path.join(path, "beyond-sample.jsonl"), [metadata, "\n"])
