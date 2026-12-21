@@ -199,8 +199,7 @@ defmodule GenAgentServer do
   Uses the reported working directory to match an explicitly allowed project.
   Options are `:provider` (`"claude"` or `"codex"`), `:project` (an absolute
   working directory), and `:limit` (1–100, default 30). Newest modification
-  time comes first. No transcript text is returned. Runner and scoped callers
-  receive `{:error, {:admin_only, "history_list"}}`.
+  time comes first. Access requires the administrator role.
 
   See [Local session history](library.html#local-session-history) for source
   configuration and the metadata used to identify archived rollouts.
@@ -210,6 +209,9 @@ defmodule GenAgentServer do
       {:admin, actor} when actor in [nil, :admin] ->
         sources = GenServer.call(manager(opts), :history_sources)
         GenAgentServer.History.list(sources, opts)
+
+      {{:scoped, _}, _} ->
+        {:error, {:scope_unsupported, "history_list"}}
 
       _ ->
         {:error, {:admin_only, "history_list"}}

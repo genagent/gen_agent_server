@@ -95,7 +95,7 @@ defmodule GenAgentServer.HistoryTest do
 
     {:ok, scope} = Server.Scope.new("project-runner", %{})
     assert {:error, {:admin_only, "history_list"}} = Server.history_list(actor: :runner)
-    assert {:error, {:admin_only, "history_list"}} = Server.history_list(scope: scope)
+    assert {:error, {:scope_unsupported, "history_list"}} = Server.history_list(scope: scope)
 
     {:ok, admin} = Snodo.Client.direct(Server.MCP.runtime())
     {:ok, runner} = Snodo.Client.direct(Server.MCP.runtime(), auth: %{role: :runner})

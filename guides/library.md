@@ -338,16 +338,14 @@ history_sources = %{
 ```
 
 Configure either provider independently. The catalog matches a working
-directory reported near the start of each transcript against the project's
-configured path. Sessions without matching metadata in the first 64 KiB
-are omitted. Results contain the provider, project, session ID, archived
+directory reported in the first 64 KiB of each transcript against the
+project's configured path. Results contain the provider, project, session ID, archived
 flag, modification time, and rollout ID when available. Codex rollouts
 of the same thread can have different rollout IDs or archived flags.
-Compressed rollouts are omitted from this catalog.
+The catalog lists plain JSONL rollouts.
 
-The catalog reports observations about files, including sessions started
-outside the server. It returns session metadata and leaves transcripts and
-live sessions untouched.
+The catalog reports file metadata for sessions started by the server or
+outside it.
 
 ## Stores
 

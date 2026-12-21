@@ -75,6 +75,7 @@ defmodule GenAgentServer.ScopeApiTest do
 
       # Not scope-aware yet: refused.
       {:backends, 1} => {unsupported.("backends"), &Server.backends(&1)},
+      {:history_list, 1} => {unsupported.("history_list"), &Server.history_list(&1)},
       {:backend_spec, 2} => {unsupported.("backend_spec"), &Server.backend_spec("fake", &1)},
       {:put_persona, 3} => {unsupported.("put_persona"), &Server.put_persona("w2", %{}, &1)},
       {:delete_persona, 2} =>
