@@ -1078,10 +1078,12 @@ defmodule GenAgentServer.JobStoreTest do
     path: path
   } do
     stalled(opts, path, 5000)
+    assert {:ok, subscription, _} = Server.subscribe_job_changes()
     stall()
     submitter = Task.async(fn -> Server.submit(@agent, "slow:200") end)
     assert_receive {:saving, writer}, 2000
     [id] = Map.keys(:sys.get_state(Server.Jobs).accepting)
+    assert {:error, {:unknown_job, ^id}} = Server.cancel(id, actor: :runner)
     jobs = Process.whereis(Server.Jobs)
     :sys.suspend(jobs)
 
@@ -1101,6 +1103,9 @@ defmodule GenAgentServer.JobStoreTest do
     assert {:ok, %{"status" => "cancelled", "started_at" => nil}} = Task.await(canceller)
     assert {:ok, %{"status" => "cancelled", "started_at" => nil}} = Server.await(id, 2000)
     assert {:ok, %{"status" => "cancelled", "started_at" => nil}} = Server.get_job(id)
+    assert_receive {:job_change, ^subscription, %{"id" => ^id, "status" => "queued"}}
+    assert_receive {:job_change, ^subscription, %{"id" => ^id, "status" => "cancelled"}}
+    refute_received {:job_change, ^subscription, %{"id" => ^id, "status" => "running"}}
     assert Process.whereis(Server.Jobs) == jobs
     assert :sys.get_state(jobs).accepting == %{}
     assert :ets.info(GenAgentServer.JobStore.Writer.claims(writer_name()), :size) == 0

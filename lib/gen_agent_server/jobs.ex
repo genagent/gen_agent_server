@@ -494,7 +494,7 @@ defmodule GenAgentServer.Jobs do
           else: {:reply, {:error, {:unknown_job, id}}, s}
 
       _ ->
-        handle_call({:cancel, id}, from, s)
+        {:reply, {:error, {:unknown_job, id}}, s}
     end
   end
 
@@ -510,10 +510,15 @@ defmodule GenAgentServer.Jobs do
       [{_, %{"status" => st} = job, _}] when st in @terminal ->
         {:reply, {:ok, job}, s}
 
-      [{_, _job, %{ref: nil}}] ->
+      [{_, job, %{ref: nil}}] ->
         # Not dispatched yet: drop it from our queue.
+        {admission, accepting} = Map.pop(s.accepting, id)
+        s = %{s | accepting: accepting, pending: List.delete(s.pending, id)}
+        # The writer's row can be readable before the queue notification.
+        s = if admission, do: record_submission(s, id, job), else: s
+
         s =
-          complete(%{s | pending: List.delete(s.pending, id)}, id, "cancelled", nil, :cancelled)
+          complete(s, id, "cancelled", nil, :cancelled)
 
         if is_map_key(s.settling, id),
           do: {:noreply, add_canceller(s, id, from)},
@@ -961,9 +966,13 @@ defmodule GenAgentServer.Jobs do
   # have put it there already) and the queue.
   defp accept(s, id, job, priv) do
     :ets.insert(s.table, {id, job, priv})
-    emit(:submitted, job, %{system_time: System.system_time()})
-    s = record_change(s, id, "queued")
+    s = record_submission(s, id, job)
     dispatch_pending(%{s | pending: s.pending ++ [id]})
+  end
+
+  defp record_submission(s, id, job) do
+    emit(:submitted, job, %{system_time: System.system_time()})
+    record_change(s, id, "queued")
   end
 
   # Terminal bookkeeping shared by dispatched and never-dispatched jobs.
