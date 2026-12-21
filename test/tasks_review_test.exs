@@ -560,6 +560,19 @@ defmodule GenAgentServer.TasksIdentityTest do
              Server.task_message(task["id"], "a", expected_question: "q?")
 
     assert Server.list_jobs() == []
+
+    # Older recovery code marked a missing job as settled while keeping the question.
+    assert :ok = Supervisor.terminate_child(Server, Server.Tasks)
+    {:ok, db} = SQLite.init(path: Path.join(dir, "tasks.db"))
+    assert {:ok, record} = SQLite.get(db, task["id"])
+    assert :ok = SQLite.commit(db, Map.put(record, "settled_job", job), [])
+    SQLite.close(db)
+    assert {:ok, _pid} = Supervisor.restart_child(Server, Server.Tasks)
+
+    assert {:error, :task_job_outcome_unknown} =
+             Server.task_message(task["id"], "a", expected_question: "q?")
+
+    assert Server.list_jobs() == []
   end
 
   # Fresh review of #242, finding 1: a job already settled is not settled
@@ -569,7 +582,8 @@ defmodule GenAgentServer.TasksIdentityTest do
       opts(
         task_store: {Server.TaskStore.SQLite, path: Path.join(dir, "tasks.db")},
         job_store: {Server.JobStore.File, path: Path.join(dir, "jobs")},
-        store: {Server.Store.File, path: Path.join(dir, "agents.json")}
+        store: {Server.Store.File, path: Path.join(dir, "agents.json")},
+        job_ttl_ms: 0
       )
 
     start_supervised!({Server, opts})
@@ -578,8 +592,12 @@ defmodule GenAgentServer.TasksIdentityTest do
     :ok = stop_supervised(Server)
     start_supervised!({Server, opts})
 
-    assert [%{"status" => "lost"}] = Server.list_jobs()
+    assert [%{"id" => lost_job, "status" => "lost"}] = Server.list_jobs()
     assert {:ok, %{"state" => "needs_input", "question" => "q?"}} = Server.task_get(task["id"])
+
+    send(Module.concat(Server, Jobs), :sweep)
+    Server.capacity()
+    assert {:error, {:unknown_job, ^lost_job}} = Server.get_job(lost_job)
 
     assert {:ok, %{"route" => "prompt"}} =
              Server.task_message(task["id"], "a", expected_question: "q?")

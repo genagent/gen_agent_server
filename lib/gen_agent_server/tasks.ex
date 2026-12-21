@@ -43,7 +43,7 @@ defmodule GenAgentServer.Tasks do
   # itself lives only in the call that submits the prompt carrying it.
   # `key_job` is that prompt's job. Neither is ever returned.
   # `key_delivered` records, when `key_job` settles, whether it started.
-  @private ~w(report_job settled_job idempotency_hash incarnation report_key_hash key_job key_delivered)
+  @private ~w(report_job settled_job confirmed_settled_job idempotency_hash incarnation report_key_hash key_job key_delivered)
   # Free text a runner does not get back, as with admin job results.
   @content ~w(last_report question options outputs idempotency_key close_note)
   @row ~w(id title state owner tags priority updated_at)
@@ -541,24 +541,33 @@ defmodule GenAgentServer.Tasks do
   # reports the write), and text the turn misses is read in a later one,
   # possibly after another question. A settle that cannot be saved refuses
   # the answer rather than checking the record it failed to update.
-  # The job is read once, before settling: a job seen finished stays
-  # finished, so the settle that follows sees its outcome.
   defp answer(s, task, text, expected) do
     with :ok <- same_question(task, expected),
-         :ok <- job_finished(s, task),
+         {:ok, finished_job} <- job_finished(s, task),
          {:ok, settled} <- settle_saved(s, task),
          :ok <- same_question(settled, expected) do
-      if is_nil(settled["job_id"]) or settled["settled_job"] == settled["job_id"],
+      if confirmed_settlement?(settled, finished_job),
         do: resume(s, settled, text),
         else: {:error, :task_job_outcome_unknown}
     end
   end
 
   defp job_finished(s, task) do
-    if running?(s, task),
-      do: {:error, {:delivery_failed, task["agent"], :not_live}},
-      else: :ok
+    case job(s, task["job_id"]) do
+      nil -> {:ok, nil}
+      %{"status" => status} = job when status in @terminal -> {:ok, job}
+      _ -> {:error, {:delivery_failed, task["agent"], :not_live}}
+    end
   end
+
+  defp confirmed_settlement?(%{"job_id" => nil}, _job), do: true
+
+  defp confirmed_settlement?(%{"job_id" => id, "confirmed_settled_job" => id}, _job), do: true
+
+  # Older records used settled_job for both observed outcomes and missing jobs.
+  # An older marker needs a retained terminal job to confirm it.
+  defp confirmed_settlement?(%{"job_id" => id, "settled_job" => id}, %{"id" => id}), do: true
+  defp confirmed_settlement?(_task, _job), do: false
 
   defp expected_question(value), do: optional(value, "expected_question", @question_bytes)
 
@@ -637,7 +646,7 @@ defmodule GenAgentServer.Tasks do
           if(task["state"] == "stopped", do: task["last_report"], else: "stopped by request")
 
       new = %{task | "state" => "stopped", "last_report" => report}
-      new = clear_question(%{new | "settled_job" => task["job_id"]})
+      new = new |> record_settlement(task["job_id"]) |> clear_question()
       new = key_delivery(new, job(s, task["job_id"]))
 
       with {:ok, new} <- save(s, task, new) do
@@ -1062,8 +1071,12 @@ defmodule GenAgentServer.Tasks do
 
   defp key_delivery(task, _job), do: task
 
+  defp record_settlement(task, id) do
+    task |> Map.put("settled_job", id) |> Map.put("confirmed_settled_job", id)
+  end
+
   defp settled_outcome(task, %{"status" => "completed"} = job, _code) do
-    new = %{task | "settled_job" => job["id"]}
+    new = record_settlement(task, job["id"])
 
     new =
       if task["report_job"] == job["id"],
@@ -1078,12 +1091,8 @@ defmodule GenAgentServer.Tasks do
   end
 
   defp settled_outcome(task, %{"status" => status} = job, code) do
-    clear_question(%{
-      task
-      | "state" => "stopped",
-        "last_report" => "job #{status}: #{code || status}",
-        "settled_job" => job["id"]
-    })
+    new = %{task | "state" => "stopped", "last_report" => "job #{status}: #{code || status}"}
+    new |> record_settlement(job["id"]) |> clear_question()
   end
 
   # A worker that repeats its prompt, or writes its key into a report, would
@@ -1137,7 +1146,7 @@ defmodule GenAgentServer.Tasks do
   defp abandon(s, task, job) do
     new =
       if job,
-        do: key_delivery(%{task | "settled_job" => job["id"]}, job),
+        do: task |> record_settlement(job["id"]) |> key_delivery(job),
         else: task
 
     new =

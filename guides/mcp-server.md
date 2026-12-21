@@ -673,8 +673,8 @@ error is `delivery_failed` with kind `not_live` (the MCP error text ends in
 has finished. A worker that asks a question and ends its turn can be
 answered as soon as its finished job is recorded. If the finished job's
 outcome cannot be saved, the answer is refused with `task_store_failed`.
-If the outcome is unavailable and the task has no record of settling that
-job, the answer is refused with `task_job_outcome_unknown`.
+If the job outcome is unavailable and the task record cannot confirm
+settlement, the answer is refused with `task_job_outcome_unknown`.
 
 Without `expected_question` (or with it `null`), `task_message` sends
 whatever the question is, by any route.
