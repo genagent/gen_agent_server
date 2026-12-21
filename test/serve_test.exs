@@ -8,6 +8,7 @@ defmodule GenAgentServer.ServeTest do
 
   @env_vars ~w(GEN_AGENT_SERVER_URL GEN_AGENT_SERVER_TOKEN GEN_AGENT_SERVER_TOKEN_FILE
                GEN_AGENT_SERVER_RUNNER_TOKEN GEN_AGENT_SERVER_RUNNER_TOKEN_FILE
+               GEN_AGENT_SERVER_PRINCIPALS_FILE
                GEN_AGENT_SERVER_STATE GEN_AGENT_SERVER_JOB_STATE GEN_AGENT_SERVER_TASK_STATE GEN_AGENT_SERVER_CONFIG GEN_AGENT_SERVER_WORKDIR
                GEN_AGENT_SERVER_SCRUB_ENV)
 
@@ -202,6 +203,7 @@ defmodule GenAgentServer.ServeTest do
   @tag :tmp_dir
   test "an invalid MCP policy prevents HTTP startup", %{tmp_dir: dir} do
     path = Path.join(dir, "invalid.json")
+    token = Path.join(dir, "token")
     File.write!(path, JSON.encode!(%{"mcp" => %{"tool" => %{"allow" => []}}}))
 
     assert_raise Mix.Error, ~r/config mcp has unknown fields.*tool/, fn ->
@@ -211,9 +213,34 @@ defmodule GenAgentServer.ServeTest do
     File.write!(path, JSON.encode!(%{"mcp" => %{"tools" => %{"allow" => ["missing"]}}}))
 
     assert_raise ArgumentError, ~r/mcp.tools.allow has unknown tool names.*missing/, fn ->
-      Serve.run(["--http", "--no-token", "--config", path])
+      Serve.run(["--http", "--token-file", token, "--config", path])
     end
 
+    refute File.exists?(token)
+    refute Process.whereis(GenAgentServer)
+  end
+
+  @tag :tmp_dir
+  test "duplicate tool-policy fields fail before a listener or credentials are created", %{
+    tmp_dir: dir
+  } do
+    path = Path.join(dir, "duplicate.json")
+    token = Path.join(dir, "token")
+
+    for {body, field} <- [
+          {~s({"mcp":{},"mcp":{"tools":{"allow":[]}}}), "mcp"},
+          {~s({"mcp":{"tools":{},"tools":{"allow":[]}}}), "mcp.tools"},
+          {~s({"mcp":{"tools":{"allow":["run"],"allow":[]}}}), "mcp.tools.allow"},
+          {~s({"mcp":{"tools":{"deny":[],"deny":["run"]}}}), "mcp.tools.deny"}
+        ] do
+      File.write!(path, body)
+
+      assert_raise Mix.Error, "config has duplicate field #{field}", fn ->
+        Serve.run(["--http", "--token-file", token, "--config", path])
+      end
+    end
+
+    refute File.exists?(token)
     refute Process.whereis(GenAgentServer)
   end
 

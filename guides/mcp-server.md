@@ -37,9 +37,9 @@ a persona, start work, and inspect, wait for or cancel it.
 With no `allow` list, selection starts from the full catalog. An empty
 `allow` list disables all tools. Use `deny` to remove names from the
 selection. If a name appears in both lists, `deny` wins. Both lists must use
-registered tool names. The server rejects unknown fields and invalid values
-at startup. An allow list excludes tools added in a later release until you
-opt in. A deny list keeps newly registered tools available.
+registered tool names. The server rejects unknown or duplicate policy fields
+and invalid values at startup. An allow list excludes tools added in a later
+release until you opt in. A deny list keeps newly registered tools available.
 
 In Elixir, pass the same map as `tools: %{"allow" => ["persona_list", "run",
 "job_get", "job_wait", "job_cancel"]}` to `GenAgentServer.MCP.serve_stdio/1`

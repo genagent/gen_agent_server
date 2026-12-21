@@ -146,7 +146,7 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
   # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
   defp serve_http(opts) do
     config = server_config(opts)
-    policy = tool_policy(config)
+    runtime = GenAgentServer.MCP.runtime_for_tools(tool_policy(config))
 
     state =
       opts[:state] || env("GEN_AGENT_SERVER_STATE") ||
@@ -203,13 +203,13 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
 
     {mod, args} =
       GenAgentServer.MCP.http_child_spec(
+        runtime,
         ip: ip,
         port: port,
         token: token,
         runner_token: runner_token,
         principals: principals,
-        allowed_origins: Keyword.get_values(opts, :allowed_origin),
-        tools: policy
+        allowed_origins: Keyword.get_values(opts, :allowed_origin)
       )
 
     start_runner(opts, state, hooks, config)
@@ -321,7 +321,38 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
   defp load_config(nil),
     do: load_config(Application.app_dir(:gen_agent_server, "priv/default_config.json"))
 
-  defp load_config(path), do: path |> File.read!() |> JSON.decode!()
+  defp load_config(path) do
+    # Keep object pairs until the policy path has been checked for duplicates.
+    decoder = [object_finish: fn pairs, acc -> {{:object, pairs}, acc} end]
+
+    case JSON.decode(File.read!(path), nil, decoder) do
+      {decoded, nil, ""} -> config_value(decoded, [])
+      {_, nil, _rest} -> Mix.raise("config #{path} has trailing data")
+      {:error, reason} -> Mix.raise("could not decode config #{path}: #{inspect(reason)}")
+    end
+  end
+
+  defp config_value({:object, pairs}, path) do
+    policy_fields =
+      case path do
+        [] -> ["mcp"]
+        ["mcp"] -> ["tools"]
+        ["tools", "mcp"] -> ["allow", "deny"]
+        _ -> []
+      end
+
+    for field <- policy_fields, Enum.count(pairs, &(elem(&1, 0) == field)) > 1 do
+      name = [field | path] |> Enum.reverse() |> Enum.join(".")
+      Mix.raise("config has duplicate field #{name}")
+    end
+
+    Map.new(pairs, fn {key, value} -> {key, config_value(value, [key | path])} end)
+  end
+
+  defp config_value(values, path) when is_list(values),
+    do: Enum.map(values, &config_value(&1, [:element | path]))
+
+  defp config_value(value, _path), do: value
 
   defp tool_policy(config) do
     case Map.get(config, "mcp", %{}) do

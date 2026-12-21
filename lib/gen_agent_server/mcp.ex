@@ -64,6 +64,11 @@ if Code.ensure_loaded?(Snodo.Server) do
     `serve_stdio/1`.
     """
     def http_child_spec(opts) do
+      http_child_spec(runtime_for_tools(Keyword.get(opts, :tools, %{})), opts)
+    end
+
+    @doc false
+    def http_child_spec(%Snodo.Server.Runtime{} = runtime, opts) do
       ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
       port = Keyword.get(opts, :port, 4790)
 
@@ -89,7 +94,7 @@ if Code.ensure_loaded?(Snodo.Server) do
 
       {Snodo.Transport.StreamableHTTP.Server,
        [
-         runtime: runtime_for_tools(Keyword.get(opts, :tools, %{})),
+         runtime: runtime,
          ip: ip,
          port: port,
          request_timeout: @request_timeout,
