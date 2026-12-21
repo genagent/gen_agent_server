@@ -724,9 +724,9 @@ job adopted on recovery becomes the one carrying the key.
   events, and not in job previews. The task's key, wherever it appears in a
   field `task_update` stores (report, question, options, output labels and
   urls) or in a job's last reply that becomes the report, is replaced with
-  `[redacted]` before it is stored; `task_update/2` removes the caller's key
-  from every field before the call, so the request does not carry it
-  either.
+  `[redacted]` before it is stored, including when the key touches other
+  text. `task_update/2` removes the caller's key from every field before
+  sending the request.
   Job results are content runners do not get; an agent that repeats its
   prompt repeats the key into its job result, which admins can read and the
   file job store keeps.
