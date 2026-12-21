@@ -55,8 +55,8 @@ defmodule GenAgentServer.JobStore.Writer do
   # The deadline side of an acceptance: a process of its own, so neither a
   # busy Jobs nor a stalled store delays the caller's refusal.
   # `claims` is the claims table by id, taken when Jobs started.
-  def start_arbiter(claims, id, from, jobs, wait) do
-    claim_ref = make_ref()
+  def start_arbiter(claims, id, from, {jobs, job_table}, wait) do
+    claim_ref = {job_table, make_ref()}
 
     arbiter =
       spawn(fn ->
@@ -67,6 +67,10 @@ defmodule GenAgentServer.JobStore.Writer do
             if claim(claims, claim_ref, :deadline) do
               GenServer.reply(from, {:error, :job_store_unavailable})
               send(jobs, {:accept_refused, id})
+
+              # A replacement scheduler may already have loaded before this
+              # deadline fired. Retire any claim it could not have seen.
+              if job_table_gone?(job_table), do: forget_claim(claims, claim_ref)
             else
               # The writer won; it is telling Jobs and the caller.
               forget_claim(claims, claim_ref)
@@ -90,6 +94,8 @@ defmodule GenAgentServer.JobStore.Writer do
   rescue
     ArgumentError -> true
   end
+
+  defp job_table_gone?(table), do: :ets.info(table, :owner) == :undefined
 
   defp record(job, priv) do
     %{
@@ -150,6 +156,10 @@ defmodule GenAgentServer.JobStore.Writer do
 
   @impl true
   def handle_call(:load, _from, s) do
+    for {{job_table, _} = claim_ref, _winner} <- :ets.tab2list(s.claims),
+        job_table_gone?(job_table),
+        do: forget_claim(s.claims, claim_ref)
+
     case s.mod.load(s.ref) do
       {:ok, rows} -> {:reply, {:ok, rows}, %{s | lines: length(rows)}}
       {:error, _} = error -> {:reply, error, s}
@@ -174,8 +184,8 @@ defmodule GenAgentServer.JobStore.Writer do
   end
 
   def handle_cast({:accept, record, a}, s) do
-    if :ets.member(s.claims, a.claim) do
-      # Refused at its deadline before we got to it: nothing to write.
+    if :ets.member(s.claims, a.claim) or job_table_gone?(a.table) do
+      # The deadline answered first or the scheduler has already exited.
       forget_claim(s.claims, a.claim)
       {:noreply, s}
     else
