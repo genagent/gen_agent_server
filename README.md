@@ -23,7 +23,7 @@ to delegate work and reviews from either client.
 Not on Hex yet: depend on this repository by git until the first Hex
 release. Add the backends you use.
 
-Current version: 0.7.1 <!-- x-release-please-version -->
+Current version: 0.8.0 <!-- x-release-please-version -->
 
 ```elixir
 # mix.exs
