@@ -530,6 +530,40 @@ defmodule GenAgentServer.TasksCrashTest do
     assert report =~ ~s(report_key "[redacted]")
   end
 
+  test "a manual stop keeps a delivered key after eviction and a refused follow-up", %{
+    tmp_dir: dir
+  } do
+    caller = self()
+
+    reject = fn
+      %{"state" => "ready_for_review"} ->
+        send(caller, :rejected_completion)
+        true
+
+      _ ->
+        false
+    end
+
+    boot(dir, {:reject_when, reject}, max_concurrent: 1, max_pending: 1, job_ttl_ms: 0)
+    %{"id" => task, "job_id" => job} = start!("first")
+    assert {:ok, %{"result" => %{"text" => text}}} = Server.await(job, 5_000)
+    assert [_, key] = Regex.run(~r/report_key "([^"]+)"/, text)
+    assert_receive :rejected_completion, 1_000
+    send(Server.Jobs, :sweep)
+    Server.capacity()
+    assert {:error, {:unknown_job, ^job}} = Server.get_job(job)
+    assert {:ok, %{"state" => "stopped"}} = Server.task_stop(task)
+
+    Process.register(self(), Server.FakeBackend.TurnObserver)
+    assert {:ok, _} = Server.start_agent("occupier", persona: "worker")
+    assert {:ok, _} = Server.submit("occupier", "block:occupy")
+    assert_receive {:backend_turn_started, "occupy", _}, 1_000
+    assert {:ok, _} = Server.submit("occupier", "queued")
+
+    assert {:error, {:queue_full, 1}} = Server.task_message(task, "try again")
+    assert {:ok, _} = Server.task_update(task, report_key: key, report: "still bound")
+  end
+
   # Finding 2: the binding outlives a restart when the agents are saved.
   test "a task keeps its agent across a restart", %{tmp_dir: dir} do
     opts =

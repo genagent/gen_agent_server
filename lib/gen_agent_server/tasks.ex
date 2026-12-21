@@ -686,7 +686,7 @@ defmodule GenAgentServer.Tasks do
 
       new = %{task | "state" => "stopped", "last_report" => report}
       new = clear_question(%{new | "settled_job" => task["job_id"]})
-      new = key_delivery(new, job(s, task["job_id"]))
+      new = key_delivery(new, key_delivery_job(s, task["job_id"]))
 
       with {:ok, new} <- save(s, task, new) do
         if running?(s, task), do: cancel(s, task["job_id"])
@@ -1083,23 +1083,38 @@ defmodule GenAgentServer.Tasks do
 
   defp settle(s, task, outcome), do: apply_outcome(s, task, outcome)
 
-  # A notification still queued holds the outcome of a job evicted meanwhile.
   defp finished(s, id) do
+    pending_outcome(s, id) || finished_job(s, id)
+  end
+
+  defp pending_outcome(s, id) do
     case :ets.lookup(s.pending_outcomes, id) do
       [{^id, _task_id, job, code}] -> {job, code}
-      [] -> finished_job(s, id)
+      [] -> nil
     end
   end
 
+  defp key_delivery_job(s, id) do
+    case pending_outcome(s, id) do
+      {job, _code} -> job
+      nil -> job(s, id)
+    end
+  end
+
+  # Jobs sends the notification before eviction. Check the mailbox after
+  # reading Jobs so a sweep between the two checks cannot hide the result.
   defp finished_job(s, id) do
+    case GenAgentServer.job_record(id, server: s.server) do
+      {%{"status" => status}, _code} = outcome when status in @terminal -> outcome
+      _ -> queued_outcome(id)
+    end
+  end
+
+  defp queued_outcome(id) do
     receive do
       {:task_job_finished, _task_id, %{"id" => ^id} = job, code} -> {job, code}
     after
-      0 ->
-        case GenAgentServer.job_record(id, server: s.server) do
-          {%{"status" => status}, _code} = outcome when status in @terminal -> outcome
-          _ -> nil
-        end
+      0 -> nil
     end
   end
 
