@@ -19,7 +19,7 @@ defmodule GenAgentServer.Tasks do
   use GenServer
   require Logger
 
-  alias GenAgentServer.JobView
+  alias GenAgentServer.{JobView, Manager}
 
   @closed ~w(done dropped)
   @states ~w(not_started working needs_input ready_for_review stopped) ++ @closed
@@ -853,26 +853,33 @@ defmodule GenAgentServer.Tasks do
   # the agent it is bound to), made in the caller's process before it calls
   # this one: a stalled Manager then holds up that caller, not every task
   # call queued behind it here. `server` is the instance name.
+  def update_lookups(:admin, [], _server), do: {:ok, {:all, nil, nil}}
+
   def update_lookups(role, sessions, server) do
     s = %{server: server}
 
-    with {:ok, reach} <- reach(s, role),
-         {:ok, bound} <- bound_launch(s, sessions, reach),
-         do: {:ok, reach, bound}
+    with table when is_reference(table) <-
+           Manager.incarnation_table(Module.concat(server, "Manager")),
+         {:ok, reach} <- reach(s, role),
+         {:ok, bound} <- bound_launch(s, sessions, reach) do
+      {:ok, {reach, bound, table}}
+    else
+      :undefined -> {:error, :server_unavailable}
+      {:error, _} = error -> error
+    end
   end
 
   # For an update. The caller's reach is read before the task (by
   # update_lookups/3), so a stalled manager reads the same for a task that
   # exists outside it as for one that does not; and a task the caller may not
   # update is not settled.
-  defp fetch_own(s, id, role, sessions, key, lookups) do
-    with true <- is_binary(id),
-         :ok <- key_shape(key),
-         {:ok, reach, bound} <- lookups,
+  defp fetch_own(s, id, role, sessions, key, {reach, bound, table}) do
+    with :ok <- key_shape(key),
          {:ok, %{} = task} <- s.mod.get(s.ref, id),
          true <- reach == :all or same_launch?(task, reach[task["agent"]]),
          true <- key_holder?(task, role, key),
-         :ok <- own_task(task, sessions, bound) do
+         :ok <- own_task(task, sessions, bound),
+         :ok <- current_launch(task, table) do
       {:ok, settle(s, task), reach}
     else
       {:error, :server_unavailable} = error -> error
@@ -880,6 +887,17 @@ defmodule GenAgentServer.Tasks do
       {:error, {:invalid_task, _}} = error -> error
       {:error, reason} -> {:error, {:task_store_failed, reason}}
       _ -> {:error, {:unknown_task, id}}
+    end
+  end
+
+  # The caller's label and scope decision stays fixed, but a retired agent
+  # incarnation must never be used by a queued update. The table belongs to
+  # the Manager that provided the lookups and disappears when it exits.
+  defp current_launch(_task, nil), do: :ok
+
+  defp current_launch(task, table) do
+    with {:ok, current} <- Manager.current_incarnation(table, task["agent"]) do
+      if same_launch?(task, current), do: :ok, else: {:error, {:unknown_task, task["id"]}}
     end
   end
 

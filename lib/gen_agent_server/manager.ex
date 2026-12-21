@@ -17,6 +17,16 @@ defmodule GenAgentServer.Manager do
   def start_link(opts),
     do: GenServer.start_link(__MODULE__, opts, name: Keyword.fetch!(opts, :name))
 
+  def incarnation_table(name), do: :ets.whereis(incarnation_table_name(name))
+
+  def current_incarnation(table, name) do
+    {:ok, :ets.lookup_element(table, name, 2, nil)}
+  rescue
+    ArgumentError -> {:error, :server_unavailable}
+  end
+
+  defp incarnation_table_name(name), do: Module.concat(name, Incarnations)
+
   @impl true
   def init(opts) do
     {store_mod, store_opts} = Keyword.get(opts, :store, {GenAgentServer.Store.Memory, []})
@@ -63,6 +73,12 @@ defmodule GenAgentServer.Manager do
       # A fresh id per agent definition: kept across crash restarts and
       # updates, new when a name is stopped and created again.
       incarnations: Map.take(saved["agent_incarnations"] || %{}, Map.keys(definitions)),
+      incarnation_table:
+        :ets.new(incarnation_table_name(Keyword.fetch!(opts, :name)), [
+          :named_table,
+          :protected,
+          read_concurrency: true
+        ]),
       # Also kept for tasks, which are bound to the agent they created.
       retain_incarnations:
         match?({mod, _} when mod != GenAgentServer.JobStore.Memory, opts[:job_store]) or
@@ -133,6 +149,7 @@ defmodule GenAgentServer.Manager do
       end)
 
     save(s)
+    :ets.insert(s.incarnation_table, Map.to_list(s.incarnations))
     {:noreply, s}
   end
 
@@ -416,7 +433,9 @@ defmodule GenAgentServer.Manager do
         deleted_seeds: deleted_seeds
     }
 
-    {:reply, save(s, :ok), s}
+    reply = save(s, :ok)
+    publish_incarnation(s, n)
+    {:reply, reply, s}
   end
 
   def handle_call({:agent_stop, n}, _f, s) do
@@ -1036,11 +1055,23 @@ defmodule GenAgentServer.Manager do
     }
   end
 
-  defp notify(%{listener: nil} = s, _n), do: s
+  defp notify(s, n) do
+    publish_incarnation(s, n)
+    notify_jobs(s, n)
+  end
+
+  defp publish_incarnation(s, n) do
+    case Map.fetch(s.incarnations, n) do
+      {:ok, incarnation} -> :ets.insert(s.incarnation_table, {n, incarnation})
+      :error -> :ets.delete(s.incarnation_table, n)
+    end
+  end
+
+  defp notify_jobs(%{listener: nil} = s, _n), do: s
 
   # A pushed target with pid nil means the agent is not running and no
   # restart is under way (stopped, crashed past its limit, failed to launch).
-  defp notify(s, n) do
+  defp notify_jobs(s, n) do
     s = %{s | seq: s.seq + 1}
 
     msg =

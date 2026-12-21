@@ -681,6 +681,11 @@ defmodule GenAgentServer.TasksCase do
                 :timer.tc(fn -> Server.task_update(task["id"], report: "now") end, :millisecond)
 
               assert elapsed < 1_000
+
+              {elapsed, {:error, {:unknown_task, 17}}} =
+                :timer.tc(fn -> Server.task_update(17, scope: scope) end, :millisecond)
+
+              assert elapsed < 1_000
               assert {:ok, %{"last_report" => "now"}} = Server.task_get(task["id"])
               assert Enum.all?(stuck, &is_nil(Task.yield(&1, 0)))
               stuck
@@ -690,6 +695,73 @@ defmodule GenAgentServer.TasksCase do
 
           # Once the Manager answers, the stalled updates go through.
           for t <- stuck, do: assert({:ok, _} = Task.await(t))
+        end
+
+        test "a queued bound update refuses an agent incarnation retired before handling" do
+          task = finish!(start!("x", runner_access: true))
+          name = task["agent"]
+          tasks = Process.whereis(Server.Tasks)
+          report_key = key(task)
+          :ok = :sys.suspend(tasks)
+
+          caller =
+            try do
+              caller =
+                Task.async(fn ->
+                  Server.task_update(task["id"],
+                    actor: :runner,
+                    report_key: report_key,
+                    report: "late"
+                  )
+                end)
+
+              wait_queued(tasks, 1)
+              assert :ok = Server.stop_agent(name)
+              assert {:ok, _} = Server.start_agent(name, persona: "worker", runner_access: true)
+              caller
+            after
+              :sys.resume(tasks)
+            end
+
+          id = task["id"]
+          assert {:error, {:unknown_task, ^id}} = Task.await(caller)
+          assert get!(id)["last_report"] == task["last_report"]
+        end
+
+        if @store == :sqlite do
+          test "a bound update can outlive a Tasks restart while it waits on Manager" do
+            task = finish!(start!("x"))
+            manager = Process.whereis(Server.Manager)
+
+            for restart? <- [true, false] do
+              :ok = :sys.suspend(manager)
+
+              caller =
+                try do
+                  caller =
+                    Task.async(fn ->
+                      Server.task_update(task["id"], session_agent: task["agent"], report: "new")
+                    end)
+
+                  wait_queued(manager, 1)
+                  assert :ok = Supervisor.terminate_child(Server, Server.Tasks)
+
+                  if restart?,
+                    do: assert({:ok, _} = Supervisor.restart_child(Server, Server.Tasks))
+
+                  caller
+                after
+                  :sys.resume(manager)
+                end
+
+              if restart? do
+                assert {:ok, %{"last_report" => "new"}} = Task.await(caller)
+              else
+                assert {:error, :server_unavailable} = Task.await(caller)
+                assert {:ok, _} = Supervisor.restart_child(Server, Server.Tasks)
+              end
+            end
+          end
         end
 
         test "a caller bound to its session agent does not learn its task's parent" do

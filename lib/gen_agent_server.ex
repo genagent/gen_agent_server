@@ -1461,14 +1461,21 @@ defmodule GenAgentServer do
 
         # The Manager lookups run here, in the caller's process, as the
         # message is built: a stalled Manager holds up this caller only.
-        message =
-          &{:update, &1["task_id"], Map.delete(&1, "task_id"), role, sessions,
-           GenAgentServer.Tasks.update_lookups(role, sessions, server)}
+        message = &task_update_message(&1, role, sessions, server)
 
         # The scope is in the message's role; task_call refuses one in opts.
         task_call(Map.put(input, :task_id, task_id), message, Keyword.delete(opts, :scope))
     end
   end
+
+  defp task_update_message(%{"task_id" => id} = attrs, role, sessions, server)
+       when is_binary(id) do
+    with {:ok, lookups} <- GenAgentServer.Tasks.update_lookups(role, sessions, server),
+         do: {:update, id, Map.delete(attrs, "task_id"), role, sessions, lookups}
+  end
+
+  defp task_update_message(attrs, _role, _sessions, _server),
+    do: {:error, {:unknown_task, attrs["task_id"]}}
 
   @doc """
   Experimental. While the task's job is unfinished, send `text` with
@@ -1559,6 +1566,8 @@ defmodule GenAgentServer do
 
   # By name, since building the message can take a while (an update's Manager
   # lookups) and the process may restart meanwhile.
+  defp call_tasks(_name, {:error, _} = error), do: error
+
   defp call_tasks(name, message) do
     GenServer.call(name, message, 60_000)
   catch
