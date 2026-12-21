@@ -111,6 +111,7 @@ defmodule GenAgentServer.Manager do
         match?({mod, _} when mod != GenAgentServer.JobStore.Memory, opts[:job_store]) or
           opts[:task_store] != nil or Map.has_key?(saved, "agent_incarnations"),
       retirement_save_pending: false,
+      session_writes: %{},
       # Bumped by every successful agent_update, which replaces the running
       # agent. Queued runner jobs are bound to the revision they were admitted
       # under.
@@ -367,7 +368,7 @@ defmodule GenAgentServer.Manager do
     # back must not decide if a confirmed clear reaches the disk.
     before = session_of(s, n)
     s = drain_sessions(s, n)
-    session_saved? = persist_session_change(s, n, before)
+    {s, session_saved?} = persist_session_change(s, n, before)
 
     with {:ok, spec} <- fetch_spec(s, n),
          :ok <- object(changes["options"] || %{}),
@@ -387,7 +388,7 @@ defmodule GenAgentServer.Manager do
           stopped = halt(n, s)
 
           halted = final_drain(stopped, n, old_launch)
-          persist_session_change(halted, n, session_of(stopped, n))
+          {halted, _saved?} = persist_session_change(halted, n, session_of(stopped, n))
 
           # The drains may have advanced or cleared the stored session: build
           # the replacement's resume target from what is stored now.
@@ -456,7 +457,7 @@ defmodule GenAgentServer.Manager do
   def handle_call({:agent_get, n}, f, s), do: handle_call({:agent_get, n, :admin}, f, s)
 
   # A runner cannot tell an agent it may not reach from one that does not exist.
-  def handle_call({:agent_get, n, :runner}, _f, s) do
+  def handle_call({:agent_get, n, :runner}, from, s) do
     cond do
       is_map_key(s.quarantined, n) and runner_access?(s.quarantined[n].definition) ->
         {:reply, {:ok, invalid_summary(n, s.quarantined[n], :runner)}, s}
@@ -464,14 +465,20 @@ defmodule GenAgentServer.Manager do
       match?({:ok, spec} when is_map(spec), fetch_spec(s, n)) and
           runner_access?(elem(fetch_spec(s, n), 1)) ->
         {:ok, spec} = fetch_spec(s, n)
-        {:reply, {:ok, describe(s, n, spec, :runner)}, s}
+
+        reply_after_writes(
+          s,
+          from,
+          {:ok, describe(s, n, spec, :runner)},
+          is_map_key(s.session_writes, n)
+        )
 
       true ->
         {:reply, {:error, {:unknown_agent, n}}, s}
     end
   end
 
-  def handle_call({:agent_get, n, {:scoped, scope}}, _f, s) do
+  def handle_call({:agent_get, n, {:scoped, scope}}, from, s) do
     cond do
       is_map_key(s.quarantined, n) and is_map(s.quarantined[n].definition) and
           Scope.reaches?(scope, n, s.quarantined[n].definition) ->
@@ -479,7 +486,13 @@ defmodule GenAgentServer.Manager do
 
       match?({:ok, _}, fetch_spec(s, n)) and Scope.reaches?(scope, n, elem(fetch_spec(s, n), 1)) ->
         {:ok, spec} = fetch_spec(s, n)
-        {:reply, {:ok, describe(s, n, spec, :runner)}, s}
+
+        reply_after_writes(
+          s,
+          from,
+          {:ok, describe(s, n, spec, :runner)},
+          is_map_key(s.session_writes, n)
+        )
 
       true ->
         {:reply, {:error, {:unknown_agent, n}}, s}
@@ -489,17 +502,25 @@ defmodule GenAgentServer.Manager do
   def handle_call({:agent_get, n, role}, _f, s) when is_map_key(s.quarantined, n),
     do: {:reply, {:ok, invalid_summary(n, s.quarantined[n], role)}, s}
 
-  def handle_call({:agent_get, n, role}, _f, s) do
+  def handle_call({:agent_get, n, role}, from, s) do
     case fetch_spec(s, n) do
-      {:ok, spec} -> {:reply, {:ok, describe(s, n, spec, role)}, s}
-      e -> {:reply, e, s}
+      {:ok, spec} ->
+        reply_after_writes(
+          s,
+          from,
+          {:ok, describe(s, n, spec, role)},
+          is_map_key(s.session_writes, n)
+        )
+
+      e ->
+        {:reply, e, s}
     end
   end
 
   def handle_call(:agent_list, f, s), do: handle_call({:agent_list, :admin, %{}}, f, s)
   def handle_call({:agent_list, role}, f, s), do: handle_call({:agent_list, role, %{}}, f, s)
 
-  def handle_call({:agent_list, role, filter}, _f, s) do
+  def handle_call({:agent_list, role, filter}, from, s) do
     reach? = fn n, spec ->
       case role do
         :runner -> runner_access?(spec)
@@ -519,7 +540,9 @@ defmodule GenAgentServer.Manager do
           visible?.(n, entry.definition),
           do: invalid_summary(n, entry, base_role(role))
 
-    {:reply, Enum.sort_by(active ++ invalid, & &1["name"]), s}
+    reply = Enum.sort_by(active ++ invalid, & &1["name"])
+    pending? = Enum.any?(active, &is_map_key(s.session_writes, &1["name"]))
+    reply_after_writes(s, from, reply, pending?)
   end
 
   def handle_call({:whereis, n}, _f, s), do: {:reply, Map.get(s.pids, n), s}
@@ -713,6 +736,15 @@ defmodule GenAgentServer.Manager do
     if result == :ok, do: {:noreply, s}, else: {:noreply, queue_retirement_save(s)}
   end
 
+  def handle_info({:agent_store_saved, {:session, n, tag}, _result}, s) do
+    s =
+      if s.session_writes[n] == tag,
+        do: %{s | session_writes: Map.delete(s.session_writes, n)},
+        else: s
+
+    {:noreply, s}
+  end
+
   def handle_info({:agent_store_saved, {from, reply, kind}, result}, s) do
     if from, do: GenServer.reply(from, persistence_reply(result, reply))
 
@@ -814,8 +846,7 @@ defmodule GenAgentServer.Manager do
          {:ok, %{"session_backend" => ^backend, "session_id" => old} = spec} when old != sid <-
            fetch_spec(s, n) do
       s = store_spec(s, n, %{spec | "session_id" => sid})
-      if save?, do: save(s)
-      s
+      if save?, do: save_session(s, n), else: s
     else
       _ -> s
     end
@@ -830,8 +861,7 @@ defmodule GenAgentServer.Manager do
 
   defp persist_session_change(s, n, before) do
     changed? = session_of(s, n) != before and Map.has_key?(s.agents, n)
-    if changed?, do: save(s)
-    changed?
+    if changed?, do: {save_session(s, n), true}, else: {s, false}
   end
 
   defp apply_session_missing(s, n, backend, launch, sid, save?) do
@@ -840,8 +870,7 @@ defmodule GenAgentServer.Manager do
          when is_binary(stored) <- fetch_spec(s, n),
          true <- is_binary(sid) and sid != "" and sid == stored do
       s = store_spec(s, n, %{spec | "session_id" => nil})
-      if save?, do: save(s)
-      s
+      if save?, do: save_session(s, n), else: s
     else
       _ -> s
     end
@@ -934,8 +963,7 @@ defmodule GenAgentServer.Manager do
       case launch(n, spec, s) do
         {:ok, s, spec} ->
           s = store_spec(s, n, spec)
-          save(s)
-          {:noreply, s}
+          {:noreply, save_session(s, n)}
 
         {:error, _} ->
           {:noreply, %{s | crashed: MapSet.put(s.crashed, n)}}
@@ -1146,8 +1174,7 @@ defmodule GenAgentServer.Manager do
     case launch(n, spec, s) do
       {:ok, s, spec} ->
         s = store_spec(s, n, spec)
-        if Map.has_key?(s.agents, n), do: save(s)
-        s
+        save_session(s, n)
 
       {:error, _} ->
         %{s | crashed: MapSet.put(s.crashed, n)}
@@ -1703,6 +1730,16 @@ defmodule GenAgentServer.Manager do
 
   defp save(%{store_writer: nil}), do: :ok
   defp save(s), do: Writer.save(s.store_writer, snapshot(s))
+
+  defp save_session(s, n) do
+    if s.store_writer && is_map_key(s.agents, n) do
+      tag = make_ref()
+      Writer.save(s.store_writer, snapshot(s), {self(), {:session, n, tag}})
+      put_in(s.session_writes[n], tag)
+    else
+      s
+    end
+  end
 
   defp snapshot(s) do
     agents =
