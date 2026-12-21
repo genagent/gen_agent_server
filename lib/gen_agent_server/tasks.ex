@@ -227,7 +227,8 @@ defmodule GenAgentServer.Tasks do
   def handle_info({:recover_task_close, id, token} = message, s) do
     case s.mod.get(s.ref, id) do
       {:ok, %{"state" => state} = task} when state in @closed ->
-        {:noreply, start_close_worker(s, task, token, :running_only, nil)}
+        {_worker, s} = start_close_worker(s, task, token, :running_only)
+        {:noreply, s}
 
       {:ok, _} ->
         finish_task_close(s, id, token)
@@ -306,9 +307,9 @@ defmodule GenAgentServer.Tasks do
 
   def handle_call({:stop, id, reason}, _from, s), do: {:reply, stop(s, id, reason), s}
 
-  def handle_call({:close, id, outcome, note}, from, s) do
-    case close(s, id, outcome, note, from) do
-      {:pending, s} -> {:noreply, s}
+  def handle_call({:close, id, outcome, note}, _from, s) do
+    case close(s, id, outcome, note) do
+      {:closing, worker, reply, s} -> {:reply, {:closing, worker, reply}, s}
       error -> {:reply, error, s}
     end
   end
@@ -868,16 +869,16 @@ defmodule GenAgentServer.Tasks do
     |> key_delivery(job(s, task["job_id"]))
   end
 
-  defp close(s, id, outcome, note, from) do
+  defp close(s, id, outcome, note) do
     with {:ok, outcome} <- one_of(outcome, "outcome", @closed),
          {:ok, note} <- optional(note, "note", @question_bytes),
          {:ok, task} <- fetch_record(s, id, :admin),
          :ok <- open(task) do
-      close_while_held(s, task, &closed_task(&1, outcome, note), from)
+      close_while_held(s, task, &closed_task(&1, outcome, note))
     end
   end
 
-  defp close_while_held(s, task, change, from) do
+  defp close_while_held(s, task, change) do
     id = task["id"]
     jobs = Module.concat(s.server, Jobs)
     token = make_ref()
@@ -889,8 +890,8 @@ defmodule GenAgentServer.Tasks do
     with :ok <- call(hold),
          {:ok, task, new, stop_hold} <- write_terminal(s, task, change) do
       finish_task_hold(s, stop_hold, true)
-      reply = {from, {:ok, public(s, new, :admin)}}
-      {:pending, start_close_worker(s, task, token, stop_hold, reply)}
+      {worker, s} = start_close_worker(s, task, token, stop_hold)
+      {:closing, worker, {:ok, public(s, new, :admin)}, s}
     else
       {:error, _} = error ->
         finish_task_close(s, id, token)
@@ -911,9 +912,9 @@ defmodule GenAgentServer.Tasks do
     end
   end
 
-  # Cancellation and Manager retirement may block. Tasks owns both the gate
-  # and the caller's reply so a worker exit cannot abandon a committed close.
-  defp start_close_worker(s, task, token, stop_hold, reply) do
+  # The caller waits for the worker without depending on the Tasks mailbox.
+  # Tasks keeps monitoring it so a failed attempt cannot strand the gate.
+  defp start_close_worker(s, task, token, stop_hold) do
     id = task["id"]
     owner = self()
     server = %{server: s.server}
@@ -922,24 +923,19 @@ defmodule GenAgentServer.Tasks do
       :erlang.spawn_opt(
         fn ->
           cancel_closed_job(server, task["job_id"], stop_hold)
-          send(owner, {:task_close_finished, id, self(), stop_agent(server, task)})
+          result = stop_agent(server, task)
+          if result != {:error, :server_unavailable}, do: finish_task_close(server, id, token)
+          send(owner, {:task_close_finished, id, self(), result})
         end,
         [{:monitor, [{:tag, {:task_close_worker, id}}]}]
       )
 
-    put_in(s.close_workers[id], %{pid: pid, monitor: monitor, token: token, reply: reply})
+    {pid, put_in(s.close_workers[id], %{pid: pid, monitor: monitor, token: token})}
   end
 
   defp finish_close_worker(s, id, worker, result) do
     if result in [:worker_exit, {:error, :server_unavailable}] do
       Process.send_after(self(), {:recover_task_close, id, worker.token}, @retry_outcome_delay_ms)
-    else
-      finish_task_close(s, id, worker.token)
-    end
-
-    case worker.reply do
-      {from, reply} -> GenServer.reply(from, reply)
-      nil -> :ok
     end
 
     %{s | close_workers: Map.delete(s.close_workers, id)}

@@ -92,6 +92,7 @@ defmodule GenAgentServer do
 
   @default __MODULE__
   @call 15_000
+  @task_call 60_000
 
   def child_spec(opts) do
     %{
@@ -1705,9 +1706,26 @@ defmodule GenAgentServer do
   agent. A closed task accepts no further changes. Option `:note`.
   """
   def task_close(task_id, outcome, opts \\ []) do
-    with :ok <- unsupported(opts, "task_close") do
-      input = %{task_id: task_id, outcome: outcome, note: opts[:note]}
-      task_call(input, &{:close, &1["task_id"], &1["outcome"], &1["note"]}, opts)
+    deadline = System.monotonic_time(:millisecond) + @task_call
+
+    with :ok <- unsupported(opts, "task_close"),
+         input = %{task_id: task_id, outcome: outcome, note: opts[:note]},
+         {:closing, worker, result} <-
+           task_call(input, &{:close, &1["task_id"], &1["outcome"], &1["note"]}, opts) do
+      await_task_close(task_id, worker, result, deadline)
+    end
+  end
+
+  defp await_task_close(task_id, worker, result, deadline) do
+    monitor = Process.monitor(worker)
+    remaining = max(0, deadline - System.monotonic_time(:millisecond))
+
+    receive do
+      {:DOWN, ^monitor, :process, ^worker, _reason} -> result
+    after
+      remaining ->
+        Process.demonitor(monitor, [:flush])
+        exit({:timeout, {__MODULE__, :task_close, [task_id]}})
     end
   end
 
@@ -1751,7 +1769,7 @@ defmodule GenAgentServer do
   defp call_tasks(_name, {:error, _} = error), do: error
 
   defp call_tasks(name, message) do
-    GenServer.call(name, message, 60_000)
+    GenServer.call(name, message, @task_call)
   catch
     :exit, {:noproc, _} -> {:error, :server_unavailable}
   end

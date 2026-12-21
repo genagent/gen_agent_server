@@ -867,6 +867,37 @@ defmodule GenAgentServer.TasksCrashTest do
     )
   end
 
+  test "a close can return after retirement while Tasks is stalled", %{tmp_dir: dir} do
+    boot(dir, nil)
+    task = finish!(start!("first"))
+    agent = task["agent"]
+    manager = Process.whereis(Server.Manager)
+    :ok = :sys.suspend(manager)
+    close = Task.async(fn -> Server.task_close(task["id"], "done") end)
+
+    tasks =
+      try do
+        wait_for(fn ->
+          {:messages, messages} = Process.info(manager, :messages)
+          Enum.any?(messages, &match?({:"$gen_call", _, {:agent_stop, ^agent, _}}, &1))
+        end)
+
+        tasks = Process.whereis(Server.Tasks)
+        :ok = :sys.suspend(tasks)
+        tasks
+      after
+        :ok = :sys.resume(manager)
+      end
+
+    try do
+      assert {:ok, %{"state" => "done"}} = Task.await(close, 1_000)
+      assert {:error, {:unknown_agent, ^agent}} = Server.get_agent(agent)
+      wait_for(fn -> not Map.has_key?(:sys.get_state(Server.Jobs).closing_agents, task["id"]) end)
+    after
+      :ok = :sys.resume(tasks)
+    end
+  end
+
   test "a new close leaves recovery free to interrupt other jobs while Manager is stalled", %{
     tmp_dir: dir
   } do
@@ -931,7 +962,14 @@ defmodule GenAgentServer.TasksCrashTest do
         :atomics.put(restarting, 1, 1)
         Process.exit(tasks_pid, :kill)
         assert_receive {:recovering, recovered}, 1_000
-        close = :gen_server.send_request(recovered, {:close, fresh["id"], "done", nil})
+        fresh_id = fresh["id"]
+        close = Task.async(fn -> Server.task_close(fresh_id, "done") end)
+
+        wait_for(fn ->
+          {:messages, messages} = Process.info(recovered, :messages)
+          Enum.any?(messages, &match?({:"$gen_call", _, {:close, ^fresh_id, "done", nil}}, &1))
+        end)
+
         send(recovered, :continue_recovery)
 
         for %{"job_id" => job} <- tasks do
@@ -954,13 +992,13 @@ defmodule GenAgentServer.TasksCrashTest do
           assert {:ok, %{"status" => "queued", "started_at" => nil}} = Server.get_job(job)
         end
 
-        assert :timeout = :gen_server.wait_response(close, 0)
+        assert Task.yield(close, 0) == nil
         close
       after
         :ok = :sys.resume(manager)
       end
 
-    assert {:reply, {:ok, %{"state" => "done"}}} = :gen_server.wait_response(close, 1_000)
+    assert {:ok, %{"state" => "done"}} = Task.await(close, 1_000)
 
     for %{"agent" => agent} <- tasks do
       wait_for(fn -> Server.get_agent(agent) == {:error, {:unknown_agent, agent}} end)
