@@ -830,7 +830,7 @@ defmodule GenAgentServer do
            GenServer.call(
              jobs(opts),
              {:await_many, ids, mode, started + timeout},
-             timeout + @call
+             max(0, started + timeout - System.monotonic_time(:millisecond)) + @call
            ),
          :ok <- wait_jobs_visible(ids, opts) do
       {:ok, Enum.map(jobs, &GenAgentServer.JobView.apply(&1, view))}
@@ -852,12 +852,28 @@ defmodule GenAgentServer do
   defp wait_condition(_mode, _timeout), do: {:error, :invalid_wait_timeout}
 
   defp wait_jobs_visible(ids, opts) do
-    Enum.reduce_while(ids, :ok, fn id, :ok ->
-      case scope_visible(id, opts) do
-        :ok -> {:cont, :ok}
-        error -> {:halt, error}
+    case ids -- visible_job_ids(ids, opts) do
+      [] -> :ok
+      [hidden | _] -> {:error, {:unknown_job, hidden}}
+    end
+  end
+
+  @doc false
+  def visible_job_ids(ids, name) when is_atom(name), do: ids
+
+  def visible_job_ids(ids, opts) do
+    scope!(opts)
+    jobs = Enum.map(ids, &%{"id" => &1})
+
+    visible =
+      case {ids, opts[:scope], opts[:actor]} do
+        {[], _, _} -> []
+        {_, %Scope{} = scope, _} -> scoped_jobs(jobs, scope, opts)
+        {_, nil, :runner} -> reject_hidden(jobs, Keyword.delete(opts, :runner_reach))
+        _ -> jobs
       end
-    end)
+
+    Enum.map(visible, & &1["id"])
   end
 
   @doc """

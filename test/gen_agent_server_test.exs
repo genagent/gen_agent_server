@@ -118,11 +118,17 @@ defmodule GenAgentServerTest do
       await_waiter_count(first, 0)
       await_waiter_count(second, 0)
 
-      assert {:ok, [%{"status" => "running"}, %{"status" => "running"}]} =
-               GenAgentServer.await_many([first, second], :any, 10)
+      timed = Task.async(fn -> GenAgentServer.await_many([first, second], :any, 5_000) end)
+      await_waiter_count(first, 1)
+      await_waiter_count(second, 1)
+      [{ref, waiter}] = Map.to_list(:sys.get_state(GenAgentServer.Jobs).waiter_jobs)
+      assert is_integer(Process.read_timer(waiter.timer))
+      send(GenAgentServer.Jobs, {:await_timeout, ref})
+      assert {:ok, [%{"status" => "running"}, %{"status" => "running"}]} = Task.await(timed)
 
       refute waiter_pending?(first)
       refute waiter_pending?(second)
+      assert :sys.get_state(GenAgentServer.Jobs).waiter_jobs == %{}
     end
 
     test "expiry tears down a wait that already observed a terminal job" do
@@ -134,6 +140,7 @@ defmodule GenAgentServerTest do
 
       send(GenAgentServer.Jobs, :sweep)
       assert {:error, {:unknown_job, ^first}} = Task.await(wait)
+      assert {:error, {:unknown_job, ^first}} = GenAgentServer.get_job(first)
       refute waiter_pending?(first)
       refute waiter_pending?(second)
       assert {:ok, %{"status" => "running"}} = GenAgentServer.get_job(second)

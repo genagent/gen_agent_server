@@ -81,8 +81,12 @@ defmodule GenAgentServer.MCPTest do
                auth: %{role: :runner, subject: "r"}
              )
 
-    assert {false, %{"jobs" => [job]}} =
+    assert {false, %{"jobs" => [job]} = payload} =
              call(runner, "job_wait_many", %{"job_ids" => [shared, shared], "mode" => "all"})
+
+    uri = "gen-agent-server://schemas/job_wait_many/v1"
+    assert {:ok, %{"contents" => [%{"text" => schema}]}} = Snodo.Client.read_resource(runner, uri)
+    assert :ok = Snodo.Schema.Validator.Basic.validate(payload, JSON.decode!(schema))
 
     assert %{"id" => ^shared, "status" => "completed"} = job
     refute Map.has_key?(job, "result")

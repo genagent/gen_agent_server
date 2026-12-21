@@ -87,8 +87,13 @@ defmodule GenAgentServer.RunnerView do
   def await_many(ids, mode, timeout \\ 300_000, opts \\ []) do
     with {:ok, opts, view} <- read_opts(opts),
          {:ok, jobs} <- GenAgentServer.await_many(ids, mode, timeout, facade_opts(opts)) do
-      opts = with_reach(opts)
-      {:ok, Enum.map(jobs, &project(&1, opts, view))}
+      ids = for job <- jobs, key <- ~w(parent_job root_job), id = job[key], is_binary(id), do: id
+      visible = ids |> Enum.uniq() |> GenAgentServer.visible_job_ids(opts) |> MapSet.new()
+
+      {:ok,
+       Enum.map(jobs, fn job ->
+         job |> job_details(opts, visible) |> GenAgentServer.JobView.apply(view)
+       end)}
     end
   end
 
@@ -119,8 +124,10 @@ defmodule GenAgentServer.RunnerView do
   @doc "A job as the caller may see it (see the module doc)."
   @spec job(map(), opts()) :: map()
   def job(job, opts \\ []) do
-    opts = check!(opts)
+    job_details(job, check!(opts), nil)
+  end
 
+  defp job_details(job, opts, visible_lineage) do
     cond do
       not runner?(opts) ->
         job
@@ -134,7 +141,7 @@ defmodule GenAgentServer.RunnerView do
         job
         |> Map.replace("error", job["error"] && (code || "backend_error"))
         |> Map.replace("error_info", nil)
-        |> runner_lineage(opts)
+        |> runner_lineage(opts, visible_lineage)
         |> runner_labels(job, opts)
     end
   end
@@ -254,11 +261,16 @@ defmodule GenAgentServer.RunnerView do
 
   # A runner's own job may descend from jobs a runner cannot see: such a link
   # reads as nil rather than naming the hidden job.
-  defp runner_lineage(job, opts) do
+  defp runner_lineage(job, opts, visible_lineage \\ nil) do
     Enum.reduce(~w(parent_job root_job), job, fn key, job ->
       case job[key] do
         id when is_binary(id) ->
-          if lineage_hidden?(id, opts), do: Map.put(job, key, nil), else: job
+          hidden? =
+            if visible_lineage,
+              do: not MapSet.member?(visible_lineage, id),
+              else: lineage_hidden?(id, opts)
+
+          if hidden?, do: Map.put(job, key, nil), else: job
 
         _ ->
           job

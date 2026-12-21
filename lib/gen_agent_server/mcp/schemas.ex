@@ -211,9 +211,10 @@ if Code.ensure_loaded?(Snodo.Server) do
       "$schema" => "https://json-schema.org/draft/2020-12/schema",
       "$id" => "gen-agent-server://schemas/job_wait_many/v1",
       "type" => "object",
-      "required" => ["jobs"],
+      "required" => ["ok", "jobs"],
       "additionalProperties" => false,
       "properties" => %{
+        "ok" => %{"const" => true},
         "jobs" => %{
           "type" => "array",
           "minItems" => 1,

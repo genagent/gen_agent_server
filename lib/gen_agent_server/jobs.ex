@@ -785,8 +785,8 @@ defmodule GenAgentServer.Jobs do
       |> Enum.map(&elem(&1, 0))
 
     removed = expired ++ oldest
-    s = Enum.reduce(removed, s, &expire_waiters(&2, &1))
     Enum.each(removed, &:ets.delete(s.table, &1))
+    s = Enum.reduce(removed, s, &expire_waiters(&2, &1))
     Writer.sweep(s.writer, removed, :ets.info(s.table, :size))
     stale = now_ms() - 60_000
     tombstones = Map.reject(s.tombstones, fn {_, {_, at}} -> at < stale end)
