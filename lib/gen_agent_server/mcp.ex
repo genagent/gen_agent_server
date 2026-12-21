@@ -1244,7 +1244,8 @@ if Code.ensure_loaded?(Snodo.Server) do
         when not is_nil(progress) and is_integer(seconds) and seconds > 0 do
       opts = [server: inst, actor: actor(ctx), scope: scope(ctx), view: view]
       deadline = System.monotonic_time(:millisecond) + min(seconds, 600) * 1000
-      reply(await_with_progress(id, deadline, opts, ctx, 0), &%{"job" => &1}, ctx)
+      result = await_with_progress(id, deadline, opts, ctx)
+      reply(result, &%{"job" => &1}, ctx)
     end
 
     def wait_job({:ok, id}, seconds, inst, ctx, view) do
@@ -1283,44 +1284,42 @@ if Code.ensure_loaded?(Snodo.Server) do
 
     @progress_interval_ms 500
 
-    defp await_with_progress(id, deadline, opts, ctx, reported) do
-      timeout = min(remaining_ms(deadline), @progress_interval_ms)
+    defp await_with_progress(id, deadline, opts, ctx) do
+      owner = self()
 
-      case GenAgentServer.RunnerView.await(id, timeout, opts) do
-        {:ok, %{"status" => status} = job} = result when status in ["queued", "running"] ->
-          if remaining_ms(deadline) == 0 do
-            result
-          else
-            continue_progress_wait(
-              id,
-              deadline,
-              opts,
-              ctx,
-              reported,
-              get_in(job, ["progress", "events"])
-            )
-          end
+      # Keep the settlement wait active while the transport acknowledges progress.
+      reporter =
+        Task.async(fn ->
+          ctx = Snodo.Progress.handoff(ctx, owner, self())
+          sample_progress(id, deadline, Keyword.put(opts, :view, :summary), ctx, 0)
+        end)
 
-        result ->
-          result
+      try do
+        with {:ok, [job]} <-
+               GenAgentServer.RunnerView.await_many([id], :all, remaining_ms(deadline), opts),
+             do: {:ok, job}
+      after
+        Task.shutdown(reporter, :brutal_kill)
       end
     end
 
-    defp continue_progress_wait(id, deadline, opts, ctx, reported, count) do
-      cond do
-        not is_integer(count) ->
-          # This view has no progress counters. Wait once for its result.
-          GenAgentServer.RunnerView.await(id, remaining_ms(deadline), opts)
+    defp sample_progress(id, deadline, opts, ctx, reported) do
+      Process.sleep(min(remaining_ms(deadline), @progress_interval_ms))
 
-        count <= reported ->
-          await_with_progress(id, deadline, opts, ctx, reported)
-
-        Snodo.Progress.report(ctx, count) == :ok ->
-          await_with_progress(id, deadline, opts, ctx, count)
-
-        true ->
-          GenAgentServer.RunnerView.await(id, remaining_ms(deadline), opts)
+      with true <- remaining_ms(deadline) > 0,
+           {:ok, %{"status" => status, "progress" => %{"events" => count}}}
+           when status in ["queued", "running"] <- GenAgentServer.RunnerView.get_job(id, opts),
+           true <- remaining_ms(deadline) > 0,
+           :ok <- if(count > reported, do: Snodo.Progress.report(ctx, count), else: :ok) do
+        sample_progress(id, deadline, opts, ctx, max(count, reported))
+      else
+        _ -> :ok
       end
+    rescue
+      # The summary read can lose its ETS table during a scheduler restart.
+      ArgumentError -> :ok
+    catch
+      :exit, _ -> :ok
     end
 
     defp remaining_ms(deadline), do: max(0, deadline - System.monotonic_time(:millisecond))

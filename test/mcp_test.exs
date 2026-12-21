@@ -148,25 +148,48 @@ defmodule GenAgentServer.MCPTest do
     assert %{"status" => "completed", "result" => %{"text" => "done"}} = job
   end
 
-  test "progress does not extend the job_wait observation timeout", %{c: client} do
+  test "a blocked progress acknowledgement cannot change the timeout snapshot", %{c: client} do
+    Process.register(self(), GenAgentServer.FakeBackend.TurnObserver)
     assert {:ok, _} = GenAgentServer.start_agent("progress-timeout")
-    assert {:ok, id} = GenAgentServer.submit("progress-timeout", "session-slow:1800")
+    assert {:ok, id} = GenAgentServer.submit("progress-timeout", "progress-gated")
+    assert_receive {:backend_progress_gate, 1, worker}, 2_000
     observer = self()
 
-    assert {:ok, %{"isError" => false, "structuredContent" => %{"job" => job}}} =
-             Snodo.Client.call_tool(
-               client,
-               "job_wait",
-               %{"job_id" => id, "wait_seconds" => 1, "view" => "summary"},
-               progress: &send(observer, {:progress, &1})
-             )
+    pending =
+      Task.async(fn ->
+        Snodo.Client.call_tool(
+          client,
+          "job_wait",
+          %{"job_id" => id, "wait_seconds" => 8, "view" => "summary"},
+          progress: fn progress ->
+            send(observer, {:progress_pending, progress, self()})
 
-    assert_received {:progress, %{"progress" => 1}}
+            receive do
+              :acknowledge_progress -> :ok
+            end
+          end
+        )
+      end)
+
+    assert_receive {:progress_pending, %{"progress" => 1}, consumer}, 2_000
+    assert [{ref, _waiter}] = Map.to_list(:sys.get_state(GenAgentServer.Jobs).waiter_jobs)
+    send(GenAgentServer.Jobs, {:await_timeout, ref})
+    GenAgentServer.capacity()
+
+    send(worker, :continue_progress)
+    assert_receive {:backend_progress_gate, 2, ^worker}, 2_000
+    send(worker, :continue_progress)
+
+    assert {:ok, %{"status" => "completed", "result" => %{"text" => "done"}}} =
+             GenAgentServer.await(id, 3_000)
+
+    send(consumer, :acknowledge_progress)
+
+    assert {:ok, %{"isError" => false, "structuredContent" => %{"job" => job}}} =
+             Task.await(pending)
+
     assert %{"id" => ^id, "status" => "running"} = job
     refute Map.has_key?(job, "result")
-
-    assert {:ok, %{"status" => "completed", "result" => %{"text" => "late"}}} =
-             GenAgentServer.await(id, 3_000)
   end
 
   test "a runner gets no progress notifications for a visible admin job" do
