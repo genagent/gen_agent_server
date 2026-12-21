@@ -41,6 +41,10 @@ defmodule GenAgentServer.Jobs do
 
   def table(name), do: :"#{name}.table"
 
+  def new_id, do: "job_" <> (:crypto.strong_rand_bytes(6) |> Base.encode16(case: :lower))
+
+  def task_retry(name, id, task_id), do: GenServer.call(name, {:task_retry, id, task_id})
+
   @impl true
   def init(opts) do
     name = Keyword.fetch!(opts, :name)
@@ -197,6 +201,7 @@ defmodule GenAgentServer.Jobs do
     s = if looked_up, do: apply_target(s, agent, looked_up), else: s
     target = s.targets[agent]
     checked = lineage(s, meta)
+    retry_id = meta[:task_retry_id]
 
     cond do
       is_nil(target) and is_nil(looked_up) ->
@@ -228,9 +233,12 @@ defmodule GenAgentServer.Jobs do
       match?({:error, _}, checked) ->
         {:reply, checked, s}
 
+      retry_id && (is_map_key(s.accepting, retry_id) or :ets.member(s.table, retry_id)) ->
+        {:reply, {:error, :server_unavailable}, s}
+
       true ->
         {:ok, lineage} = checked
-        id = "job_" <> (:crypto.strong_rand_bytes(6) |> Base.encode16(case: :lower))
+        id = retry_id || new_id()
 
         job = %{
           "id" => id,
@@ -279,6 +287,7 @@ defmodule GenAgentServer.Jobs do
           target_ephemeral: target.ephemeral,
           task: target[:task] == true,
           task_id: meta[:task_id],
+          task_retry?: is_binary(retry_id),
           revision: target[:revision],
           ref: nil,
           pid: nil,
@@ -328,6 +337,17 @@ defmodule GenAgentServer.Jobs do
             {:noreply, %{s | accepting: Map.put(s.accepting, id, entry)}}
         end
     end
+  end
+
+  def handle_call({:task_retry, id, task_id}, _from, s) do
+    result =
+      case :ets.lookup(s.table, id) do
+        [{^id, job, %{task_id: ^task_id} = priv}] -> {:ok, job, priv[:error_code]}
+        [] when is_map_key(s.accepting, id) -> :accepting
+        _ -> :missing
+      end
+
+    {:reply, result, s}
   end
 
   def handle_call(:capacity, _from, s) do
@@ -651,8 +671,12 @@ defmodule GenAgentServer.Jobs do
   # the delegation slot.
   def handle_info({:accept_refused, id}, s) do
     case Map.pop(s.accepting, id) do
-      {nil, _} -> {:noreply, s}
-      {entry, accepting} -> {:noreply, uncount_child(%{s | accepting: accepting}, entry.lineage)}
+      {nil, _} ->
+        {:noreply, s}
+
+      {entry, accepting} ->
+        notify_retry_decided(s, entry.priv, id)
+        {:noreply, uncount_child(%{s | accepting: accepting}, entry.lineage)}
     end
   end
 
@@ -906,10 +930,17 @@ defmodule GenAgentServer.Jobs do
   # have put it there already) and the queue.
   defp accept(s, id, job, priv) do
     :ets.insert(s.table, {id, job, priv})
+    notify_retry_decided(s, priv, id)
     emit(:submitted, job, %{system_time: System.system_time()})
     s = record_change(s, id, "queued")
     dispatch_pending(%{s | pending: s.pending ++ [id]})
   end
+
+  defp notify_retry_decided(s, %{task_retry?: true, task_id: task_id}, id) do
+    if pid = Process.whereis(s.tasks), do: send(pid, {:task_retry_decided, task_id, id})
+  end
+
+  defp notify_retry_decided(_s, _priv, _id), do: :ok
 
   # Terminal bookkeeping shared by dispatched and never-dispatched jobs.
   # Callers run dispatch_pending/1 afterwards when a slot may have freed.
@@ -1028,9 +1059,10 @@ defmodule GenAgentServer.Jobs do
 
   defp notify_tasks(s, %{"status" => status} = job, priv) do
     pid = Process.whereis(s.tasks)
+    signal = if priv[:task_retry?], do: :task_retry_finished, else: :task_job_finished
 
     if pid && (status == "completed" or not s.vm_stopping?.()),
-      do: send(pid, {:task_job_finished, job, priv.error_code})
+      do: send(pid, {signal, job, priv.error_code})
 
     :ok
   end

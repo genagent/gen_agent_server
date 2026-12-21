@@ -662,6 +662,14 @@ defmodule GenAgentServer do
     with {:ok, label} <- normalize_label(opts[:label]) do
       opts = if opts[:scope], do: Keyword.put(opts, :actor, :runner), else: opts
       meta = Map.new(Keyword.take(opts, submit_meta_keys(opts[:actor])))
+
+      # Only the task process can use an ID recorded before submission.
+      meta =
+        if opts[:task_retry_id] && meta[:task_id] &&
+             self() == Process.whereis(Module.concat(instance(opts), Tasks)),
+           do: Map.put(meta, :task_retry_id, opts[:task_retry_id]),
+           else: meta
+
       submit_job(agent, prompt, Map.put(meta, :label, label), opts)
     end
   end
