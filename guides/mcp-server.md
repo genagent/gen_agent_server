@@ -479,6 +479,19 @@ Omit `view` or use `"full"` for the usual response. Lists still return brief
 entries. Reading a summary leaves the full result available until job expiry
 or, with in-memory storage, a server restart.
 
+## Progress notifications during a wait
+
+MCP clients can request progress notifications on `run`, `submit` and
+`job_wait` by giving the request a progress token. On a transport that
+supports notifications, a wait samples the job's visible event counter and
+reports increases. The value is a count of observed events. A quiet job can
+stay at the same count, and several events may appear in one update.
+
+Each wait still has one observation deadline set by `wait_seconds`.
+Progress leaves the worker's execution deadline and final result alone.
+When a wait returns an active job, save its ID and use `job_wait` again or
+poll `job_get` with `"view":"summary"`.
+
 ## Waiting for a set of jobs
 
 Call `job_wait_many` with up to 32 job IDs and a `mode` of `"any"` or

@@ -1240,6 +1240,13 @@ if Code.ensure_loaded?(Snodo.Server) do
     # parsed) then narrows whatever the role may see, so it can never widen it.
     def wait_job(arg, seconds, inst, ctx, view \\ :full)
 
+    def wait_job({:ok, id}, seconds, inst, %Snodo.Context{progress: progress} = ctx, view)
+        when not is_nil(progress) and is_integer(seconds) and seconds > 0 do
+      opts = [server: inst, actor: actor(ctx), scope: scope(ctx), view: view]
+      deadline = System.monotonic_time(:millisecond) + min(seconds, 600) * 1000
+      reply(await_with_progress(id, deadline, opts, ctx, 0), &%{"job" => &1}, ctx)
+    end
+
     def wait_job({:ok, id}, seconds, inst, ctx, view) do
       seconds = seconds |> max(0) |> min(600)
 
@@ -1273,6 +1280,50 @@ if Code.ensure_loaded?(Snodo.Server) do
     end
 
     def wait_job(error, _seconds, _inst, ctx, _view), do: reply(error, & &1, ctx)
+
+    @progress_interval_ms 500
+
+    defp await_with_progress(id, deadline, opts, ctx, reported) do
+      timeout = min(remaining_ms(deadline), @progress_interval_ms)
+
+      case GenAgentServer.RunnerView.await(id, timeout, opts) do
+        {:ok, %{"status" => status} = job} = result when status in ["queued", "running"] ->
+          if remaining_ms(deadline) == 0 do
+            result
+          else
+            continue_progress_wait(
+              id,
+              deadline,
+              opts,
+              ctx,
+              reported,
+              get_in(job, ["progress", "events"])
+            )
+          end
+
+        result ->
+          result
+      end
+    end
+
+    defp continue_progress_wait(id, deadline, opts, ctx, reported, count) do
+      cond do
+        not is_integer(count) ->
+          # This view has no progress counters. Wait once for its result.
+          GenAgentServer.RunnerView.await(id, remaining_ms(deadline), opts)
+
+        count <= reported ->
+          await_with_progress(id, deadline, opts, ctx, reported)
+
+        Snodo.Progress.report(ctx, count) == :ok ->
+          await_with_progress(id, deadline, opts, ctx, count)
+
+        true ->
+          GenAgentServer.RunnerView.await(id, remaining_ms(deadline), opts)
+      end
+    end
+
+    defp remaining_ms(deadline), do: max(0, deadline - System.monotonic_time(:millisecond))
 
     defp instance, do: GenAgentServer.MCP.instance()
 
