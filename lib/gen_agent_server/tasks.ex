@@ -278,7 +278,8 @@ defmodule GenAgentServer.Tasks do
     case s.mod.get(s.ref, id) do
       {:ok, %{"state" => state, "agent" => ^agent, "incarnation" => ^incarnation}}
       when state in @closed ->
-        GenServer.cast(manager(s), {:retire_task_agent, agent, incarnation})
+        jobs = Module.concat(s.server, Jobs)
+        GenAgentServer.Jobs.retire_closed_task_agent(jobs, id, agent, incarnation)
 
       {:ok, _} ->
         :ok

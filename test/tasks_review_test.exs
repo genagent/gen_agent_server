@@ -2086,9 +2086,7 @@ defmodule GenAgentServer.TasksCrashTest do
     assert {:error, :task_closed} = Server.task_close(task["id"], "done")
   end
 
-  test "a Jobs restart retries retirement of an agent after its task close commits", %{
-    tmp_dir: dir
-  } do
+  defp boot_close_with_failed_recovery_read(dir) do
     test = self()
     fail_read = :atomics.new(1, [])
 
@@ -2115,6 +2113,12 @@ defmodule GenAgentServer.TasksCrashTest do
     end
 
     boot(dir, {:after_write, pause_close}, before_read: before_read)
+  end
+
+  test "a Jobs restart retries retirement of an agent after its task close commits", %{
+    tmp_dir: dir
+  } do
+    boot_close_with_failed_recovery_read(dir)
     %{"id" => id, "agent" => agent} = finish!(start!("first"))
     jobs = Process.whereis(Server.Jobs)
     manager = Process.whereis(Server.Manager)
@@ -2133,6 +2137,33 @@ defmodule GenAgentServer.TasksCrashTest do
     assert Process.whereis(Server.Jobs) != jobs
     assert {:ok, %{"state" => "done"}} = Server.task_get(id)
     assert Process.whereis(Server.Manager) == manager
+  end
+
+  test "a close hold interrupts the running job before recovery retires the agent", %{
+    tmp_dir: dir
+  } do
+    boot_close_with_failed_recovery_read(dir)
+    %{"id" => id, "agent" => agent, "job_id" => job} = start!("slow:30000")
+    wait_for(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(job)) end)
+    jobs = Process.whereis(Server.Jobs)
+    manager = Process.whereis(Server.Manager)
+    close = Task.async(fn -> catch_exit(Server.task_close(id, "done")) end)
+    assert_receive {:close_committed, tasks}, 1_000
+    assert :ok = :sys.suspend(manager)
+
+    try do
+      Process.exit(tasks, :kill)
+      assert_receive {:retirement_read_failed, ^id, recovered_tasks}, 1_000
+      assert recovered_tasks != tasks
+    after
+      :ok = :sys.resume(manager)
+    end
+
+    Task.await(close)
+    assert {:ok, %{"status" => "interrupted"}} = Server.await(job, 2_000)
+    wait_for(fn -> Server.get_agent(agent) == {:error, {:unknown_agent, agent}} end, 400)
+    assert {:ok, %{"state" => "done"}} = Server.task_get(id)
+    assert Process.whereis(Server.Jobs) == jobs
   end
 
   test "close recovery keeps an agent that was recreated under the task's name", %{tmp_dir: dir} do
