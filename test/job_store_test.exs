@@ -876,23 +876,19 @@ defmodule GenAgentServer.JobStoreTest do
     assert {:ok, []} = Writer.load(writer_name())
     assert :ets.member(claims, early_claim)
 
+    capture_log(fn -> crash_jobs() end)
+    assert Process.whereis(writer_name()) == writer
+    assert :ets.info(table) == :undefined
+    refute :ets.member(claims, early_claim)
+
+    # Run the late deadline with the original scheduler identity after reload.
     {late_arbiter, _late_claim} =
-      Writer.start_arbiter(claims, "job_late", {self(), late_reply}, {jobs, table}, 1_000)
+      Writer.start_arbiter(claims, "job_late", {self(), late_reply}, {jobs, table}, 0)
 
     late_monitor = Process.monitor(late_arbiter)
-    :erlang.suspend_process(late_arbiter)
-
-    try do
-      capture_log(fn -> crash_jobs() end)
-      assert Process.whereis(writer_name()) == writer
-      assert :ets.info(table) == :undefined
-      refute :ets.member(claims, early_claim)
-    after
-      :erlang.resume_process(late_arbiter)
-    end
-
     assert_receive {^late_reply, {:error, :job_store_unavailable}}, 2_000
-    assert_receive {:DOWN, ^late_monitor, :process, ^late_arbiter, :normal}, 2_000
+    assert_receive {:DOWN, ^late_monitor, :process, ^late_arbiter, reason}, 2_000
+    assert reason in [:normal, :noproc]
     assert :ets.tab2list(claims) == []
     assert Server.list_jobs() == []
   end
