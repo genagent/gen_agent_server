@@ -96,12 +96,15 @@ defmodule GenAgentServer.Tasks do
   def init(opts) do
     Process.flag(:trap_exit, true)
     {mod, args} = Keyword.fetch!(opts, :store)
+    store_ref = opts[:store_ref]
+    opened = if store_ref, do: {:ok, store_ref}, else: mod.init(args)
 
-    case mod.init(args) do
+    case opened do
       {:ok, ref} ->
         s = %{
           mod: mod,
           ref: ref,
+          owns_store?: is_nil(store_ref),
           server: Keyword.fetch!(opts, :server),
           report_tool: Keyword.fetch!(opts, :report_tool),
           retry_outcomes: %{},
@@ -120,7 +123,8 @@ defmodule GenAgentServer.Tasks do
   end
 
   @impl true
-  def terminate(_reason, s), do: s.mod.close(s.ref)
+  def terminate(_reason, %{owns_store?: true} = s), do: s.mod.close(s.ref)
+  def terminate(_reason, _s), do: :ok
 
   @impl true
   def handle_info({:task_job_finished, job, code}, s) do

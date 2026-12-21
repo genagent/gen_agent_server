@@ -719,7 +719,9 @@ server did not answer in time and the outcome is unknown, read the task with
 `task_get` before retrying.
 
 If the scheduler restarts during a close, later jobs for the same agent
-incarnation stay queued until recovery resolves that close.
+incarnation stay queued until recovery resolves that close. The built-in
+in-memory task store keeps records across child-process restarts and loses
+them when the server stops.
 
 A task belongs to the agent launch it created. A later agent with the same name
 gives no access to the task, takes no `task_message` and is not stopped by

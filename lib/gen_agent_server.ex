@@ -132,6 +132,11 @@ defmodule GenAgentServer do
     writer = if module != GenAgentServer.JobStore.Memory, do: Module.concat(name, JobStore.Writer)
     task_store = opts[:task_store]
     tasks = if task_store, do: Module.concat(name, Tasks)
+
+    memory_tasks =
+      if match?({GenAgentServer.TaskStore.Memory, _}, task_store),
+        do: Module.concat(name, TaskStore.Memory)
+
     # The supervisor owns this table so close holds survive a Jobs restart.
     task_close_table = if tasks, do: :ets.new(:task_close_holds, [:set, :public])
 
@@ -175,6 +180,11 @@ defmodule GenAgentServer do
        )}
     ]
 
+    children =
+      if memory_tasks,
+        do: [{GenAgentServer.TaskStore.Memory, name: memory_tasks} | children],
+        else: children
+
     # Last: it reads jobs to recover, and nothing else depends on it.
     children =
       if task_store,
@@ -182,7 +192,11 @@ defmodule GenAgentServer do
           children ++
             [
               {GenAgentServer.Tasks,
-               name: tasks, store: task_store, server: name, report_tool: report_tool}
+               name: tasks,
+               store: task_store,
+               store_ref: memory_tasks,
+               server: name,
+               report_tool: report_tool}
             ],
         else: children
 

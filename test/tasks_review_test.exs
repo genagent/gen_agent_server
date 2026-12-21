@@ -2242,6 +2242,39 @@ defmodule GenAgentServer.TasksCrashTest do
     assert {:ok, _} = Server.get_agent(agent)
   end
 
+  test "a Jobs restart recovers a committed close from the in-memory task store" do
+    start_supervised!({Server, opts()})
+    %{"id" => id, "agent" => agent} = finish!(start!("first"))
+    incarnation = Server.agent_incarnation(agent)
+    jobs = Process.whereis(Server.Jobs)
+    tasks = Process.whereis(Server.Tasks)
+    monitor = Process.monitor(tasks)
+
+    # Leave the hold and the committed record, before the close worker starts.
+    :sys.replace_state(tasks, fn s ->
+      {:ok, record} = s.mod.get(s.ref, id)
+      token = make_ref()
+      :ok = Server.Jobs.hold_task_close(jobs, id, agent, incarnation, token)
+
+      closed =
+        Map.merge(record, %{
+          "state" => "done",
+          "outcome" => "done",
+          "closed_at" => DateTime.utc_now() |> DateTime.to_iso8601()
+        })
+
+      :ok = s.mod.commit(s.ref, closed, [])
+      s
+    end)
+
+    Process.exit(jobs, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^tasks, _}, 1_000
+    restarted()
+
+    assert {:ok, %{"state" => "done"}} = Server.task_get(id)
+    wait_for(fn -> Server.get_agent(agent) == {:error, {:unknown_agent, agent}} end, 400)
+  end
+
   test "a close hold interrupts the running job before recovery retires the agent", %{
     tmp_dir: dir
   } do

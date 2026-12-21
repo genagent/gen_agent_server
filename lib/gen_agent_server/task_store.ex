@@ -37,12 +37,15 @@ end
 
 defmodule GenAgentServer.TaskStore.Memory do
   @moduledoc "No durable storage. Tasks and events live until the server stops."
+  use Agent
   @behaviour GenAgentServer.TaskStore
 
   @closed ~w(done dropped)
 
+  def start_link(opts), do: Agent.start_link(fn -> %{tasks: %{}, events: [], last: 0} end, opts)
+
   @impl true
-  def init(_opts), do: Agent.start_link(fn -> %{tasks: %{}, events: [], last: 0} end)
+  def init(_opts), do: start_link([])
 
   @impl true
   def commit(ref, record, events) do
