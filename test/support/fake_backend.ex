@@ -76,6 +76,20 @@ defmodule GenAgentServer.FakeBackend do
       Stream.resource(
         fn -> :start end,
         fn
+          :start when prompt == "progress-gated" ->
+            {[Event.new(:text, %{text: "private stream text"})], {:progress_step, 1}}
+
+          {:progress_step, step} ->
+            send(__MODULE__.TurnObserver, {:backend_progress_gate, step, self()})
+
+            receive do
+              :continue_progress when step == 1 ->
+                {[Event.new(:tool_use, %{name: "Read", input: %{}})], {:progress_step, 2}}
+
+              :continue_progress ->
+                {[Event.new(:result, %{text: "done", session_id: sid})], :done}
+            end
+
           # Like the CLI backends: report the session id as soon as it is known,
           # then keep going ("session-slow:<ms>") or fail ("session-fail").
           :start when binary_part(prompt, 0, min(byte_size(prompt), 8)) == "session-" ->

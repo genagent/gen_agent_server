@@ -1,6 +1,23 @@
 defmodule GenAgentServer.MCPTest do
   use ExUnit.Case, async: false
 
+  defmodule DispatchObserver do
+    def handle_event([:snodo, :server, :dispatch, :start], _, %{method: "tools/call"}, observer) do
+      send(observer, {:dispatch_started, self()})
+
+      receive do
+        :start_wait ->
+          send(observer, {:wait_started, self(), System.monotonic_time(:millisecond)})
+      end
+    end
+
+    def handle_event([:snodo, :server, :dispatch, :stop], _, %{method: "tools/call"}, observer) do
+      send(observer, {:wait_finished, self(), System.monotonic_time(:millisecond)})
+    end
+
+    def handle_event(_, _, _, _), do: :ok
+  end
+
   setup context do
     for {n, _} <- GenAgent.list(), do: GenAgent.stop(n)
 
@@ -97,6 +114,137 @@ defmodule GenAgentServer.MCPTest do
 
     assert message =~ private
     refute message =~ "private result"
+  end
+
+  test "HTTP run reports increasing progress for a runner's job before returning its result" do
+    Process.register(self(), GenAgentServer.FakeBackend.TurnObserver)
+    observer = self()
+
+    {:ok, socket} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})
+    {:ok, port} = :inet.port(socket)
+    :ok = :gen_tcp.close(socket)
+
+    {mod, args} =
+      GenAgentServer.MCP.http_child_spec(
+        port: port,
+        token: "fixture-admin",
+        runner_token: "fixture-runner"
+      )
+
+    start_supervised!({mod, args})
+
+    assert {:ok, runner} =
+             Snodo.Client.connect({:http, "http://127.0.0.1:#{port}/mcp"},
+               headers: [{"authorization", "Bearer fixture-runner"}]
+             )
+
+    on_exit(fn -> Snodo.Client.close(runner) end)
+
+    pending =
+      Task.async(fn ->
+        Snodo.Client.call_tool(
+          runner,
+          "run",
+          %{"prompt" => "progress-gated", "persona" => "tagger", "wait_seconds" => 8},
+          progress: &send(observer, {:progress, &1})
+        )
+      end)
+
+    assert_receive {:backend_progress_gate, 1, worker}, 2_000
+    assert_receive {:progress, %{"progress" => 1} = first}, 2_000
+    refute inspect(first) =~ "private stream text"
+    send(worker, :continue_progress)
+
+    assert_receive {:backend_progress_gate, 2, ^worker}, 2_000
+    assert_receive {:progress, %{"progress" => 2}}, 2_000
+    send(worker, :continue_progress)
+
+    assert {:ok, %{"isError" => false, "structuredContent" => %{"job" => job}}} =
+             Task.await(pending)
+
+    assert %{"status" => "completed", "result" => %{"text" => "done"}} = job
+  end
+
+  test "a blocked progress acknowledgement cannot change the timeout snapshot" do
+    Process.register(self(), GenAgentServer.FakeBackend.TurnObserver)
+    assert {:ok, _} = GenAgentServer.start_agent("progress-timeout")
+    assert {:ok, id} = GenAgentServer.submit("progress-timeout", "progress-gated")
+    assert_receive {:backend_progress_gate, 1, worker}, 2_000
+    observer = self()
+    runtime = GenAgentServer.MCP.runtime(instrumentation: {DispatchObserver, observer})
+    assert {:ok, client} = Snodo.Client.direct(runtime)
+
+    pending =
+      Task.async(fn ->
+        Snodo.Client.call_tool(
+          client,
+          "job_wait",
+          %{"job_id" => id, "wait_seconds" => 1, "view" => "summary"},
+          progress: fn progress ->
+            send(observer, {:progress_pending, progress, self()})
+
+            receive do
+              :acknowledge_progress -> :ok
+            end
+          end
+        )
+      end)
+
+    assert_receive {:dispatch_started, request}, 2_000
+    request_ref = Process.monitor(request)
+    send(request, :start_wait)
+
+    assert_receive {:wait_started, ^request, started_at}, 2_000
+    assert_receive {:progress_pending, %{"progress" => 1}, consumer}, 2_000
+    assert_receive {:wait_finished, ^request, finished_at}, 3_000
+    assert finished_at - started_at >= 950
+    assert_receive {:DOWN, ^request_ref, :process, ^request, :normal}, 2_000
+
+    send(worker, :continue_progress)
+    assert_receive {:backend_progress_gate, 2, ^worker}, 2_000
+    send(worker, :continue_progress)
+
+    assert {:ok, %{"status" => "completed", "result" => %{"text" => "done"}}} =
+             GenAgentServer.await(id, 3_000)
+
+    send(consumer, :acknowledge_progress)
+
+    assert {:ok, %{"isError" => false, "structuredContent" => %{"job" => job}}} =
+             Task.await(pending)
+
+    assert %{"id" => ^id, "status" => "running"} = job
+    refute Map.has_key?(job, "result")
+  end
+
+  test "progress preserves the single-job error for an empty ID", %{c: client} do
+    args = %{"job_id" => "", "wait_seconds" => 1}
+    assert {true, text} = call(client, "job_wait", args)
+
+    assert {:ok, %{"isError" => true, "content" => [%{"text" => ^text}]}} =
+             Snodo.Client.call_tool(client, "job_wait", args, progress: fn _ -> :ok end)
+  end
+
+  test "a runner gets no progress notifications for a visible admin job" do
+    assert {:ok, _} = GenAgentServer.start_agent("shared-progress", runner_access: true)
+    assert {:ok, id} = GenAgentServer.submit("shared-progress", "session-slow:1250")
+    observer = self()
+
+    assert {:ok, runner} =
+             Snodo.Client.direct(GenAgentServer.MCP.runtime(),
+               auth: %{role: :runner, subject: "r"}
+             )
+
+    assert {:ok, %{"isError" => false, "structuredContent" => %{"job" => job}}} =
+             Snodo.Client.call_tool(
+               runner,
+               "job_wait",
+               %{"job_id" => id, "wait_seconds" => 3},
+               progress: &send(observer, {:progress, &1})
+             )
+
+    assert %{"id" => ^id, "status" => "completed"} = job
+    refute Map.has_key?(job, "progress")
+    refute_received {:progress, _}
   end
 
   test "options_reference is built from the backend schema", %{c: c} do

@@ -1240,6 +1240,15 @@ if Code.ensure_loaded?(Snodo.Server) do
     # parsed) then narrows whatever the role may see, so it can never widen it.
     def wait_job(arg, seconds, inst, ctx, view \\ :full)
 
+    def wait_job({:ok, id}, seconds, inst, %Snodo.Context{progress: progress} = ctx, view)
+        when is_binary(id) and id != "" and not is_nil(progress) and is_integer(seconds) and
+               seconds > 0 do
+      opts = [server: inst, actor: actor(ctx), scope: scope(ctx), view: view]
+      deadline = System.monotonic_time(:millisecond) + min(seconds, 600) * 1000
+      result = await_with_progress(id, deadline, opts, ctx)
+      reply(result, &%{"job" => &1}, ctx)
+    end
+
     def wait_job({:ok, id}, seconds, inst, ctx, view) do
       seconds = seconds |> max(0) |> min(600)
 
@@ -1273,6 +1282,48 @@ if Code.ensure_loaded?(Snodo.Server) do
     end
 
     def wait_job(error, _seconds, _inst, ctx, _view), do: reply(error, & &1, ctx)
+
+    @progress_interval_ms 500
+
+    defp await_with_progress(id, deadline, opts, ctx) do
+      owner = self()
+
+      # Keep the settlement wait active while the transport acknowledges progress.
+      reporter =
+        Task.async(fn ->
+          ctx = Snodo.Progress.handoff(ctx, owner, self())
+          sample_progress(id, deadline, Keyword.put(opts, :view, :summary), ctx, 0)
+        end)
+
+      try do
+        with {:ok, [job]} <-
+               GenAgentServer.RunnerView.await_many([id], :all, remaining_ms(deadline), opts),
+             do: {:ok, job}
+      after
+        Task.shutdown(reporter, :brutal_kill)
+      end
+    end
+
+    defp sample_progress(id, deadline, opts, ctx, reported) do
+      Process.sleep(min(remaining_ms(deadline), @progress_interval_ms))
+
+      with true <- remaining_ms(deadline) > 0,
+           {:ok, %{"status" => status, "progress" => %{"events" => count}}}
+           when status in ["queued", "running"] <- GenAgentServer.RunnerView.get_job(id, opts),
+           true <- remaining_ms(deadline) > 0,
+           :ok <- if(count > reported, do: Snodo.Progress.report(ctx, count), else: :ok) do
+        sample_progress(id, deadline, opts, ctx, max(count, reported))
+      else
+        _ -> :ok
+      end
+    rescue
+      # The summary read can lose its ETS table during a scheduler restart.
+      ArgumentError -> :ok
+    catch
+      :exit, _ -> :ok
+    end
+
+    defp remaining_ms(deadline), do: max(0, deadline - System.monotonic_time(:millisecond))
 
     defp instance, do: GenAgentServer.MCP.instance()
 

@@ -40,6 +40,8 @@ Save `job.id` from each `run` or `submit` response. Pass it as the
 job. Wait again on the same ID to avoid duplicating work. Check
 `job.status` before using `job.result.text` or any reported
 `job.result.usage`. Verify the relevant changes and tests independently.
+If your MCP client accepts progress notifications, request them on a
+single-job wait to receive increases in the visible event count.
 For several jobs, use `job_wait_many` with the saved IDs and `mode: "any"`
 to handle the first completion, or `mode: "all"` to wait for the whole set.
 Check the status in each returned snapshot after a timeout.
