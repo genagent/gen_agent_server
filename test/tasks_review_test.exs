@@ -311,7 +311,8 @@ defmodule GenAgentServer.CrashingTaskStore do
 
   @impl true
   def init(opts) do
-    with {:ok, db} <- SQLite.init(opts), do: {:ok, {db, opts[:trip], opts[:at]}}
+    with {:ok, db} <- SQLite.init(opts),
+         do: {:ok, {db, opts[:trip], opts[:at], opts[:before_read]}}
   end
 
   # :before_events - the write that reports the task as started never happens.
@@ -319,10 +320,11 @@ defmodule GenAgentServer.CrashingTaskStore do
   # {:inject, fun} - as :before_events, running `fun` with the record first.
   # :fail_events - the first write with events returns an error.
   # :fail_after_first - every write but the first returns an error.
+  # {:reject_when, fun} - selected writes return a store error.
   @impl true
   # One clause per trip mode.
   # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
-  def commit({db, trip, at}, record, events) do
+  def commit({db, trip, at, _before_read}, record, events) do
     cond do
       match?({:inject, _}, at) and events != [] and once?(trip) ->
         elem(at, 1).(record)
@@ -341,6 +343,9 @@ defmodule GenAgentServer.CrashingTaskStore do
         :ok = SQLite.commit(db, record, events)
         raise "crash"
 
+      match?({:reject_when, _}, at) and elem(at, 1).(record) ->
+        {:error, :disk}
+
       true ->
         SQLite.commit(db, record, events)
     end
@@ -349,21 +354,26 @@ defmodule GenAgentServer.CrashingTaskStore do
   defp once?(trip), do: :atomics.add_get(trip, 1, 1) == 1
 
   @impl true
-  def get({db, _, _}, id), do: SQLite.get(db, id)
+  def get({db, _, _, nil}, id), do: SQLite.get(db, id)
+
+  def get({db, _, _, before_read}, id) do
+    with :ok <- before_read.(id), do: SQLite.get(db, id)
+  end
+
   @impl true
-  def list({db, _, _}, filters), do: SQLite.list(db, filters)
+  def list({db, _, _, _}, filters), do: SQLite.list(db, filters)
   @impl true
-  def events({db, _, _}, id, limit), do: SQLite.events(db, id, limit)
+  def events({db, _, _, _}, id, limit), do: SQLite.events(db, id, limit)
   @impl true
-  def changes({db, _, _}, after_id, filters, limit),
+  def changes({db, _, _, _}, after_id, filters, limit),
     do: SQLite.changes(db, after_id, filters, limit)
 
   @impl true
-  def snapshot({db, _, _}, filters, limit), do: SQLite.snapshot(db, filters, limit)
+  def snapshot({db, _, _, _}, filters, limit), do: SQLite.snapshot(db, filters, limit)
   @impl true
-  def delete({db, _, _}, id), do: SQLite.delete(db, id)
+  def delete({db, _, _, _}, id), do: SQLite.delete(db, id)
   @impl true
-  def close({db, _, _}), do: SQLite.close(db)
+  def close({db, _, _, _}), do: SQLite.close(db)
 end
 
 defmodule GenAgentServer.TasksCrashTest do
@@ -381,12 +391,17 @@ defmodule GenAgentServer.TasksCrashTest do
     :ok
   end
 
-  defp boot(dir, at) do
+  defp boot(dir, at, extra \\ []) do
+    {before_read, extra} = Keyword.pop(extra, :before_read)
+
     store =
       {GenAgentServer.CrashingTaskStore,
-       path: Path.join(dir, "tasks.db"), trip: :atomics.new(1, []), at: at}
+       path: Path.join(dir, "tasks.db"),
+       trip: :atomics.new(1, []),
+       at: at,
+       before_read: before_read}
 
-    start_supervised!({Server, opts(task_store: store)})
+    start_supervised!({Server, opts(Keyword.put(extra, :task_store, store))})
   end
 
   defp crash_start(prompt) do
@@ -442,6 +457,77 @@ defmodule GenAgentServer.TasksCrashTest do
     assert {:ok, %{"events" => events}} = Server.task_get(task["id"])
     assert Enum.map(events, & &1["kind"]) == ~w(task.created task.stopped)
     assert {:ok, %{"state" => "done"}} = Server.task_close(task["id"], "done")
+  end
+
+  test "a task settles an evicted job after its store recovers", %{tmp_dir: dir} do
+    caller = self()
+    fault = :atomics.new(1, [])
+    :atomics.put(fault, 1, 1)
+
+    reject = fn
+      %{"state" => "stopped"} ->
+        failing? = :atomics.get(fault, 1) == 1
+        send(caller, {:settlement_attempt, failing?})
+        failing?
+
+      _ ->
+        false
+    end
+
+    boot(dir, {:reject_when, reject}, job_ttl_ms: 0)
+    %{"id" => task, "job_id" => job} = start!("slow:30000")
+    assert {:ok, _} = Server.task_update(task, state: "needs_input", question: "Which one?")
+    assert {:ok, _} = Server.cancel(job)
+    assert {:ok, _} = Server.await(job, 5_000)
+    assert_receive {:settlement_attempt, true}, 1_000
+
+    send(Server.Jobs, :sweep)
+    Server.capacity()
+    assert {:error, {:unknown_job, ^job}} = Server.get_job(job)
+    assert {:ok, [%{"id" => ^task, "state" => "needs_input"}]} = Server.task_list()
+    assert {:error, {:task_store_failed, :disk}} = Server.task_message(task, "try again")
+    assert Server.list_jobs() == []
+
+    :atomics.put(fault, 1, 0)
+    assert_receive {:settlement_attempt, false}, 3_000
+    assert {:ok, [%{"id" => ^task, "state" => "stopped"}]} = Server.task_list()
+    assert {:ok, %{"question" => nil, "events" => events}} = Server.task_get(task)
+    assert Enum.count(events, &(&1["kind"] == "task.stopped")) == 1
+  end
+
+  test "a task settles and redacts a completed job after its first store read fails", %{
+    tmp_dir: dir
+  } do
+    caller = self()
+    fault = :atomics.new(1, [])
+
+    before_read = fn id ->
+      failing? = :atomics.get(fault, 1) == 1
+      send(caller, {:settlement_read, id, failing?})
+      if failing?, do: {:error, :disk}, else: :ok
+    end
+
+    boot(dir, nil, before_read: before_read, max_concurrent: 1, job_ttl_ms: 0)
+    Process.register(self(), Server.FakeBackend.TurnObserver)
+    assert {:ok, _} = Server.start_agent("occupier", persona: "worker")
+    assert {:ok, occupied} = Server.submit("occupier", "block:occupy")
+    assert_receive {:backend_turn_started, "occupy", _}, 1_000
+    %{"id" => task, "job_id" => job} = start!("finished")
+
+    :atomics.put(fault, 1, 1)
+    assert {:ok, _} = Server.cancel(occupied)
+    assert {:ok, %{"status" => "completed"}} = Server.await(job, 5_000)
+    assert_receive {:settlement_read, ^task, true}, 1_000
+
+    send(Server.Jobs, :sweep)
+    Server.capacity()
+    assert {:error, {:unknown_job, ^job}} = Server.get_job(job)
+
+    :atomics.put(fault, 1, 0)
+    assert_receive {:settlement_read, ^task, false}, 3_000
+    assert {:ok, [%{"id" => ^task, "state" => "ready_for_review"}]} = Server.task_list()
+    assert {:ok, %{"last_report" => report}} = Server.task_get(task)
+    assert report =~ ~s(report_key "[redacted]")
   end
 
   # Finding 2: the binding outlives a restart when the agents are saved.
