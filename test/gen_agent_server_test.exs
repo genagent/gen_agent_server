@@ -1311,7 +1311,7 @@ defmodule GenAgentServerTest do
     end
 
     test "a completed job with zero retention expires on the first sweep", %{path: path} do
-      boot(path, job_ttl_ms: 0)
+      boot(path)
       {:ok, _} = GenAgentServer.start_agent("a")
       assert {:ok, %{"id" => id, "status" => "completed"}} = GenAgentServer.ask("a", "hi")
       jobs = Process.whereis(GenAgentServer.Jobs)
@@ -1323,7 +1323,7 @@ defmodule GenAgentServerTest do
         assert state.expiry_clock == (&System.os_time/1)
         [{^id, job, private}] = :ets.lookup(state.table, id)
         :ets.insert(state.table, {id, %{job | "finished_at" => finished_at}, private})
-        %{state | expiry_clock: fn :millisecond -> finished_ms end}
+        %{state | ttl: 0, expiry_clock: fn :millisecond -> finished_ms end}
       end)
 
       send(jobs, :sweep)
