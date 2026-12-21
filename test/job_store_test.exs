@@ -866,10 +866,13 @@ defmodule GenAgentServer.JobStoreTest do
     late_reply = make_ref()
 
     # Start the arbiters without handing either submission to the writer.
-    {_, early_claim} =
+    {early_arbiter, early_claim} =
       Writer.start_arbiter(claims, "job_early", {self(), early_reply}, {jobs, table}, 0)
 
+    early_monitor = Process.monitor(early_arbiter)
     assert_receive {^early_reply, {:error, :job_store_unavailable}}, 2_000
+    assert_receive {:DOWN, ^early_monitor, :process, ^early_arbiter, reason}, 2_000
+    assert reason in [:normal, :noproc]
     assert {:ok, []} = Writer.load(writer_name())
     assert :ets.member(claims, early_claim)
 
