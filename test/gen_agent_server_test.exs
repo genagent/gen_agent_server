@@ -1310,12 +1310,12 @@ defmodule GenAgentServerTest do
       assert {:error, {:unknown_agent, "zzz"}} = GenAgentServer.submit("zzz", "hi")
     end
 
-    test "terminal jobs expire", %{path: path} do
+    test "a completed job with zero retention expires on the first sweep", %{path: path} do
       boot(path, job_ttl_ms: 0)
       {:ok, _} = GenAgentServer.start_agent("a")
-      {:ok, id} = GenAgentServer.ask("a", "hi") |> then(fn {:ok, j} -> {:ok, j["id"]} end)
+      assert {:ok, %{"id" => id, "status" => "completed"}} = GenAgentServer.ask("a", "hi")
       send(Process.whereis(GenAgentServer.Jobs), :sweep)
-      Process.sleep(50)
+      GenAgentServer.capacity()
       assert {:error, {:unknown_job, ^id}} = GenAgentServer.get_job(id)
       assert GenAgentServer.usage()["total"]["jobs"] == %{"completed" => 1}
     end

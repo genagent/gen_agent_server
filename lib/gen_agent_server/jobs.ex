@@ -780,7 +780,8 @@ defmodule GenAgentServer.Jobs do
   end
 
   def handle_info(:sweep, s) do
-    cutoff = now_ms() - s.ttl
+    # The terminal timestamps come from DateTime.utc_now(), which uses the OS clock.
+    cutoff = System.os_time(:millisecond) - s.ttl
 
     terminal =
       for {id, %{"status" => st, "finished_at" => f}, _} <- :ets.tab2list(s.table),
