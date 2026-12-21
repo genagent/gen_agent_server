@@ -103,7 +103,8 @@ defmodule GenAgentServer.Tasks do
           ref: ref,
           server: Keyword.fetch!(opts, :server),
           report_tool: Keyword.fetch!(opts, :report_tool),
-          retry_outcomes: %{}
+          retry_outcomes: %{},
+          retry_lookups: %{}
         }
 
         recover(s)
@@ -157,17 +158,39 @@ defmodule GenAgentServer.Tasks do
     end
   end
 
-  def handle_info({:task_retry_decided, task_id, job_id} = notification, s) do
-    result =
-      with {:ok, %{"pending_retry_job" => ^job_id} = task} <- s.mod.get(s.ref, task_id) do
-        resolve_retry(s, task)
-      end
+  def handle_info({:task_retry_decided, task_id, retry}, s),
+    do: {:noreply, queue_retry_lookup(s, task_id, retry, 0)}
 
-    if match?({:error, _}, result) do
-      Process.send_after(self(), notification, @retry_outcome_delay_ms)
+  def handle_info({:start_retry_lookup, task_id, retry, token} = message, s) do
+    if s.retry_lookups[retry] == token do
+      case Process.whereis(Module.concat(s.server, Jobs)) do
+        nil -> Process.send_after(self(), message, @retry_outcome_delay_ms)
+        jobs -> GenAgentServer.Jobs.lookup_task_retry(jobs, retry, task_id, token)
+      end
     end
 
     {:noreply, s}
+  end
+
+  def handle_info({:task_retry_lookup, task_id, retry, token, status}, s) do
+    if s.retry_lookups[retry] == token do
+      s = %{s | retry_lookups: Map.delete(s.retry_lookups, retry)}
+
+      result =
+        with {:ok, %{"pending_retry_job" => ^retry} = task} <- s.mod.get(s.ref, task_id),
+             {:ok, task} <- reconcile_retry(s, task, retry, fn -> status end) do
+          recover(s, task, job(s, task["job_id"]))
+        end
+
+      s =
+        if match?({:error, _}, result),
+          do: queue_retry_lookup(s, task_id, retry, @retry_outcome_delay_ms),
+          else: s
+
+      {:noreply, s}
+    else
+      {:noreply, s}
+    end
   end
 
   def handle_info({:recover_retry_stop, task_id, retry, token} = message, s) do
@@ -1357,22 +1380,28 @@ defmodule GenAgentServer.Tasks do
   end
 
   defp reconcile_retry(s, %{"pending_retry_job" => id} = task) do
+    jobs = Module.concat(s.server, Jobs)
+
+    reconcile_retry(s, task, id, fn ->
+      call(fn -> GenAgentServer.Jobs.task_retry(jobs, id, task["id"]) end)
+    end)
+  end
+
+  defp reconcile_retry(_s, task), do: {:ok, task}
+
+  defp reconcile_retry(s, task, id, lookup) do
     case Map.fetch(s.retry_outcomes, id) do
       {:ok, retry} ->
         {job, code} = retry_result(retry, task)
         link_finished_retry(s, task, job, code)
 
       :error ->
-        resolve_retained_retry(s, task, id)
+        resolve_retained_retry(s, task, id, lookup.())
     end
   end
 
-  defp reconcile_retry(_s, task), do: {:ok, task}
-
-  defp resolve_retained_retry(s, %{"job_id" => current_job} = task, id) do
-    jobs = Module.concat(s.server, Jobs)
-
-    case call(fn -> GenAgentServer.Jobs.task_retry(jobs, id, task["id"]) end) do
+  defp resolve_retained_retry(s, %{"job_id" => current_job} = task, id, status) do
+    case status do
       {:ok, %{"status" => "lost"} = job, _code} when current_job == id ->
         abandon(s, task, job)
 
@@ -1395,6 +1424,17 @@ defmodule GenAgentServer.Tasks do
 
       result ->
         result
+    end
+  end
+
+  # Delayed reconciliation must not wait on Jobs inside the Tasks process.
+  defp queue_retry_lookup(s, task_id, retry, delay) do
+    if Map.has_key?(s.retry_lookups, retry) do
+      s
+    else
+      token = make_ref()
+      Process.send_after(self(), {:start_retry_lookup, task_id, retry, token}, delay)
+      put_in(s.retry_lookups[retry], token)
     end
   end
 

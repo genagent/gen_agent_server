@@ -796,7 +796,10 @@ records whether the job carrying the key started when that job settles, is
 stopped (`task_stop`), or is abandoned on recovery. If a stop or close reaches
 the scheduler while the retry's acceptance is still pending, dispatch waits
 for the task write. A committed stop or close cancels the retry before it
-starts. A rejected task write releases the retry to run.
+starts. A rejected task write releases the retry to run. After a task
+process restart, the saved task determines whether to cancel or release a
+held retry. Recovery lookups that need to be retried run without blocking
+task lists or snapshots.
 
 If the job carrying the key is gone and there is no record of it starting,
 the next prompt gets a new key. A job adopted on recovery becomes the one

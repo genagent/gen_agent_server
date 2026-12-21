@@ -698,6 +698,32 @@ defmodule GenAgentServer.TasksCrashTest do
       end
 
     assert_receive :failed_admission_read, 1_000
+
+    jobs = Process.whereis(Server.Jobs)
+    :ok = :sys.suspend(jobs)
+
+    try do
+      wait_for(
+        fn ->
+          {:messages, messages} = Process.info(jobs, :messages)
+
+          Enum.any?(messages, fn
+            {:"$gen_call", _, {:task_retry, ^retry, _}} -> true
+            {:"$gen_cast", {:lookup_task_retry, ^retry, _, _, _}} -> true
+            _ -> false
+          end)
+        end,
+        400
+      )
+
+      reader = Task.async(fn -> {Server.task_list(), Server.task_changes()} end)
+
+      assert {:ok, {{:ok, [%{"state" => "stopped"}]}, {:ok, %{"snapshot" => _}}}} =
+               Task.yield(reader, 500)
+    after
+      :ok = :sys.resume(jobs)
+    end
+
     wait_for(fn -> match?({:ok, [%{"state" => "working"}]}, Server.task_list()) end, 400)
     assert {:ok, %{"job_id" => ^retry}} = Server.task_get(task["id"])
     {:ok, _} = Server.cancel(busy)
@@ -898,6 +924,52 @@ defmodule GenAgentServer.TasksCrashTest do
 
     assert {:ok, %{"job_id" => follow_up}} = Server.task_message(task["id"], "follow up")
     refute follow_up == retry
+  end
+
+  test "delayed recovery settles the previous job when a reserved retry was never submitted", %{
+    tmp_dir: dir
+  } do
+    test = self()
+    phase = :atomics.new(1, [])
+
+    reject = fn task, _events ->
+      case {task["state"], :atomics.get(phase, 1)} do
+        {"stopped", 1} ->
+          send(test, :rejected_settlement)
+          true
+
+        {"working", 2} ->
+          :atomics.put(phase, 1, 3)
+          send(test, :rejected_abandonment)
+          true
+
+        _ ->
+          false
+      end
+    end
+
+    boot(dir, {:reject_when, reject}, max_concurrent: 1)
+    assert {:ok, _} = Server.start_agent("other", persona: "worker")
+    assert {:ok, _} = Server.submit("other", "slow:30000")
+    task = start!("first")
+    :atomics.put(phase, 1, 1)
+    assert {:ok, _} = Server.cancel(task["job_id"])
+    assert_receive :rejected_settlement, 1_000
+    assert :ok = Supervisor.terminate_child(Server, Server.Tasks)
+
+    # A task survives a crash after persisting the retry ID but before submitting it.
+    {:ok, db} = Server.TaskStore.SQLite.init(path: Path.join(dir, "tasks.db"))
+    assert {:ok, %{"state" => "working"} = record} = Server.TaskStore.SQLite.get(db, task["id"])
+    record = Map.put(record, "pending_retry_job", Server.Jobs.new_id())
+    assert :ok = Server.TaskStore.SQLite.commit(db, record, [])
+    Server.TaskStore.SQLite.close(db)
+
+    :atomics.put(phase, 1, 2)
+    assert {:ok, _} = Supervisor.restart_child(Server, Server.Tasks)
+    assert_receive :rejected_abandonment, 1_000
+
+    wait_for(fn -> match?({:ok, [%{"state" => "stopped"}]}, Server.task_list()) end, 400)
+    assert {:ok, %{"snapshot" => %{"tasks" => [%{"state" => "stopped"}]}}} = Server.task_changes()
   end
 
   test "an evicted retry stays pending until its link and result are saved together", %{

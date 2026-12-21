@@ -45,6 +45,9 @@ defmodule GenAgentServer.Jobs do
 
   def task_retry(name, id, task_id), do: GenServer.call(name, {:task_retry, id, task_id})
 
+  def lookup_task_retry(jobs, id, task_id, token),
+    do: GenServer.cast(jobs, {:lookup_task_retry, id, task_id, self(), token})
+
   def hold_retry_stop(name, id, task_id, token),
     do: GenServer.call(name, {:hold_retry_stop, id, task_id, token})
 
@@ -358,15 +361,7 @@ defmodule GenAgentServer.Jobs do
   end
 
   def handle_call({:task_retry, id, task_id}, _from, s) do
-    result =
-      case {row(s, id), s.accepting[id]} do
-        {_, %{retry_stop: _, priv: %{task_id: ^task_id}}} -> :accepting
-        {[{^id, job, %{task_id: ^task_id} = priv}], _} -> {:ok, job, priv[:error_code]}
-        {[], %{priv: %{task_id: ^task_id}}} -> :accepting
-        _ -> :missing
-      end
-
-    {:reply, result, s}
+    {:reply, retry_status(s, id, task_id), s}
   end
 
   def handle_call({:hold_retry_stop, id, task_id, token}, {owner, _}, s) do
@@ -581,6 +576,11 @@ defmodule GenAgentServer.Jobs do
   # From a subscribe call that exited in the caller (a timeout, say).
   @impl true
   def handle_cast({:unsubscribe_changes, pid, ref}, s), do: {:noreply, unsubscribe(s, pid, ref)}
+
+  def handle_cast({:lookup_task_retry, id, task_id, pid, token}, s) do
+    send(pid, {:task_retry_lookup, task_id, id, token, retry_status(s, id, task_id)})
+    {:noreply, s}
+  end
 
   def handle_cast({:finish_retry_stop, id, token, cancel?}, s) do
     case s.accepting[id] do
@@ -873,6 +873,15 @@ defmodule GenAgentServer.Jobs do
   def handle_info(_msg, s), do: {:noreply, s}
 
   # ----------------------------------------------------------------- helpers
+  defp retry_status(s, id, task_id) do
+    case {row(s, id), s.accepting[id]} do
+      {_, %{retry_stop: _, priv: %{task_id: ^task_id}}} -> :accepting
+      {[{^id, job, %{task_id: ^task_id} = priv}], _} -> {:ok, job, priv[:error_code]}
+      {[], %{priv: %{task_id: ^task_id}}} -> :accepting
+      _ -> :missing
+    end
+  end
+
   defp new_job_id(s) do
     id = new_id()
 
