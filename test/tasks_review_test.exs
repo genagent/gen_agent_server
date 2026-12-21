@@ -2152,6 +2152,7 @@ defmodule GenAgentServer.TasksCrashTest do
                      1_000
 
       refute_received :closed_read_timed_out
+      :sys.get_state(tasks)
       refute_received :checked_open_task
       assert Server.agent_incarnation(agent) == replacement
     after
