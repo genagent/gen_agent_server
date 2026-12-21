@@ -140,13 +140,15 @@ defmodule GenAgentServer.Tasks do
   # relabelled out of the scope while the update runs does not stop it.
   # `lookups` were read by the caller before its request waited here
   # (update_lookups/3), which is the "read once, at the start" of an update.
-  def handle_call({:update, id, attrs, role, sessions, lookups}, _from, s) do
+  def handle_call({:update, id, attrs, role, sessions, {_, _, table} = lookups}, _from, s) do
     key = attrs["report_key_hash"]
 
     reply =
       with {:ok, task, reach} <- fetch_own(s, id, role, sessions, key, lookups),
            :ok <- open(task),
            {:ok, new} <- apply_update(s, task, attrs),
+           # Settlement can wait on the store while the agent is retired.
+           :ok <- current_launch(task, table),
            {:ok, new} <- save(s, task, new) do
         {:ok, own_public(s, new, role, sessions, reach)}
       end

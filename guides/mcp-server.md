@@ -753,9 +753,9 @@ same limit; a caller held to its session agent's task gets `parent_id` as
 relabelled out of a scope while that update runs does not stop it. That read
 (and, for `session_agent:`, the bound agent's launch) happens in the caller's
 own process before it reaches the task process, so an update waiting on a
-stalled agent manager does not hold up other task calls. Once a restricted
-update reaches the task process, it rechecks the agent incarnation without
-waiting on the manager.
+stalled agent manager does not hold up other task calls. A restricted
+update checks the agent incarnation when it reads the task and again before
+saving the report. These checks run without waiting on the manager.
 
 The first prompt's closing line names the tool to report with: `task_update`,
 or the `:task_report_tool` library option when an embedding application
