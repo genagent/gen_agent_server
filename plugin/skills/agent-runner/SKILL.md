@@ -41,8 +41,9 @@ job. Wait again on the same ID to avoid duplicating work. Check
 `job.status` before using `job.result.text` or any reported
 `job.result.usage`. Verify the relevant changes and tests independently.
 If an agent is configured for structured output, give `run` or `submit`
-an `output_contract` with `source` (`final_message` for Codex JSON,
-`structured_output` for Claude's native payload) and an object `schema`.
+a contract, for example `{"output_contract":{"source":"final_message","schema":{"type":"object"}}}`
+for Codex JSON. Set the source to `"structured_output"` for Claude's native
+payload and specify the properties you expect in the schema.
 Read validated data from `job.result.structured`. A completed job can
 carry `job.result.structured_error`; check the job before deciding how
 to proceed. Schema validation checks the shape of a report. Verify the
