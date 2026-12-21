@@ -72,6 +72,8 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
   """
   use Mix.Task
 
+  @compile {:no_warn_undefined, GenAgentServer.MCP}
+
   @switches [
     stdio: :boolean,
     http: :boolean,
@@ -101,6 +103,14 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
        do: Application.put_env(:claude_wrapper, :runner, ClaudeWrapper.Runner.Forcola)
   end
 
+  defp require_mcp!(:bridge), do: :ok
+
+  defp require_mcp!(_mode) do
+    unless Code.ensure_loaded?(GenAgentServer.MCP) do
+      Mix.raise("serving MCP over stdio or HTTP requires the optional :snodo dependency")
+    end
+  end
+
   @impl true
   def run(argv) do
     {opts, _rest} = OptionParser.parse!(argv, strict: @switches)
@@ -115,6 +125,7 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
         true -> {:stdio, nil}
       end
 
+    require_mcp!(mode)
     use_leak_free_claude_runner()
 
     # stdout is the MCP wire in stdio modes: keep Mix and Logger off it.
