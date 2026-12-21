@@ -52,6 +52,11 @@ defmodule GenAgentServer.RemoteTest do
     assert {"ready\n", 0} = Remote.run(release, ["status"], timeout_ms: 1_000)
   end
 
+  test "an RPC budget above the BEAM receive limit still allows a reply", %{dir: dir} do
+    release = script(dir, "slow", "sleep 0.1\nprintf 'ready\\n'")
+    assert {"ready\n", 0} = Remote.run(release, ["status"], timeout_ms: 5_000_000_000)
+  end
+
   test "control and ask commands use separate wait limits", %{dir: dir} do
     release = script(dir, "slow", "sleep 0.1\nprintf 'ready\\n'")
     old_control = System.get_env("GEN_AGENT_SERVER_RPC_TIMEOUT_MS")

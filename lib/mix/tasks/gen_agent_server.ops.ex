@@ -24,6 +24,8 @@ defmodule Mix.Tasks.GenAgentServer.Ops do
 
   alias GenAgentServer.Ops
 
+  @default_timeout_ms 3_600_000
+
   @impl true
   def run([]) do
     Mix.Task.run("compile")
@@ -138,19 +140,27 @@ defmodule Mix.Tasks.GenAgentServer.Ops do
   end
 
   defp rpc_timeout(op, args) do
-    cond do
-      Enum.any?(op.params, &(&1.name == "wait_ms")) ->
-        case args["wait_ms"] do
-          wait when is_integer(wait) and wait >= 0 and wait <= 600_000 -> wait + 30_000
-          _ -> 30_000
-        end
+    timeout =
+      case args["timeout_ms"] do
+        timeout when is_integer(timeout) ->
+          timeout
 
-      Enum.any?(op.params, &(&1.name == "timeout_ms")) ->
-        (args["timeout_ms"] || 3_600_000) + 30_000
+        nil ->
+          has_wait? = Enum.any?(op.params, &(&1.name == "wait_ms"))
+          has_timeout? = Enum.any?(op.params, &(&1.name == "timeout_ms"))
+          if has_timeout? and not has_wait?, do: @default_timeout_ms, else: 0
 
-      true ->
-        30_000
-    end
+        _ ->
+          0
+      end
+
+    wait =
+      case args["wait_ms"] do
+        wait when is_integer(wait) and wait in 0..600_000 -> wait
+        _ -> 0
+      end
+
+    max(wait, timeout) + 30_000
   end
 
   defp release_bin! do

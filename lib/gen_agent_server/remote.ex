@@ -3,6 +3,7 @@ defmodule GenAgentServer.Remote do
 
   @control_timeout_ms 30_000
   @ask_timeout_ms 3_600_000
+  @max_receive_timeout_ms 4_294_967_295
 
   @doc false
   def expression(["--instance", instance, "cancel", id]) do
@@ -112,6 +113,7 @@ defmodule GenAgentServer.Remote do
 
   defp collect(port, os_pid, deadline, output) do
     remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+    wait = min(remaining, @max_receive_timeout_ms)
 
     receive do
       {^port, {:data, data}} ->
@@ -120,9 +122,13 @@ defmodule GenAgentServer.Remote do
       {^port, {:exit_status, status}} ->
         {output |> Enum.reverse() |> IO.iodata_to_binary(), status}
     after
-      remaining ->
-        stop_process_tree(port, os_pid)
-        {:error, :timeout}
+      wait ->
+        if remaining > wait do
+          collect(port, os_pid, deadline, output)
+        else
+          stop_process_tree(port, os_pid)
+          {:error, :timeout}
+        end
     end
   end
 
