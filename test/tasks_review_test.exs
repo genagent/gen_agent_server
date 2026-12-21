@@ -2142,14 +2142,14 @@ defmodule GenAgentServer.TasksCrashTest do
     assert {:error, {:unknown_agent, ^agent}} = Server.get_agent(agent)
   end
 
-  defp boot_close_with_failed_recovery_read(dir, before_failure \\ fn -> :ok end) do
+  defp boot_close_with_failed_recovery_read(dir, checkpoint \\ :after_write) do
     test = self()
     fail_read = :atomics.new(1, [])
 
     pause_close = fn
       %{"state" => "done"}, _events ->
         :atomics.put(fail_read, 1, 1)
-        send(test, {:close_committed, self()})
+        send(test, {:close_paused, self()})
 
         receive do
           {:EXIT, _supervisor, :shutdown} -> exit(:shutdown)
@@ -2162,25 +2162,30 @@ defmodule GenAgentServer.TasksCrashTest do
     before_read = fn id ->
       if :atomics.exchange(fail_read, 1, 0) == 1 do
         send(test, {:retirement_read_failed, id, self()})
-        before_failure.()
-        {:error, :disk}
+
+        receive do
+          :fail_recovery_read -> {:error, :disk}
+        after
+          5_000 -> flunk("the first recovery read was not released")
+        end
       else
         :ok
       end
     end
 
-    boot(dir, {:after_write, pause_close}, before_read: before_read)
+    boot(dir, {checkpoint, pause_close}, before_read: before_read)
   end
 
-  test "a Jobs restart retries retirement of an agent after its task close commits", %{
+  test "a Jobs restart holds later work while a committed close is being recovered", %{
     tmp_dir: dir
   } do
     boot_close_with_failed_recovery_read(dir)
+
     %{"id" => id, "agent" => agent} = finish!(start!("first"))
     jobs = Process.whereis(Server.Jobs)
     manager = Process.whereis(Server.Manager)
     close = Task.async(fn -> catch_exit(Server.task_close(id, "done")) end)
-    assert_receive {:close_committed, tasks}, 1_000
+    assert_receive {:close_paused, tasks}, 1_000
     assert {:ok, _} = Server.get_agent(agent)
 
     monitor = Process.monitor(tasks)
@@ -2188,24 +2193,59 @@ defmodule GenAgentServer.TasksCrashTest do
     assert_receive {:DOWN, ^monitor, :process, ^tasks, _}, 1_000
     Task.await(close)
 
-    wait_for(fn -> Server.get_agent(agent) == {:error, {:unknown_agent, agent}} end, 400)
     assert_receive {:retirement_read_failed, ^id, recovered_tasks}, 1_000
     assert recovered_tasks != tasks
     assert Process.whereis(Server.Jobs) != jobs
-    assert {:ok, %{"state" => "done"}} = Server.task_get(id)
     assert Process.whereis(Server.Manager) == manager
+
+    pending =
+      try do
+        assert {:ok, _} = Server.get_agent(agent)
+        assert {:ok, pending} = Server.submit(agent, "after close")
+        assert {:ok, %{"status" => "queued", "started_at" => nil}} = Server.get_job(pending)
+        pending
+      after
+        send(recovered_tasks, :fail_recovery_read)
+      end
+
+    assert {:ok, %{"status" => "failed", "started_at" => nil}} = Server.await(pending, 3_000)
+    assert {:ok, %{"state" => "done"}} = Server.task_get(id)
+    assert {:error, {:unknown_agent, ^agent}} = Server.get_agent(agent)
+  end
+
+  test "a Jobs restart releases a close hold when the close did not commit", %{tmp_dir: dir} do
+    boot_close_with_failed_recovery_read(dir, :before_write)
+    %{"id" => id, "agent" => agent} = finish!(start!("first"))
+    close = Task.async(fn -> catch_exit(Server.task_close(id, "done")) end)
+    assert_receive {:close_paused, tasks}, 1_000
+    monitor = Process.monitor(tasks)
+
+    Process.exit(Process.whereis(Server.Jobs), :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^tasks, _}, 1_000
+    Task.await(close)
+    assert_receive {:retirement_read_failed, ^id, recovered_tasks}, 1_000
+
+    pending =
+      try do
+        assert {:ok, pending} = Server.submit(agent, "while recovering")
+        assert {:ok, %{"status" => "queued", "started_at" => nil}} = Server.get_job(pending)
+        pending
+      after
+        send(recovered_tasks, :fail_recovery_read)
+      end
+
+    assert {:ok, %{"status" => "completed", "started_at" => started_at}} =
+             Server.await(pending, 3_000)
+
+    assert is_binary(started_at)
+    assert {:ok, %{"state" => "ready_for_review"}} = Server.task_get(id)
+    assert {:ok, _} = Server.get_agent(agent)
   end
 
   test "a close hold interrupts the running job before recovery retires the agent", %{
     tmp_dir: dir
   } do
-    boot_close_with_failed_recovery_read(dir, fn ->
-      receive do
-        :fail_recovery_read -> :ok
-      after
-        5_000 -> flunk("the first recovery read was not released")
-      end
-    end)
+    boot_close_with_failed_recovery_read(dir)
 
     %{"id" => id, "agent" => agent, "job_id" => job} = start!("slow:30000")
     wait_for(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(job)) end)
@@ -2213,7 +2253,7 @@ defmodule GenAgentServer.TasksCrashTest do
     jobs = Process.whereis(Server.Jobs)
     manager = Process.whereis(Server.Manager)
     close = Task.async(fn -> catch_exit(Server.task_close(id, "done")) end)
-    assert_receive {:close_committed, tasks}, 1_000
+    assert_receive {:close_paused, tasks}, 1_000
     trace_session = :trace.session_create(:task_close_recovery, self(), [])
     assert :ok = :sys.suspend(manager)
 

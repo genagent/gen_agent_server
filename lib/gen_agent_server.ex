@@ -132,6 +132,8 @@ defmodule GenAgentServer do
     writer = if module != GenAgentServer.JobStore.Memory, do: Module.concat(name, JobStore.Writer)
     task_store = opts[:task_store]
     tasks = if task_store, do: Module.concat(name, Tasks)
+    # The supervisor owns this table so close holds survive a Jobs restart.
+    task_close_table = if tasks, do: :ets.new(:task_close_holds, [:set, :public])
 
     children = [
       {GenAgentServer.Usage, name: usage_server(name)},
@@ -167,6 +169,7 @@ defmodule GenAgentServer do
          name: jobs(name),
          writer: writer,
          tasks: tasks,
+         task_close_table: task_close_table,
          manager: manager,
          usage: usage_server(name)
        )}

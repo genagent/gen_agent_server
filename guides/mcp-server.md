@@ -718,6 +718,9 @@ matching agent definition before it can run again. If `task_close` says the
 server did not answer in time and the outcome is unknown, read the task with
 `task_get` before retrying.
 
+If the scheduler restarts during a close, later jobs for the same agent
+incarnation stay queued until recovery resolves that close.
+
 A task belongs to the agent launch it created. A later agent with the same name
 gives no access to the task, takes no `task_message` and is not stopped by
 `task_close`. One limit: a live, context or hook `task_message` is delivered by

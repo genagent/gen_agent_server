@@ -73,6 +73,7 @@ defmodule GenAgentServer.Jobs do
     table = :ets.new(table(name), [:named_table, :set, :public, read_concurrency: true])
     Process.send_after(self(), :sweep, @sweep_ms)
     manager = Keyword.fetch!(opts, :manager)
+    task_close_table = opts[:task_close_table]
 
     state = %{
       writer: Keyword.fetch!(opts, :writer),
@@ -111,7 +112,9 @@ defmodule GenAgentServer.Jobs do
       cancelling: %{},
       pending: [],
       task_stop_holds: %{},
-      closing_agents: %{},
+      task_close_table: task_close_table,
+      closing_agents:
+        if(task_close_table, do: Map.new(:ets.tab2list(task_close_table)), else: %{}),
       inflight: %{},
       busy: MapSet.new(),
       refs: %{},
@@ -386,6 +389,7 @@ defmodule GenAgentServer.Jobs do
   def handle_call({:hold_task_close, task_id, agent, incarnation, token, ack}, {owner, _}, s) do
     if Process.whereis(s.tasks) == owner and not is_map_key(s.closing_agents, task_id) do
       hold = %{owner: owner, token: token, agent: agent, incarnation: incarnation, ack: ack}
+      if s.task_close_table, do: :ets.insert(s.task_close_table, {task_id, hold})
       {:reply, :ok, put_in(s.closing_agents[task_id], hold)}
     else
       {:reply, {:error, :server_unavailable}, s}
@@ -615,6 +619,7 @@ defmodule GenAgentServer.Jobs do
   def handle_cast({:finish_task_close, task_id, token}, s) do
     case s.closing_agents[task_id] do
       %{token: ^token} ->
+        if s.task_close_table, do: :ets.delete(s.task_close_table, task_id)
         s = %{s | closing_agents: Map.delete(s.closing_agents, task_id)}
         {:noreply, dispatch_pending(s)}
 
