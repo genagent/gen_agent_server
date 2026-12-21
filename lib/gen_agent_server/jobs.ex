@@ -458,21 +458,6 @@ defmodule GenAgentServer.Jobs do
     handle_call(msg, from, s)
   end
 
-  # A job the writer has accepted (its row is in the table) but whose
-  # `{:accepted}` we have not handled yet is queued before a cancel acts on
-  # it, so the cancel cannot be undone by the late `{:accepted}`. A job still
-  # being decided is not known to anyone yet.
-  def handle_call(msg, from, s)
-      when is_tuple(msg) and tuple_size(msg) in 2..3 and elem(msg, 0) == :cancel and
-             is_map_key(s.accepting, elem(msg, 1)) do
-    id = elem(msg, 1)
-    s = promote(s, id)
-
-    if is_map_key(s.accepting, id),
-      do: {:reply, {:error, {:unknown_job, id}}, s},
-      else: handle_call(msg, from, s)
-  end
-
   # A runner may cancel only jobs of agents it can reach, decided here against
   # the current target; anything else looks like an unknown job.
   # A scoped principal may cancel its own jobs, and jobs it can read: those of
@@ -510,7 +495,7 @@ defmodule GenAgentServer.Jobs do
           else: {:reply, {:error, {:unknown_job, id}}, s}
 
       _ ->
-        handle_call({:cancel, id}, from, s)
+        {:reply, {:error, {:unknown_job, id}}, s}
     end
   end
 
@@ -526,10 +511,14 @@ defmodule GenAgentServer.Jobs do
       [{_, %{"status" => st} = job, _}] when st in @terminal ->
         {:reply, {:ok, job}, s}
 
-      [{_, _job, %{ref: nil}}] ->
+      [{_, job, %{ref: nil}}] ->
         # Not dispatched yet: drop it from our queue.
-        s =
-          complete(%{s | pending: List.delete(s.pending, id)}, id, "cancelled", nil, :cancelled)
+        {admission, accepting} = Map.pop(s.accepting, id)
+        s = %{s | accepting: accepting, pending: List.delete(s.pending, id)}
+        # The writer's row can be readable before the queue notification.
+        s = if admission, do: record_submission(s, id, job), else: s
+
+        s = complete(s, id, "cancelled", nil, :cancelled)
 
         if is_map_key(s.settling, id),
           do: {:noreply, add_canceller(s, id, from)},
@@ -952,19 +941,18 @@ defmodule GenAgentServer.Jobs do
   defp claims_id(nil), do: nil
   defp claims_id(writer), do: :ets.whereis(Writer.claims(writer))
 
-  # Queue a job the writer accepted, once: its row is in the table. A row
-  # something here already settled (it was read and acted on before we
-  # heard) stays as it is and is not queued again.
+  # Only the writer's notification can release a job to dispatch. A cancel
+  # can settle an already readable row while its outcome write is still out.
   defp promote(s, id) do
-    with %{} = entry <- s.accepting[id],
-         [{_, job, _}] <- :ets.lookup(s.table, id) do
-      s = %{s | accepting: Map.delete(s.accepting, id)}
+    {entry, accepting} = Map.pop(s.accepting, id)
+    s = %{s | accepting: accepting}
 
-      if job["status"] in @terminal,
-        do: s,
-        else: accept(s, id, entry.job, entry.priv)
-    else
-      _ -> s
+    case {entry, row(s, id)} do
+      {%{} = entry, [{_, %{"status" => status}, _}]} when status not in @terminal ->
+        accept(s, id, entry.job, entry.priv)
+
+      _ ->
+        s
     end
   end
 
@@ -972,9 +960,13 @@ defmodule GenAgentServer.Jobs do
   # have put it there already) and the queue.
   defp accept(s, id, job, priv) do
     :ets.insert(s.table, {id, job, priv})
-    emit(:submitted, job, %{system_time: System.system_time()})
-    s = record_change(s, id, "queued")
+    s = record_submission(s, id, job)
     dispatch_pending(%{s | pending: s.pending ++ [id]})
+  end
+
+  defp record_submission(s, id, job) do
+    emit(:submitted, job, %{system_time: System.system_time()})
+    record_change(s, id, "queued")
   end
 
   # Terminal bookkeeping shared by dispatched and never-dispatched jobs.

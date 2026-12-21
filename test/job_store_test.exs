@@ -329,6 +329,7 @@ defmodule GenAgentServer.JobStoreTest do
     {:ok, completed} = Server.ask(@agent, "priced", label: "private")
     {:ok, failed} = Server.ask(@agent, "provider-error", actor: :runner)
     {:ok, running} = Server.submit(@agent, "slow:15000", actor: :runner)
+    wait_until(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(running)) end)
     {:ok, queued} = Server.submit(@agent, "pending")
     {:ok, cancelled} = Server.cancel(queued)
     {:ok, _} = Server.cancel(running)
@@ -341,6 +342,7 @@ defmodule GenAgentServer.JobStoreTest do
     refute Map.has_key?(hd(projected), "result")
     assert Enum.at(projected, 1)["error"] == "backend_error"
     {:ok, abandoned} = Server.submit(@agent, "slow:15000")
+    wait_until(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(abandoned)) end)
     drain()
     assert Enum.count(File.stream!(path)) == 13
     assert Bitwise.band(File.stat!(path).mode, 0o777) == 0o600
@@ -797,6 +799,71 @@ defmodule GenAgentServer.JobStoreTest do
 
   # #209: acceptance is decided outside Jobs, so its mailbox cannot delay or
   # overturn the caller's answer.
+  test "the durable writer sends submit success before its dispatch notice", %{path: path} do
+    name = writer_name()
+    start_supervised!({Writer, name: name, store: {Server.JobStore.File, path: path}})
+    table = :ets.new(:job_admission, [:public])
+    claims = :ets.whereis(Writer.claims(name))
+    id = "job_order_fixture"
+    job = %{"id" => id, "status" => "queued"}
+
+    private = %{
+      created_by: :admin,
+      incarnation: nil,
+      revision: nil,
+      target_ephemeral: false,
+      task: false
+    }
+
+    reply_ref = make_ref()
+    from = {self(), reply_ref}
+    {arbiter, claim} = Writer.start_arbiter(claims, id, from, {self(), table}, 5_000)
+
+    # Both recipients are this process so the writer's send order is observable.
+    Writer.accept(name, %{
+      id: id,
+      job: job,
+      priv: private,
+      from: from,
+      row: {id, job, private},
+      table: table,
+      jobs: self(),
+      arbiter: arbiter,
+      claim: claim
+    })
+
+    first =
+      receive do
+        {^reply_ref, _} = message -> message
+        {:accepted, ^id} = message -> message
+      after
+        2_000 -> flunk("durable writer sent neither admission message")
+      end
+
+    assert first == {reply_ref, {:ok, id}}
+    assert_receive {:accepted, ^id}
+    assert [{^id, ^job, ^private}] = :ets.lookup(table, id)
+  end
+
+  test "a deadline cannot declare refusal after the writer has exited", %{path: path} do
+    name = writer_name()
+    start_supervised!({Writer, name: name, store: {Server.JobStore.File, path: path}})
+    claims = :ets.whereis(Writer.claims(name))
+    table = :ets.new(:job_admission, [:public])
+    reply_ref = make_ref()
+    id = "job_writer_exit_fixture"
+    assert :ok = stop_supervised(Writer)
+
+    {old_arbiter, _claim} =
+      Writer.start_arbiter(claims, id, {self(), reply_ref}, {self(), table}, 0)
+
+    monitor = Process.monitor(old_arbiter)
+    assert_receive {:DOWN, ^monitor, :process, ^old_arbiter, reason}, 2_000
+    assert reason in [:normal, :noproc]
+    refute_received {^reply_ref, _}
+    refute_received {:accept_refused, ^id}
+  end
+
   test "a write that lands in time answers the caller while Jobs is suspended", %{
     opts: opts,
     path: path
@@ -1013,30 +1080,93 @@ defmodule GenAgentServer.JobStoreTest do
     path: path
   } do
     stalled(opts, path, 5000)
+    assert {:ok, subscription, _} = Server.subscribe_job_changes()
+    handler = make_ref()
+
+    :ok =
+      :telemetry.attach(handler, [:gen_agent_server, :job, :started], &__MODULE__.event/4, self())
+
+    on_exit(fn -> :telemetry.detach(handler) end)
     stall()
     submitter = Task.async(fn -> Server.submit(@agent, "slow:200") end)
     assert_receive {:saving, writer}, 2000
     [id] = Map.keys(:sys.get_state(Server.Jobs).accepting)
     jobs = Process.whereis(Server.Jobs)
     :sys.suspend(jobs)
-    # The cancel is ahead of the writer's {:accepted} in Jobs' mailbox.
-    canceller = Task.async(fn -> Server.cancel(id) end)
-    wait_until(fn -> Process.info(jobs, :message_queue_len) |> elem(1) >= 1 end)
-    release(writer)
-    assert {:ok, ^id} = Task.await(submitter, 2000)
-    :sys.resume(jobs)
 
-    # Jobs queues the job first (and may dispatch it), then cancels it.
-    assert {:ok, %{"status" => st}} = Task.await(canceller)
-    assert st in ["cancelled", "cancelling", "interrupted"]
-    assert {:ok, %{"status" => final}} = Server.await(id, 2000)
-    assert final in ["cancelled", "interrupted"]
-    # The late {:accepted} does not bring it back.
-    Process.sleep(400)
-    assert {:ok, %{"status" => ^final}} = Server.get_job(id)
+    canceller =
+      try do
+        # The cancel is ahead of the writer's {:accepted} in Jobs' mailbox.
+        canceller = Task.async(fn -> Server.cancel(id) end)
+        wait_until(fn -> Process.info(jobs, :message_queue_len) |> elem(1) >= 1 end)
+        release(writer)
+        assert {:ok, ^id} = Task.await(submitter, 2000)
+        canceller
+      after
+        :sys.resume(jobs)
+      end
+
+    # The late {:accepted} cannot dispatch the cancelled job.
+    assert {:ok, %{"status" => "cancelled", "started_at" => nil}} = Task.await(canceller)
+    assert {:ok, %{"status" => "cancelled", "started_at" => nil}} = Server.await(id, 2000)
+    assert {:ok, %{"status" => "cancelled", "started_at" => nil}} = Server.get_job(id)
+    assert_receive {:job_change, ^subscription, %{"id" => ^id, "status" => first}}
+    assert first == "queued"
+    assert_receive {:job_change, ^subscription, %{"id" => ^id, "status" => next}}
+    assert next == "cancelled"
+    drain()
+    refute_received {:job_change, ^subscription, %{"id" => ^id}}
+    refute_received {:started, ^id}
+
+    assert Enum.map(File.stream!(path), &JSON.decode!(&1)["put"]["job"]["status"]) ==
+             ~w(queued cancelled)
+
     assert Process.whereis(Server.Jobs) == jobs
     assert :sys.get_state(jobs).accepting == %{}
     assert :ets.info(GenAgentServer.JobStore.Writer.claims(writer_name()), :size) == 0
+  end
+
+  test "a runner cannot cancel an admission before its authorization row exists", %{
+    opts: opts,
+    path: path
+  } do
+    stalled(opts, path, 5000)
+    writer = Process.whereis(writer_name())
+    assert is_pid(writer)
+
+    {submitter, id} =
+      try do
+        stall()
+        submitter = Task.async(fn -> Server.submit(@agent, "pending admission") end)
+        assert_receive {:saving, ^writer}, 2000
+        jobs = Process.whereis(Server.Jobs)
+        assert [id] = Map.keys(:sys.get_state(jobs).accepting)
+        assert {:error, {:unknown_job, ^id}} = Server.get_job(id)
+        assert_runner_cancel_denied(jobs, id)
+        {submitter, id}
+      after
+        release(writer)
+      end
+
+    assert {:ok, ^id} = Task.await(submitter)
+    assert {:ok, %{"status" => "completed"}} = Server.await(id, 2000)
+  end
+
+  defp assert_runner_cancel_denied(jobs, id) do
+    handler = {Server.Jobs, :handle_call, 3}
+    pattern = [{[{:cancel, id}, :_, :_], [], []}]
+    session = :trace.session_create(:runner_cancel, self(), [])
+
+    try do
+      assert 1 = :trace.function(session, handler, pattern, [:local])
+      assert 1 = :trace.process(session, jobs, true, [:call])
+      assert {:error, {:unknown_job, ^id}} = Server.cancel(id, actor: :runner)
+      trace = :trace.delivered(session, jobs)
+      assert_receive {:trace_delivered, ^jobs, ^trace}, 1_000
+      refute_received {:trace, ^jobs, :call, {Server.Jobs, :handle_call, [{:cancel, ^id}, _, _]}}
+    after
+      :trace.session_destroy(session)
+    end
   end
 
   test "a cancel waiting on an outcome write answers by its deadline with the job as it stands",
