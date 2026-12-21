@@ -117,10 +117,7 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
         true -> {:stdio, nil}
       end
 
-    if mode != :bridge and not Code.ensure_loaded?(GenAgentServer.MCP) do
-      Mix.raise("serving MCP over stdio or HTTP requires the optional :snodo dependency")
-    end
-
+    require_mcp!(mode)
     use_leak_free_claude_runner()
 
     # stdout is the MCP wire in stdio modes: keep Mix and Logger off it.
@@ -150,6 +147,14 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
 
   # One branch per command-line option.
   # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
+  defp require_mcp!(:bridge), do: :ok
+
+  defp require_mcp!(_mode) do
+    unless Code.ensure_loaded?(GenAgentServer.MCP) do
+      Mix.raise("serving MCP over stdio or HTTP requires the optional :snodo dependency")
+    end
+  end
+
   defp serve_http(opts) do
     config = server_config(opts)
     runtime = GenAgentServer.MCP.runtime_for_tools(tool_policy(config))
