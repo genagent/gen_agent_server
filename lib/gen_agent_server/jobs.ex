@@ -281,6 +281,7 @@ defmodule GenAgentServer.Jobs do
           # read the agent's labels when the job was submitted.
           runner_labels: target[:runner_access] == true,
           prompt: prompt,
+          output_contract: meta[:output_contract],
           incarnation: target.incarnation,
           target_ephemeral: target.ephemeral,
           task: target[:task] == true,
@@ -582,17 +583,8 @@ defmodule GenAgentServer.Jobs do
     {:noreply, s}
   end
 
-  def handle_info({:gen_agent, :completion, _name, ref, {:ok, resp}}, s) do
-    result = %{
-      "text" => resp.text,
-      "usage" => jsonable(resp.usage),
-      "duration_ms" => resp.duration_ms,
-      "model" => resp.model,
-      "session_id" => resp.session_id
-    }
-
-    {:noreply, settle(s, ref, "completed", result, nil)}
-  end
+  def handle_info({:gen_agent, :completion, _name, ref, {:ok, resp}}, s),
+    do: {:noreply, settle(s, ref, "completed", resp, nil)}
 
   def handle_info({:gen_agent, :completion, _name, ref, {:error, reason}}, s) do
     # The managed agent's pre_turn hook skips only for an unavailable cwd.
@@ -947,10 +939,13 @@ defmodule GenAgentServer.Jobs do
 
   defp tool_name(_), do: "?"
 
-  defp settle(s, ref, status, result, error) do
+  defp settle(s, ref, status, response, error) do
     case Map.pop(s.refs, ref) do
-      {nil, _} -> s
-      {id, refs} -> %{s | refs: refs} |> complete(id, status, result, error) |> dispatch_pending()
+      {nil, _} ->
+        s
+
+      {id, refs} ->
+        %{s | refs: refs} |> complete(id, status, response, error) |> dispatch_pending()
     end
   end
 
@@ -986,8 +981,8 @@ defmodule GenAgentServer.Jobs do
   # Callers run dispatch_pending/1 afterwards when a slot may have freed.
   # The slot frees now; the outcome is announced (feed, tasks, waiters,
   # cancellers) once its write is acknowledged.
-  defp complete(s, id, status, result, error) do
-    {job, priv, written?} = finish(s, id, status, result, error)
+  defp complete(s, id, status, response, error) do
+    {job, priv, written?} = finish(s, id, status, response, error)
 
     if s.writer && priv.ref && !priv.target_ephemeral,
       do: GenServer.cast(s.manager, {:settled, self(), id})
@@ -1463,9 +1458,10 @@ defmodule GenAgentServer.Jobs do
     written?
   end
 
-  defp finish(s, id, status, result, error) do
+  defp finish(s, id, status, response, error) do
     [{_, job, priv}] = :ets.lookup(s.table, id)
 
+    result = job_result(response, priv[:output_contract])
     usage = get_in(result, ["usage"]) || priv.usage
 
     cost = priv.cost_usd || cost_usd(usage)
@@ -1496,7 +1492,12 @@ defmodule GenAgentServer.Jobs do
 
     measurements = if cost, do: Map.put(measurements, :cost_usd, cost), else: measurements
 
-    priv = Map.put(%{priv | prompt: nil}, :error_code, error_code(status, error))
+    priv =
+      priv
+      |> Map.delete(:output_contract)
+      |> Map.put(:prompt, nil)
+      |> Map.put(:error_code, error_code(status, error))
+
     # VM shutdown can stop agents before Jobs, producing synthetic failures
     # for both active and pending work. Leave those records unsettled.
     # Settlement is an acknowledged write, handed to the writer; complete/5
@@ -1509,6 +1510,20 @@ defmodule GenAgentServer.Jobs do
     unless written?, do: :ets.insert(s.table, {id, job, priv})
     emit(:finished, job, measurements)
     {job, priv, written?}
+  end
+
+  defp job_result(nil, _contract), do: nil
+
+  defp job_result(resp, contract) do
+    result = %{
+      "text" => resp.text,
+      "usage" => jsonable(resp.usage),
+      "duration_ms" => resp.duration_ms,
+      "model" => resp.model,
+      "session_id" => resp.session_id
+    }
+
+    GenAgentServer.OutputContract.put_result(result, contract, resp)
   end
 
   # A server-defined code for a failed job, safe to show a runner: derived

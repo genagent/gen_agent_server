@@ -25,6 +25,8 @@ defmodule GenAgentServer.PublicError do
   def describe(:invalid_cursor), do: "invalid cursor"
   def describe(:invalid_limit), do: "invalid limit"
 
+  def describe(:invalid_output_contract), do: "invalid output contract"
+
   def describe(%GenAgent.Backend.Error{kind: :session_not_found}),
     do: "the stored session no longer exists; the next turn starts a fresh session"
 

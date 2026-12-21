@@ -1,4 +1,24 @@
 if Code.ensure_loaded?(Snodo.Server) do
+  defmodule GenAgentServer.MCP.Schemas do
+    @moduledoc false
+
+    def output_contract_argument do
+      %{
+        "type" => "object",
+        "description" => "Validate structured output alongside the job's result text.",
+        "required" => ["source", "schema"],
+        "additionalProperties" => false,
+        "properties" => %{
+          "source" => %{"enum" => ["final_message", "structured_output"]},
+          "schema" => %{
+            "type" => "object",
+            "description" => "A supported subset of JSON Schema with an object at the root."
+          }
+        }
+      }
+    end
+  end
+
   # Static, public output contracts. Reading them never touches server state.
   # A change to a described shape needs a new versioned URI, not an edit in place.
   defmodule GenAgentServer.MCP.Schemas.MonitorV1 do
