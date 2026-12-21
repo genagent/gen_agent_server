@@ -85,6 +85,9 @@ defmodule GenAgentServer.OutputContractTest do
     boot()
     assert {:ok, _} = Server.start_agent(@agent)
 
+    table = GenAgentServer.FakeBackend.table()
+    existing_sessions = :ets.select(table, [{{:"$1", :_}, [], [:"$1"]}])
+
     oversized = Map.put(@report, "summary", String.duplicate("a", 65_536))
     deep = Enum.reduce(1..25, "leaf", fn _, child -> [child] end)
     deep = Map.put(@report, "summary", deep)
@@ -105,8 +108,14 @@ defmodule GenAgentServer.OutputContractTest do
       assert {:ok, %{"status" => "completed", "result" => result, "error" => nil}} =
                Server.ask(@agent, prompt, output_contract: contract(source))
 
+      expected_text =
+        case prompt do
+          "claude-output:" <> _ -> "The provider's display text."
+          "codex-output:" <> answer -> "Inspecting the files.\n\n" <> answer
+        end
+
       assert result["structured_error"] == error
-      assert is_binary(result["text"])
+      assert result["text"] == expected_text
       refute Map.has_key?(result, "structured")
     end
 
@@ -114,8 +123,8 @@ defmodule GenAgentServer.OutputContractTest do
     expected_prompts = Enum.map(cases, &elem(&1, 1)) ++ ["next"]
     session_id = result["session_id"]
 
-    assert :ets.lookup(GenAgentServer.FakeBackend.table(), session_id) ==
-             [{session_id, expected_prompts}]
+    new_sessions = table |> :ets.tab2list() |> Map.new() |> Map.drop(existing_sessions)
+    assert new_sessions == %{session_id => expected_prompts}
 
     refute Map.has_key?(result, "structured_error")
     refute Map.has_key?(result, "structured")
