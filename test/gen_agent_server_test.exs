@@ -36,15 +36,15 @@ defmodule GenAgentServerTest do
     end
   end
 
-  defp await_runner_reach_call(manager, caller, attempts \\ 200) do
+  defp await_reach_call(manager, caller, request, attempts \\ 200) do
     {:messages, messages} = Process.info(manager, :messages)
 
     queued? =
-      Enum.any?(messages, &match?({:"$gen_call", {^caller, _}, :runner_incarnations}, &1))
+      Enum.any?(messages, &match?({:"$gen_call", {^caller, _}, ^request}, &1))
 
     if not queued? and attempts > 0 do
       Process.sleep(5)
-      await_runner_reach_call(manager, caller, attempts - 1)
+      await_reach_call(manager, caller, request, attempts - 1)
     else
       assert queued?
     end
@@ -196,7 +196,7 @@ defmodule GenAgentServerTest do
 
       try do
         assert {:ok, _} = GenAgentServer.cancel(owned)
-        await_runner_reach_call(manager, wait.pid)
+        await_reach_call(manager, wait.pid, :runner_incarnations)
         send(GenAgentServer.Jobs, :sweep)
         GenAgentServer.capacity()
         assert {:error, {:unknown_job, ^owned}} = GenAgentServer.get_job(owned)
@@ -241,6 +241,44 @@ defmodule GenAgentServerTest do
 
       refute_received {:trace, ^caller, :send, {:"$gen_call", _, {:scoped_incarnations, ^scope}},
                        _}
+    end
+
+    test "a runner wait handles the scheduler disappearing during its final reach lookup" do
+      assert_wait_handles_scheduler_restart([actor: :runner], :runner_incarnations)
+    end
+
+    test "a scoped wait handles the scheduler disappearing during its final reach lookup" do
+      assert {:ok, scope} = GenAgentServer.Scope.new("batch", %{"agents" => ["held"]})
+      assert_wait_handles_scheduler_restart([scope: scope], {:scoped_incarnations, scope})
+    end
+
+    defp assert_wait_handles_scheduler_restart(opts, request) do
+      job = blocked_job("held", runner_access: true)
+      wait = Task.async(fn -> GenAgentServer.await_many([job], :all, 5_000, opts) end)
+      await_waiter_count(job, 1)
+
+      supervisor = Process.whereis(GenAgentServer)
+      manager = Process.whereis(GenAgentServer.Manager)
+      jobs = Process.whereis(GenAgentServer.Jobs)
+      monitor = Process.monitor(jobs)
+      :ok = :sys.suspend(supervisor)
+
+      try do
+        :ok = :sys.suspend(manager)
+
+        try do
+          assert {:ok, _} = GenAgentServer.cancel(job)
+          await_reach_call(manager, wait.pid, request)
+          Process.exit(jobs, :kill)
+          assert_receive {:DOWN, ^monitor, :process, ^jobs, :killed}, 1_000
+        after
+          :ok = :sys.resume(manager)
+        end
+
+        assert {:error, {:unknown_job, ^job}} = Task.await(wait)
+      after
+        :ok = :sys.resume(supervisor)
+      end
     end
   end
 

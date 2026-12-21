@@ -377,7 +377,7 @@ defmodule GenAgentServer do
   # jobs, which stay visible after their agent is disposed. A job that
   # cannot be read (evicted since it was listed) is hidden.
   defp reject_hidden(list, opts) do
-    table = GenAgentServer.Jobs.table(jobs(opts))
+    table = jobs(opts) |> GenAgentServer.Jobs.table() |> :ets.whereis()
     all? = runner_job_visibility(opts) == :all
 
     launches = job_launches(list, table)
@@ -415,11 +415,22 @@ defmodule GenAgentServer do
 
   # Selected, not looked up: a row can be large and these reads are polled.
   defp job_launches(list, table) do
-    for %{"id" => id} <- list,
-        is_binary(id),
-        launch <- :ets.select(table, launch(id)),
-        into: %{},
-        do: {id, launch}
+    read_job_table(table, %{}, fn ->
+      for %{"id" => id} <- list,
+          is_binary(id),
+          launch <- :ets.select(table, launch(id)),
+          into: %{},
+          do: {id, launch}
+    end)
+  end
+
+  defp read_job_table(:undefined, empty, _read), do: empty
+
+  defp read_job_table(table, empty, read) do
+    read.()
+  rescue
+    error in ArgumentError ->
+      if :ets.info(table) == :undefined, do: empty, else: reraise(error, __STACKTRACE__)
   end
 
   defp runner_job_visibility(opts),
@@ -1099,7 +1110,7 @@ defmodule GenAgentServer do
   end
 
   defp scoped_jobs(list, scope, opts) do
-    table = GenAgentServer.Jobs.table(jobs(opts))
+    table = jobs(opts) |> GenAgentServer.Jobs.table() |> :ets.whereis()
 
     reachable =
       try do
@@ -1109,16 +1120,20 @@ defmodule GenAgentServer do
       end
 
     # Reads only the agent name and the private row, not the whole job.
-    Enum.filter(list, fn %{"id" => id} ->
-      case :ets.select(table, [{{id, :"$1", :"$2"}, [], [{{{:map_get, "agent", :"$1"}, :"$2"}}]}]) do
-        [{agent, priv}] ->
-          priv[:principal] == scope.name or
-            (is_binary(scope.session_agent) and agent == scope.session_agent) or
-            (is_binary(priv[:incarnation]) and reachable[agent] == priv.incarnation)
+    read_job_table(table, [], fn ->
+      Enum.filter(list, fn %{"id" => id} ->
+        case :ets.select(table, [
+               {{id, :"$1", :"$2"}, [], [{{{:map_get, "agent", :"$1"}, :"$2"}}]}
+             ]) do
+          [{agent, priv}] ->
+            priv[:principal] == scope.name or
+              (is_binary(scope.session_agent) and agent == scope.session_agent) or
+              (is_binary(priv[:incarnation]) and reachable[agent] == priv.incarnation)
 
-        [] ->
-          false
-      end
+          [] ->
+            false
+        end
+      end)
     end)
   end
 
