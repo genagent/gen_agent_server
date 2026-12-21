@@ -873,14 +873,24 @@ defmodule GenAgentServer.Tasks do
   # update_lookups/3), so a stalled manager reads the same for a task that
   # exists outside it as for one that does not; and a task the caller may not
   # update is not settled.
-  defp fetch_own(s, id, role, sessions, key, {reach, bound, table}) do
+  defp fetch_own(s, id, role, sessions, key, {reach, _bound, table} = lookups) do
+    with :ok <- current_manager(table) do
+      result = fetch_update_task(s, id, role, sessions, key, lookups)
+
+      with :ok <- current_manager(table),
+           {:ok, task} <- result,
+           do: {:ok, settle(s, task), reach}
+    end
+  end
+
+  defp fetch_update_task(s, id, role, sessions, key, {reach, bound, table}) do
     with :ok <- key_shape(key),
          {:ok, %{} = task} <- s.mod.get(s.ref, id),
          true <- reach == :all or same_launch?(task, reach[task["agent"]]),
          true <- key_holder?(task, role, key),
          :ok <- own_task(task, sessions, bound),
          :ok <- current_launch(task, table) do
-      {:ok, settle(s, task), reach}
+      {:ok, task}
     else
       {:error, :server_unavailable} = error -> error
       {:error, {:unknown_task, _}} = error -> error
@@ -888,6 +898,14 @@ defmodule GenAgentServer.Tasks do
       {:error, reason} -> {:error, {:task_store_failed, reason}}
       _ -> {:error, {:unknown_task, id}}
     end
+  end
+
+  # Check before and after reading the task so an expired generation is
+  # reported consistently for existing and missing task IDs.
+  defp current_manager(nil), do: :ok
+
+  defp current_manager(table) do
+    if :ets.info(table, :owner) == :undefined, do: {:error, :server_unavailable}, else: :ok
   end
 
   # The caller's label and scope decision stays fixed, but a retired agent

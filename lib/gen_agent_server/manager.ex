@@ -421,6 +421,8 @@ defmodule GenAgentServer.Manager do
   end
 
   def handle_call({:agent_stop, n}, _f, s) when is_map_key(s.quarantined, n) do
+    :ets.delete(s.incarnation_table, n)
+
     deleted_seeds =
       if MapSet.member?(s.seed_names, n),
         do: Enum.uniq([n | s.deleted_seeds]),
@@ -433,14 +435,13 @@ defmodule GenAgentServer.Manager do
         deleted_seeds: deleted_seeds
     }
 
-    reply = save(s, :ok)
-    publish_incarnation(s, n)
-    {:reply, reply, s}
+    {:reply, save(s, :ok), s}
   end
 
   def handle_call({:agent_stop, n}, _f, s) do
     if known?(s, n) do
       persistent? = Map.has_key?(s.agents, n)
+      :ets.delete(s.incarnation_table, n)
       s = halt(n, s)
       disable_hooks(s, n)
 
@@ -612,6 +613,7 @@ defmodule GenAgentServer.Manager do
   # ran on, never a later agent that reused the name.
   def handle_call({:agent_dispose, n, inc}, _f, s) do
     if Map.has_key?(s.ephemeral, n) and s.incarnations[n] == inc do
+      :ets.delete(s.incarnation_table, n)
       s = halt(n, s)
       disable_hooks(s, n)
 
