@@ -1,5 +1,46 @@
 # Changelog
 
+## [0.8.0](https://github.com/genagent/gen_agent_server/compare/v0.7.1...v0.8.0) (2026-12-21)
+
+
+### ⚠ BREAKING CHANGES
+
+* **tasks:** runner and scoped callers of task_update must pass the task's report_key, which the worker reads in its first prompt. Runner and scoped submit, agent_notify and agent_message to task agents are refused (unknown_agent); admins steer task agents with task_message. In the Elixir API, every function taking scope: raises ArgumentError for a value that is not a GenAgentServer.Scope, and functions that do not apply a scope (message/3, hook_event/3, monitor/1, usage/1, job_changes/1, subscribe_job_changes/1, the task functions other than task_update/2, and admin writes) return {:error, {:scope_unsupported, name}} instead of running as admin.
+
+### Features
+
+* **bench:** agent bank bake-off, headless CLI vs TUI ([#221](https://github.com/genagent/gen_agent_server/issues/221)) ([3230b87](https://github.com/genagent/gen_agent_server/commit/3230b87655a961cbf5db4928adab459a01aebe45))
+* **jobs:** expose bounded event journals ([e9968b2](https://github.com/genagent/gen_agent_server/commit/e9968b2ab1cc038bb413f910d12b8e3a975c271d))
+* **jobs:** wait for any or all jobs in a set ([389d6d6](https://github.com/genagent/gen_agent_server/commit/389d6d6d6ba52264edd244a1c111dc4052b93a38))
+* **mcp:** report progress during job waits ([d662063](https://github.com/genagent/gen_agent_server/commit/d6620636e93914f3b9ed08dbaadcf54da909c093))
+* **mcp:** select listener tools at startup ([6f0206f](https://github.com/genagent/gen_agent_server/commit/6f0206fe28ef979cb2b651c1d7183f3e628fa1e6))
+* **tasks:** a per-task report key for task_update ([#232](https://github.com/genagent/gen_agent_server/issues/232)) ([c7f322e](https://github.com/genagent/gen_agent_server/commit/c7f322e0089fb71df4797a6865a5d60b9cc2ae23))
+* **tasks:** accept labels on task_start for the task agent and its jobs ([#225](https://github.com/genagent/gen_agent_server/issues/225)) ([be5955e](https://github.com/genagent/gen_agent_server/commit/be5955e2c1e17e6d823a03bda1da89b84a60fc9f))
+* **tasks:** configurable name for the worker's report tool ([#227](https://github.com/genagent/gen_agent_server/issues/227)) ([33651b9](https://github.com/genagent/gen_agent_server/commit/33651b9bffb69a85810e20e6e53b33f1dff25560))
+* **tasks:** task_message takes an expected_question ([#240](https://github.com/genagent/gen_agent_server/issues/240)) ([7275b8d](https://github.com/genagent/gen_agent_server/commit/7275b8d3b8206eea5bb9f4d7df58e9e0a4a1ee75))
+
+
+### Bug Fixes
+
+* **ci:** key Dialyzer cache by installed toolchain ([06fa016](https://github.com/genagent/gen_agent_server/commit/06fa016c16620a00ade41a258c71ac927f9e4349))
+* **jobs:** publish durable admission success before dispatch ([82e15ad](https://github.com/genagent/gen_agent_server/commit/82e15ad4d62280399861951ae211990f29c057c9))
+* **jobs:** release waiters when observation ends ([9bc1f32](https://github.com/genagent/gen_agent_server/commit/9bc1f32050ce4013120238fc472b8114d8eacae2))
+* **jobs:** retire claims after abandoned writer handoff ([8a133dd](https://github.com/genagent/gen_agent_server/commit/8a133dd644ad935254f5c7cddd34834854c7dbfb))
+* **jobs:** sync the delete of a refused acceptance record ([#233](https://github.com/genagent/gen_agent_server/issues/233)) ([13a823c](https://github.com/genagent/gen_agent_server/commit/13a823c386e056b73a1395874d50736ec520de9d))
+* **jobs:** use the job timestamp clock for expiry ([8188658](https://github.com/genagent/gen_agent_server/commit/8188658984de7499e7736b3a634d448e339af743))
+* **mcp:** keep the bridge usable in minimal installs ([04b32ee](https://github.com/genagent/gen_agent_server/commit/04b32ee157ca9ac5bbf49c0a53319fea5e839ebf))
+* **tasks:** hold queued jobs while saving a stop or close ([6be3cb5](https://github.com/genagent/gen_agent_server/commit/6be3cb595631807ddcfbe82272609545ac47a7b5))
+* **tasks:** let scoped workers report on tasks their scope reaches ([#229](https://github.com/genagent/gen_agent_server/issues/229)) ([d859352](https://github.com/genagent/gen_agent_server/commit/d859352d8d5d1822a3e2baa3fc568b86dc03eb86))
+* **tasks:** no Manager timing signal for a bound task_update ([#235](https://github.com/genagent/gen_agent_server/issues/235)) ([85cd19d](https://github.com/genagent/gen_agent_server/commit/85cd19df0175056dc3fd1717ee997c2ad55b269a))
+* **tasks:** read an update's Manager lookups in the caller ([cd4c3dc](https://github.com/genagent/gen_agent_server/commit/cd4c3dcec0f8b06d51b49148e5542c710eac7c77))
+* **tasks:** recover accepted report-key retries ([6899ce2](https://github.com/genagent/gen_agent_server/commit/6899ce2c85a46d62624deab154733e1f6a73f9b2))
+* **tasks:** redact report keys embedded in job replies ([f4fb15b](https://github.com/genagent/gen_agent_server/commit/f4fb15bb765fab3066909ef2c0370c84d01057de))
+
+
+### Performance Improvements
+
+* **tasks:** bound UTF-8 cleanup for stored reports ([e470b22](https://github.com/genagent/gen_agent_server/commit/e470b22eec865445fb8a13a8be75cad9d6f3d42a))
+
 ## [0.7.1](https://github.com/genagent/gen_agent_server/compare/v0.7.0...v0.7.1) (2026-12-19)
 
 
