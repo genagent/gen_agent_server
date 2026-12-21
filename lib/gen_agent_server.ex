@@ -128,6 +128,13 @@ defmodule GenAgentServer do
     end
 
     manager = manager(name)
+
+    {agent_store_module, _} =
+      agent_store = Keyword.get(opts, :store, {GenAgentServer.Store.Memory, []})
+
+    agent_writer =
+      if agent_store_module != GenAgentServer.Store.Memory, do: Module.concat(name, Store.Writer)
+
     {module, _} = store = Keyword.get(opts, :job_store, {GenAgentServer.JobStore.Memory, []})
     writer = if module != GenAgentServer.JobStore.Memory, do: Module.concat(name, JobStore.Writer)
     task_store = opts[:task_store]
@@ -163,9 +170,11 @@ defmodule GenAgentServer do
       # names free. The task supervisor comes first so agents stop before it.
       {Task.Supervisor, name: Module.concat(name, AgentTasks)},
       {DynamicSupervisor, name: Module.concat(name, Agents), strategy: :one_for_one},
+      {GenAgentServer.Store.Writer, name: agent_writer, store: agent_store},
       {GenAgentServer.Manager,
        opts
        |> Keyword.put(:name, manager)
+       |> Keyword.put(:store_writer, agent_writer)
        |> Keyword.put(:tasks, tasks)
        |> Keyword.put(:hooks_server, hooks_server(name))
        |> Keyword.put(:agent_supervisor, Module.concat(name, Agents))

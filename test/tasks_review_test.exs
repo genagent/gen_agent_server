@@ -2473,6 +2473,67 @@ defmodule GenAgentServer.TasksCrashTest do
     )
   end
 
+  test "a paused retirement retry leaves Manager responsive and preserves write order", %{
+    tmp_dir: dir
+  } do
+    test = self()
+    attempt = :atomics.new(1, [])
+    path = Path.join(dir, "state.json")
+
+    before_save = fn %{"agents" => agents} ->
+      case {Map.keys(agents), :atomics.get(attempt, 1)} do
+        {["unrelated"], 1} ->
+          :atomics.put(attempt, 1, 2)
+          {:error, :disk}
+
+        {["unrelated"], 2} ->
+          :atomics.put(attempt, 1, 3)
+          send(test, {:retirement_retry, self()})
+
+          receive do
+            :finish_retry -> :ok
+          after
+            5_000 -> flunk("the retirement retry was not released")
+          end
+
+        _ ->
+          :ok
+      end
+    end
+
+    store = {Server.FailingAgentStore, path: path, before_save: before_save}
+    boot(dir, nil, store: store)
+    assert {:ok, _} = Server.start_agent("unrelated", persona: "worker")
+    task = finish!(start!("first"))
+    :atomics.put(attempt, 1, 1)
+    assert {:ok, %{"state" => "done"}} = Server.task_close(task["id"], "done")
+    assert_receive {:retirement_retry, saver}, 2_000
+
+    labels = %{"group" => "new"}
+    update = Task.async(fn -> Server.update_agent("unrelated", %{"labels" => labels}) end)
+
+    read =
+      Task.async(fn ->
+        wait_for(fn ->
+          match?({:ok, %{"labels" => ^labels}}, Server.get_agent("unrelated"))
+        end)
+      end)
+
+    try do
+      assert {:ok, :ok} = Task.yield(read, 1_000)
+      assert Task.yield(update, 0) == nil
+    after
+      send(saver, :finish_retry)
+    end
+
+    assert {:ok, %{"labels" => ^labels}} = Task.await(update)
+
+    assert {:ok, %{"agents" => %{"unrelated" => %{"labels" => ^labels}} = agents}} =
+             Server.Store.File.load(path)
+
+    refute Map.has_key?(agents, task["agent"])
+  end
+
   # Finding 2: the binding outlives a restart when the agents are saved.
   test "a task keeps its agent across a restart", %{tmp_dir: dir} do
     opts =

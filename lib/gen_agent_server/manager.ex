@@ -9,6 +9,7 @@ defmodule GenAgentServer.Manager do
   require Logger
 
   alias GenAgentServer.{Backends, Labels, Persona, Scope}
+  alias GenAgentServer.Store.Writer
 
   @name_re ~r/^[a-z][a-z0-9_-]{0,47}$/
   @restart_window_ms 60_000
@@ -38,9 +39,8 @@ defmodule GenAgentServer.Manager do
 
   @impl true
   def init(opts) do
-    {store_mod, store_opts} = Keyword.get(opts, :store, {GenAgentServer.Store.Memory, []})
-    {:ok, store} = store_mod.init(store_opts)
-    {:ok, saved} = store_mod.load(store)
+    store_writer = Keyword.get_lazy(opts, :store_writer, fn -> standalone_store_writer(opts) end)
+    {:ok, saved} = Writer.load(store_writer)
 
     seeds = Keyword.get(opts, :agents, %{})
     deleted_seeds = saved["deleted_agent_seeds"] || []
@@ -72,7 +72,7 @@ defmodule GenAgentServer.Manager do
     end
 
     state = %{
-      store: {store_mod, store},
+      store_writer: store_writer,
       backends: backends,
       base: Keyword.get(opts, :base, %{}),
       scrub_env: Keyword.get(opts, :scrub_env, []),
@@ -145,11 +145,22 @@ defmodule GenAgentServer.Manager do
     {:ok, state, {:continue, {:boot, definitions}}}
   end
 
+  defp standalone_store_writer(opts) do
+    case opts[:store] do
+      {mod, _} = store when mod != GenAgentServer.Store.Memory ->
+        {:ok, writer} = Writer.start_link(store: store)
+        writer
+
+      _ ->
+        nil
+    end
+  end
+
   @impl true
   def handle_continue({:boot, definitions}, s) do
     s = migrate_personas(s)
     s = Enum.reduce(definitions, s, fn {name, attrs}, acc -> boot_agent(acc, name, attrs) end)
-    save(s)
+    if s.store_writer, do: Writer.save_at_boot(s.store_writer, snapshot(s))
     active_incarnations = Map.drop(s.incarnations, Map.keys(s.pending_task_agents))
     :ets.insert(s.incarnation_table, Map.to_list(active_incarnations))
     {:noreply, s}
@@ -207,7 +218,7 @@ defmodule GenAgentServer.Manager do
     end
   end
 
-  def handle_call({:persona_put, n, attrs}, _f, s) do
+  def handle_call({:persona_put, n, attrs}, from, s) do
     persona =
       attrs
       |> Map.take(["description", "backend", "options", "extends"])
@@ -226,14 +237,13 @@ defmodule GenAgentServer.Manager do
          {:ok, _} <- validate(s, merged, %{}),
          :ok <- valid_descendants(s, personas, n) do
       s = put_in(s.personas[n], persona)
-      reply = save(s, {:ok, %{"persona" => n, "agents_using" => agents_using(s, n)}})
-      {:reply, reply, s}
+      reply_after_save(s, from, {:ok, %{"persona" => n, "agents_using" => agents_using(s, n)}})
     else
       e -> {:reply, e, s}
     end
   end
 
-  def handle_call({:persona_delete, n}, _f, s) do
+  def handle_call({:persona_delete, n}, from, s) do
     users = %{"agents" => agents_using(s, n), "personas" => personas_extending(s, n)}
 
     cond do
@@ -245,12 +255,12 @@ defmodule GenAgentServer.Manager do
 
       true ->
         s = %{s | personas: Map.delete(s.personas, n)}
-        {:reply, save(s, :ok), s}
+        reply_after_save(s, from, :ok)
     end
   end
 
   # ------------------------------------------------------------------ agents
-  def handle_call({:agent_start, n, attrs}, _f, s) do
+  def handle_call({:agent_start, n, attrs}, from, s) do
     ephemeral? = attrs["ephemeral"] == true
     n = if ephemeral? and is_nil(n), do: "run-" <> random_id(4), else: n
     # A task chooses its agent's incarnation, so that it can record it first.
@@ -273,8 +283,8 @@ defmodule GenAgentServer.Manager do
          {:ok, s, spec} <-
            launch(n, spec, put_in(s.incarnations[n], task || random_id(6))) do
       s = if ephemeral?, do: put_in(s.ephemeral[n], spec), else: put_in(s.agents[n], spec)
-      reply = if ephemeral?, do: {:ok, n}, else: save(s, {:ok, n})
-      {:reply, reply, notify(s, n)}
+      s = notify(s, n)
+      if ephemeral?, do: {:reply, {:ok, n}, s}, else: reply_after_save(s, from, {:ok, n})
     else
       e -> {:reply, e, s}
     end
@@ -283,7 +293,7 @@ defmodule GenAgentServer.Manager do
   # Changing only labels touches no running state: the agent is not restarted,
   # its revision is kept, and it may be busy. A quarantined definition keeps
   # its new labels and stays quarantined.
-  def handle_call({:agent_update, n, %{"labels" => changes} = all}, _f, s)
+  def handle_call({:agent_update, n, %{"labels" => changes} = all}, from, s)
       when map_size(all) == 1 and not is_nil(changes) do
     if is_map_key(s.quarantined, n) do
       definition = s.quarantined[n].definition
@@ -293,7 +303,7 @@ defmodule GenAgentServer.Manager do
         s = put_in(s.quarantined[n].definition, Map.put(definition, "labels", labels))
         # The reason stays until the agent is reactivated: other parts of
         # the definition may still be invalid.
-        {:reply, save(s, {:ok, invalid_summary(n, s.quarantined[n], :admin)}), s}
+        reply_after_save(s, from, {:ok, invalid_summary(n, s.quarantined[n], :admin)})
       else
         e -> {:reply, e, s}
       end
@@ -303,9 +313,8 @@ defmodule GenAgentServer.Manager do
         spec = Map.put(spec, "labels", labels)
         s = store_spec(s, n, spec)
         reply = {:ok, describe(s, n, spec)}
-        reply = save_if_kept(s, n, reply)
         # Jobs holds the labels in its target, for scopes that select by them.
-        {:reply, reply, notify(s, n)}
+        reply_after_save_if_kept(notify(s, n), n, from, reply)
       else
         e -> {:reply, e, s}
       end
@@ -316,7 +325,7 @@ defmodule GenAgentServer.Manager do
   # and launch. On success the agent is active again; otherwise it stays
   # quarantined and unchanged. Fixing its persona and sending an empty update
   # reactivates it the same way.
-  def handle_call({:agent_update, n, changes}, _f, s) when is_map_key(s.quarantined, n) do
+  def handle_call({:agent_update, n, changes}, from, s) when is_map_key(s.quarantined, n) do
     definition = s.quarantined[n].definition
 
     definition =
@@ -336,13 +345,13 @@ defmodule GenAgentServer.Manager do
         {:ok, s, new} ->
           s = %{s | quarantined: Map.delete(s.quarantined, n)}
           s = put_in(s.agents[n], new)
-          reply = save(s, {:ok, describe(s, n, new)})
+          reply = {:ok, describe(s, n, new)}
 
           Logger.info(
             "gen_agent_server: repaired and reactivated #{GenAgentServer.PublicError.log_label(n)}"
           )
 
-          {:reply, reply, notify(s, n)}
+          reply_after_save(notify(s, n), from, reply)
 
         {:error, _} = e ->
           {:reply, e, s}
@@ -352,12 +361,13 @@ defmodule GenAgentServer.Manager do
     end
   end
 
-  def handle_call({:agent_update, n, changes}, _f, s) do
+  def handle_call({:agent_update, n, changes}, from, s) do
     # Commit any session change the running agent has already reported, and
     # persist it now: whether the update then validates, launches or rolls
     # back must not decide if a confirmed clear reaches the disk.
     before = session_of(s, n)
-    s = s |> drain_sessions(n) |> persist_session_change(n, before)
+    s = drain_sessions(s, n)
+    session_saved? = persist_session_change(s, n, before)
 
     with {:ok, spec} <- fetch_spec(s, n),
          :ok <- object(changes["options"] || %{}),
@@ -376,10 +386,8 @@ defmodule GenAgentServer.Manager do
           old_launch = s.launches[n]
           stopped = halt(n, s)
 
-          halted =
-            stopped
-            |> final_drain(n, old_launch)
-            |> persist_session_change(n, session_of(stopped, n))
+          halted = final_drain(stopped, n, old_launch)
+          persist_session_change(halted, n, session_of(stopped, n))
 
           # The drains may have advanced or cleared the stored session: build
           # the replacement's resume target from what is stored now.
@@ -395,38 +403,25 @@ defmodule GenAgentServer.Manager do
               s = %{s | revisions: Map.update(s.revisions, n, 1, &(&1 + 1))}
               s = store_spec(s, n, new)
               reply = {:ok, describe(s, n, new)}
-              reply = save_if_kept(s, n, reply)
-              {:reply, reply, notify(s, n)}
+              reply_after_save_if_kept(notify(s, n), n, from, reply)
 
             {:error, _} = e ->
               # Keep the agent on its old definition if the new one failed; any
               # session change the drains confirmed is already saved.
               s = relaunch(n, current, halted)
-              {:reply, e, notify(s, n)}
+              reply_after_writes(notify(s, n), from, e, Map.has_key?(s.agents, n))
           end
 
         {:error, _} = e ->
-          {:reply, e, notify(s, n)}
+          reply_after_writes(notify(s, n), from, e, session_saved?)
       end
     else
-      e -> {:reply, e, s}
+      e -> reply_after_writes(s, from, e, session_saved?)
     end
   end
 
   # Stops `n` only while it is still the incarnation the caller knows.
-  def handle_call({:agent_stop, n, inc}, f, s) do
-    if s.incarnations[n] == inc do
-      case handle_call({:agent_stop, n}, f, s) do
-        {:reply, {:ok, :ok, [persisted: false, warning: _]} = warning, stopped} ->
-          {:reply, warning, queue_retirement_save(stopped)}
-
-        reply ->
-          reply
-      end
-    else
-      {:reply, {:error, {:unknown_agent, n}}, s}
-    end
-  end
+  def handle_call({:agent_stop, n, inc}, from, s), do: retire_agent(s, n, inc, from)
 
   def handle_call({:incarnation, n}, _f, s), do: {:reply, s.incarnations[n], s}
 
@@ -456,48 +451,7 @@ defmodule GenAgentServer.Manager do
     {:reply, reachable, s}
   end
 
-  def handle_call({:agent_stop, n}, _f, s) when is_map_key(s.quarantined, n) do
-    :ets.delete(s.incarnation_table, n)
-
-    deleted_seeds =
-      if MapSet.member?(s.seed_names, n),
-        do: Enum.uniq([n | s.deleted_seeds]),
-        else: s.deleted_seeds
-
-    s = %{
-      s
-      | quarantined: Map.delete(s.quarantined, n),
-        incarnations: Map.delete(s.incarnations, n),
-        deleted_seeds: deleted_seeds
-    }
-
-    {:reply, save(s, :ok), s}
-  end
-
-  def handle_call({:agent_stop, n}, _f, s) do
-    if known?(s, n) do
-      persistent? = Map.has_key?(s.agents, n) or Map.has_key?(s.pending_task_agents, n)
-      :ets.delete(s.incarnation_table, n)
-      :ets.delete(s.incarnation_table, {:pending_task_agent, n})
-      s = halt(n, s)
-      disable_hooks(s, n)
-
-      s = %{
-        s
-        | agents: Map.delete(s.agents, n),
-          pending_task_agents: Map.delete(s.pending_task_agents, n),
-          ephemeral: Map.delete(s.ephemeral, n),
-          crashed: MapSet.delete(s.crashed, n),
-          restarts: Map.delete(s.restarts, n),
-          incarnations: Map.delete(s.incarnations, n)
-      }
-
-      reply = if persistent?, do: save(s, :ok), else: :ok
-      {:reply, reply, notify(s, n)}
-    else
-      {:reply, {:error, {:unknown_agent, n}}, s}
-    end
-  end
+  def handle_call({:agent_stop, n}, from, s), do: stop_agent(s, n, from, :regular)
 
   def handle_call({:agent_get, n}, f, s), do: handle_call({:agent_get, n, :admin}, f, s)
 
@@ -733,8 +687,7 @@ defmodule GenAgentServer.Manager do
   end
 
   def handle_cast({:retire_task_agent, agent, incarnation}, s) do
-    {:reply, _result, s} = handle_call({:agent_stop, agent, incarnation}, nil, s)
-    {:noreply, s}
+    retire_agent(s, agent, incarnation, nil)
   end
 
   # --------------------------------------------------------------- messages
@@ -751,12 +704,26 @@ defmodule GenAgentServer.Manager do
     do: {:noreply, apply_session_missing(s, n, backend, launch, sid, true)}
 
   def handle_info(:persist_agent_retirements, s) do
-    s = %{s | retirement_save_pending: false}
+    Writer.save(s.store_writer, snapshot(s), {self(), :retirement_retry})
+    {:noreply, s}
+  end
 
-    case save(s) do
-      :ok -> {:noreply, s}
-      {:error, _} -> {:noreply, queue_retirement_save(s)}
-    end
+  def handle_info({:agent_store_saved, :retirement_retry, result}, s) do
+    s = %{s | retirement_save_pending: false}
+    if result == :ok, do: {:noreply, s}, else: {:noreply, queue_retirement_save(s)}
+  end
+
+  def handle_info({:agent_store_saved, {from, reply, kind}, result}, s) do
+    if from, do: GenServer.reply(from, persistence_reply(result, reply))
+
+    s =
+      if kind == :retirement and result != :ok do
+        queue_retirement_save(s)
+      else
+        s
+      end
+
+    {:noreply, s}
   end
 
   def handle_info({:DOWN, mon, :process, _pid, reason}, s) do
@@ -862,8 +829,9 @@ defmodule GenAgentServer.Manager do
   end
 
   defp persist_session_change(s, n, before) do
-    if session_of(s, n) != before and Map.has_key?(s.agents, n), do: save(s)
-    s
+    changed? = session_of(s, n) != before and Map.has_key?(s.agents, n)
+    if changed?, do: save(s)
+    changed?
   end
 
   defp apply_session_missing(s, n, backend, launch, sid, save?) do
@@ -1178,7 +1146,7 @@ defmodule GenAgentServer.Manager do
     case launch(n, spec, s) do
       {:ok, s, spec} ->
         s = store_spec(s, n, spec)
-        save(s)
+        if Map.has_key?(s.agents, n), do: save(s)
         s
 
       {:error, _} ->
@@ -1635,9 +1603,83 @@ defmodule GenAgentServer.Manager do
   defp object(_), do: {:error, :options_must_be_an_object}
   defp random_id(bytes), do: :crypto.strong_rand_bytes(bytes) |> Base.encode16(case: :lower)
 
-  # Saves only for an agent that is kept (not a throwaway run agent).
-  defp save_if_kept(s, n, reply),
-    do: if(Map.has_key?(s.agents, n), do: save(s, reply), else: reply)
+  # The incarnation check also guards recovery against stopping a replacement.
+  defp retire_agent(s, n, inc, from) do
+    if s.incarnations[n] == inc,
+      do: stop_agent(s, n, from, :retirement),
+      else: reply_now(s, from, {:error, {:unknown_agent, n}})
+  end
+
+  defp stop_agent(s, n, from, kind) when is_map_key(s.quarantined, n) do
+    :ets.delete(s.incarnation_table, n)
+
+    deleted_seeds =
+      if MapSet.member?(s.seed_names, n),
+        do: Enum.uniq([n | s.deleted_seeds]),
+        else: s.deleted_seeds
+
+    s = %{
+      s
+      | quarantined: Map.delete(s.quarantined, n),
+        incarnations: Map.delete(s.incarnations, n),
+        deleted_seeds: deleted_seeds
+    }
+
+    reply_after_save(s, from, :ok, kind)
+  end
+
+  defp stop_agent(s, n, from, kind) do
+    if known?(s, n) do
+      persistent? = Map.has_key?(s.agents, n) or Map.has_key?(s.pending_task_agents, n)
+      :ets.delete(s.incarnation_table, n)
+      :ets.delete(s.incarnation_table, {:pending_task_agent, n})
+      s = halt(n, s)
+      disable_hooks(s, n)
+
+      s = %{
+        s
+        | agents: Map.delete(s.agents, n),
+          pending_task_agents: Map.delete(s.pending_task_agents, n),
+          ephemeral: Map.delete(s.ephemeral, n),
+          crashed: MapSet.delete(s.crashed, n),
+          restarts: Map.delete(s.restarts, n),
+          incarnations: Map.delete(s.incarnations, n)
+      }
+
+      s = notify(s, n)
+      if persistent?, do: reply_after_save(s, from, :ok, kind), else: reply_now(s, from, :ok)
+    else
+      reply_now(s, from, {:error, {:unknown_agent, n}})
+    end
+  end
+
+  defp reply_after_save_if_kept(s, n, from, reply) do
+    if Map.has_key?(s.agents, n),
+      do: reply_after_save(s, from, reply),
+      else: reply_now(s, from, reply)
+  end
+
+  defp reply_now(s, nil, _reply), do: {:noreply, s}
+  defp reply_now(s, _from, reply), do: {:reply, reply, s}
+
+  defp reply_after_save(s, from, reply, kind \\ :regular)
+
+  defp reply_after_save(%{store_writer: nil} = s, from, reply, _kind),
+    do: reply_now(s, from, reply)
+
+  defp reply_after_save(s, from, reply, kind) do
+    Writer.save(s.store_writer, snapshot(s), {self(), {from, reply, kind}})
+    {:noreply, s}
+  end
+
+  # A failed update can still have queued a confirmed session change.
+  defp reply_after_writes(%{store_writer: writer} = s, from, reply, true)
+       when not is_nil(writer) do
+    Writer.reply_after_saves(writer, {self(), {from, reply, :regular}})
+    {:noreply, s}
+  end
+
+  defp reply_after_writes(s, from, reply, _pending), do: reply_now(s, from, reply)
 
   defp queue_retirement_save(%{retirement_save_pending: true} = s), do: s
 
@@ -1646,26 +1688,23 @@ defmodule GenAgentServer.Manager do
     %{s | retirement_save_pending: true}
   end
 
-  defp save(s, reply) do
-    case save(s) do
-      :ok ->
-        reply
+  defp persistence_reply(:ok, reply), do: reply
 
-      {:error, reason} ->
-        result =
-          case reply do
-            :ok -> :ok
-            {:ok, value} -> value
-          end
+  defp persistence_reply({:error, reason}, reply) do
+    result =
+      case reply do
+        :ok -> :ok
+        {:ok, value} -> value
+      end
 
-        warning =
-          "change applied but not persisted: #{GenAgentServer.PublicError.describe(reason)}"
-
-        {:ok, result, [persisted: false, warning: warning]}
-    end
+    warning = "change applied but not persisted: #{GenAgentServer.PublicError.describe(reason)}"
+    {:ok, result, [persisted: false, warning: warning]}
   end
 
-  defp save(%{store: {mod, ref}} = s) do
+  defp save(%{store_writer: nil}), do: :ok
+  defp save(s), do: Writer.save(s.store_writer, snapshot(s))
+
+  defp snapshot(s) do
     agents =
       Enum.reduce(s.quarantined, Map.merge(s.agents, s.pending_task_agents), fn {name, entry},
                                                                                 acc ->
@@ -1683,21 +1722,8 @@ defmodule GenAgentServer.Manager do
         state
       end
 
-    state =
-      if s.deleted_seeds == [],
-        do: state,
-        else: Map.put(state, "deleted_agent_seeds", s.deleted_seeds)
-
-    case mod.save(ref, state) do
-      :ok ->
-        :ok
-
-      {:error, reason} ->
-        Logger.error(
-          "gen_agent_server: store save failed: #{GenAgentServer.PublicError.describe(reason)}"
-        )
-
-        {:error, reason}
-    end
+    if s.deleted_seeds == [],
+      do: state,
+      else: Map.put(state, "deleted_agent_seeds", s.deleted_seeds)
   end
 end

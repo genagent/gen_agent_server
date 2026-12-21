@@ -1,0 +1,75 @@
+defmodule GenAgentServer.Store.Writer do
+  @moduledoc false
+  use GenServer, shutdown: 30_000
+  require Logger
+
+  # The writer outlives Manager. A replacement Manager loads behind any
+  # snapshots the previous one queued.
+  def start_link(opts) do
+    case Keyword.fetch(opts, :name) do
+      {:ok, nil} -> :ignore
+      {:ok, name} -> GenServer.start_link(__MODULE__, opts, name: name)
+      :error -> GenServer.start_link(__MODULE__, opts)
+    end
+  end
+
+  def load(nil), do: {:ok, %{}}
+  def load(name), do: GenServer.call(name, :load, :infinity)
+
+  def save_at_boot(nil, _snapshot), do: :ok
+
+  def save_at_boot(name, snapshot),
+    do: GenServer.call(name, {:save, snapshot}, :infinity)
+
+  def save(name, snapshot, notify \\ nil),
+    do: GenServer.cast(name, {:save, snapshot, notify})
+
+  def reply_after_saves(name, notify), do: GenServer.cast(name, {:saved, notify})
+
+  @impl true
+  def init(opts) do
+    Process.flag(:trap_exit, true)
+    {mod, args} = Keyword.fetch!(opts, :store)
+
+    case mod.init(args) do
+      {:ok, ref} -> {:ok, {mod, ref}}
+      {:error, reason} -> {:stop, reason}
+    end
+  end
+
+  @impl true
+  def handle_call(:load, _from, {mod, ref} = store), do: {:reply, mod.load(ref), store}
+  def handle_call({:save, snapshot}, _from, store), do: {:reply, persist(store, snapshot), store}
+
+  @impl true
+  def handle_cast({:save, snapshot, notify}, store) do
+    result = persist(store, snapshot)
+    if notify, do: send_result(notify, result)
+    {:noreply, store}
+  end
+
+  def handle_cast({:saved, notify}, store) do
+    send_result(notify, :ok)
+    {:noreply, store}
+  end
+
+  @impl true
+  def handle_info({:EXIT, _pid, :normal}, store), do: {:noreply, store}
+  def handle_info({:EXIT, _pid, reason}, store), do: {:stop, reason, store}
+
+  defp send_result({pid, tag}, result), do: send(pid, {:agent_store_saved, tag, result})
+
+  defp persist({mod, ref}, snapshot) do
+    case mod.save(ref, snapshot) do
+      :ok ->
+        :ok
+
+      {:error, reason} = error ->
+        Logger.error(
+          "gen_agent_server: store save failed: #{GenAgentServer.PublicError.describe(reason)}"
+        )
+
+        error
+    end
+  end
+end
