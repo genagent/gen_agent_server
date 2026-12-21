@@ -1437,12 +1437,7 @@ defmodule GenAgentServer.Jobs do
 
             cond do
               is_map_key(s.retry_holds, id) ->
-                held =
-                  if t && t.incarnation == priv.incarnation,
-                    do: MapSet.put(held, agent),
-                    else: held
-
-                {s, [id | keep], held}
+                {s, [id | keep], hold_retry_agent(held, agent, t, priv.incarnation)}
 
               is_nil(t) or t.incarnation != priv.incarnation ->
                 {complete(s, id, "failed", nil, {:agent_gone, agent}), keep, held}
@@ -1471,6 +1466,11 @@ defmodule GenAgentServer.Jobs do
 
     %{s | pending: Enum.reverse(keep)}
   end
+
+  defp hold_retry_agent(held, agent, %{incarnation: incarnation}, incarnation),
+    do: MapSet.put(held, agent)
+
+  defp hold_retry_agent(held, _agent, _target, _incarnation), do: held
 
   # Pushes and caller lookups can arrive out of order; the manager's sequence
   # number decides which is newer.
