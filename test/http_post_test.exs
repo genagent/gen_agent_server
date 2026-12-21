@@ -1,0 +1,41 @@
+defmodule GenAgentServer.HTTPPostTest do
+  use ExUnit.Case, async: true
+
+  test "restores bundled TLS applications only for HTTPS on a pruned code path" do
+    ebin = Path.join(List.to_string(:code.lib_dir(:gen_agent_server)), "ebin")
+
+    script = """
+    alias GenAgentServer.MCP.HTTPPost
+
+    for app <- [:asn1, :public_key, :ssl] do
+      dir = :code.lib_dir(app)
+      true = :code.del_path(:filename.join(dir, ~c"ebin"))
+    end
+
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, {_, port}} = :inet.sockname(listener)
+
+    peer = Task.async(fn ->
+      {:ok, http} = :gen_tcp.accept(listener, 5_000)
+      {:ok, _} = :gen_tcp.recv(http, 0, 5_000)
+      :ok = :gen_tcp.send(http, "HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\n{}")
+      :ok = :gen_tcp.close(http)
+
+      {:ok, https} = :gen_tcp.accept(listener, 5_000)
+      :ok = :gen_tcp.close(https)
+    end)
+
+    target = "127.0.0.1:" <> Integer.to_string(port)
+    {:ok, 200, _, "{}"} = HTTPPost.post("http://" <> target, [], "{}", 5_000)
+    {:error, :bad_name} = :code.lib_dir(:ssl)
+
+    {:error, _} = HTTPPost.post("https://" <> target, [], "{}", 5_000)
+    true = List.keymember?(Application.started_applications(), :ssl, 0)
+    :ok = Task.await(peer)
+    :ok = :gen_tcp.close(listener)
+    """
+
+    {output, status} = System.cmd("elixir", ["-pa", ebin, "-e", script], stderr_to_stdout: true)
+    assert status == 0, output
+  end
+end

@@ -4,11 +4,19 @@ defmodule GenAgentServer.MCP.HTTPPost do
   # Avoids :httpc, which is not usable on every OTP install. Handles
   # Content-Length, chunked and read-until-close bodies; http and https.
 
+  @compile {:no_warn_undefined, [:ssl, :public_key]}
+  @tls_apps [:asn1, :public_key, :ssl]
+
   @spec post(String.t(), [{String.t(), String.t()}], iodata(), timeout()) ::
           {:ok, non_neg_integer(), [{String.t(), String.t()}], binary()} | {:error, term()}
   def post(url, headers, body, timeout) do
     uri = URI.parse(url)
-    {mod, opts} = transport(uri)
+
+    with {:ok, transport} <- transport(uri),
+         do: request(uri, headers, body, timeout, transport)
+  end
+
+  defp request(uri, headers, body, timeout, {mod, opts}) do
     port = uri.port || if(uri.scheme == "https", do: 443, else: 80)
     path = (uri.path || "/") <> if(uri.query, do: "?" <> uri.query, else: "")
     body = IO.iodata_to_binary(body)
@@ -51,20 +59,60 @@ defmodule GenAgentServer.MCP.HTTPPost do
   end
 
   defp transport(%URI{scheme: "https", host: host}) do
-    {:ok, _} = Application.ensure_all_started(:ssl)
-
-    {:ssl,
-     [
-       :binary,
-       active: false,
-       verify: :verify_peer,
-       cacerts: :public_key.cacerts_get(),
-       server_name_indication: String.to_charlist(host),
-       customize_hostname_check: [match_fun: :public_key.pkix_verify_hostname_match_fun(:https)]
-     ]}
+    with :ok <- tls_paths(),
+         {:ok, _} <- Application.ensure_all_started(:ssl) do
+      {:ok,
+       {:ssl,
+        [
+          :binary,
+          active: false,
+          verify: :verify_peer,
+          cacerts: :public_key.cacerts_get(),
+          server_name_indication: String.to_charlist(host),
+          customize_hostname_check: [
+            match_fun: :public_key.pkix_verify_hostname_match_fun(:https)
+          ]
+        ]}}
+    end
   end
 
-  defp transport(_), do: {:gen_tcp, [:binary, active: false]}
+  defp transport(_), do: {:ok, {:gen_tcp, [:binary, active: false]}}
+
+  # Mix prunes undeclared OTP applications from a minimal consumer's code
+  # path. Restore only the bundled TLS libraries when HTTPS needs them.
+  defp tls_paths do
+    Enum.reduce_while(@tls_apps, :ok, fn app, :ok ->
+      case ensure_tls_path(app) do
+        :ok -> {:cont, :ok}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp ensure_tls_path(app) do
+    case :code.lib_dir(app) do
+      path when is_list(path) -> :ok
+      {:error, :bad_name} -> add_bundled_path(app)
+    end
+  end
+
+  defp add_bundled_path(app) do
+    root = :code.lib_dir()
+    name = Atom.to_charlist(app)
+
+    pattern =
+      case :application.get_key(app, :vsn) do
+        {:ok, version} -> name ++ ~c"-" ++ to_charlist(version) ++ ~c"/ebin"
+        :undefined -> name ++ ~c"-*/ebin"
+      end
+
+    with [path] <- :filelib.wildcard(pattern, root),
+         true <- :code.add_pathz(:filename.join(root, path)) do
+      :ok
+    else
+      _ -> {:error, {:tls_application_unavailable, app}}
+    end
+  end
 
   defp deadline(timeout), do: System.monotonic_time(:millisecond) + timeout
 
