@@ -13,6 +13,7 @@ defmodule GenAgentServer.Manager do
   @name_re ~r/^[a-z][a-z0-9_-]{0,47}$/
   @restart_window_ms 60_000
   @max_restarts 3
+  @retirement_retry_ms 1_000
 
   def start_link(opts),
     do: GenServer.start_link(__MODULE__, opts, name: Keyword.fetch!(opts, :name))
@@ -83,6 +84,7 @@ defmodule GenAgentServer.Manager do
       retain_incarnations:
         match?({mod, _} when mod != GenAgentServer.JobStore.Memory, opts[:job_store]) or
           opts[:task_store] != nil or Map.has_key?(saved, "agent_incarnations"),
+      retirement_save_pending: false,
       # Bumped by every successful agent_update, which replaces the running
       # agent. Queued runner jobs are bound to the revision they were admitted
       # under.
@@ -387,9 +389,17 @@ defmodule GenAgentServer.Manager do
 
   # Stops `n` only while it is still the incarnation the caller knows.
   def handle_call({:agent_stop, n, inc}, f, s) do
-    if s.incarnations[n] == inc,
-      do: handle_call({:agent_stop, n}, f, s),
-      else: {:reply, {:error, {:unknown_agent, n}}, s}
+    if s.incarnations[n] == inc do
+      case handle_call({:agent_stop, n}, f, s) do
+        {:reply, {:ok, :ok, [persisted: false, warning: _]} = warning, stopped} ->
+          {:reply, warning, queue_retirement_save(stopped)}
+
+        reply ->
+          reply
+      end
+    else
+      {:reply, {:error, {:unknown_agent, n}}, s}
+    end
   end
 
   def handle_call({:incarnation, n}, _f, s), do: {:reply, s.incarnations[n], s}
@@ -660,6 +670,16 @@ defmodule GenAgentServer.Manager do
     {:noreply, %{s | requests: Map.delete(s.requests, id)}}
   end
 
+  def handle_cast({:task_agent_incarnations, tasks}, s) do
+    send(tasks, {:task_agent_incarnations, s.incarnations})
+    {:noreply, s}
+  end
+
+  def handle_cast({:retire_task_agent, agent, incarnation}, s) do
+    {:reply, _result, s} = handle_call({:agent_stop, agent, incarnation}, nil, s)
+    {:noreply, s}
+  end
+
   # --------------------------------------------------------------- messages
   @impl true
   def handle_info({:session, n, backend, launch, sid}, s) do
@@ -672,6 +692,15 @@ defmodule GenAgentServer.Manager do
   # stays.
   def handle_info({:session_missing, n, backend, launch, sid}, s),
     do: {:noreply, apply_session_missing(s, n, backend, launch, sid, true)}
+
+  def handle_info(:persist_agent_retirements, s) do
+    s = %{s | retirement_save_pending: false}
+
+    case save(s) do
+      :ok -> {:noreply, s}
+      {:error, _} -> {:noreply, queue_retirement_save(s)}
+    end
+  end
 
   def handle_info({:DOWN, mon, :process, _pid, reason}, s) do
     {n, monitors} = Map.pop(s.monitors, mon)
@@ -1539,6 +1568,13 @@ defmodule GenAgentServer.Manager do
   # Saves only for an agent that is kept (not a throwaway run agent).
   defp save_if_kept(s, n, reply),
     do: if(Map.has_key?(s.agents, n), do: save(s, reply), else: reply)
+
+  defp queue_retirement_save(%{retirement_save_pending: true} = s), do: s
+
+  defp queue_retirement_save(s) do
+    Process.send_after(self(), :persist_agent_retirements, @retirement_retry_ms)
+    %{s | retirement_save_pending: true}
+  end
 
   defp save(s, reply) do
     case save(s) do

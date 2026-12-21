@@ -711,8 +711,9 @@ interrupted", and a repeated `task_start` returns it without starting anything.
 The prompt is not kept: `task_message` it if the agent exists (that first
 prompt gets the closing line naming the task and the report tool, with a
 new report key), otherwise close the task and start another with a new
-`idempotency_key`. A job the server accepted but did not answer for may still
-run; `task_close` stops the agent.
+`idempotency_key`. An accepted job may still run if the server stops before
+answering. `task_close` stops the agent. If the server restarts after saving
+the close, it checks for the original agent and finishes stopping it.
 
 A task belongs to the agent launch it created. A later agent with the same name
 gives no access to the task, takes no `task_message` and is not stopped by

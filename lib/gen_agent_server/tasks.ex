@@ -45,6 +45,7 @@ defmodule GenAgentServer.Tasks do
   @max_tags 16
   @snapshot_limit 200
   @retry_outcome_delay_ms 1_000
+  @retirement_retry_ms 1_000
 
   # The worker's report key is stored only as `report_key_hash`; the key
   # itself lives only in the call that submits the prompt carrying it.
@@ -110,6 +111,7 @@ defmodule GenAgentServer.Tasks do
 
         recover(s)
         GenAgentServer.Jobs.recover_task_stops(Module.concat(s.server, Jobs))
+        GenServer.cast(manager(s), {:task_agent_incarnations, self()})
         {:ok, s}
 
       {:error, reason} ->
@@ -259,6 +261,33 @@ defmodule GenAgentServer.Tasks do
       _ ->
         {:noreply, s}
     end
+  end
+
+  def handle_info({:task_agent_incarnations, incarnations}, s) do
+    # Task and agent names share a suffix. Look up only currently registered
+    # agents so recovery never has to scan the history of closed tasks.
+    for {<<"task-", suffix::binary>> = agent, incarnation} <- incarnations,
+        is_binary(incarnation) do
+      send(self(), {:recover_closed_agent, "task_" <> suffix, agent, incarnation})
+    end
+
+    {:noreply, s}
+  end
+
+  def handle_info({:recover_closed_agent, id, agent, incarnation} = message, s) do
+    case s.mod.get(s.ref, id) do
+      {:ok, %{"state" => state, "agent" => ^agent, "incarnation" => ^incarnation}}
+      when state in @closed ->
+        GenServer.cast(manager(s), {:retire_task_agent, agent, incarnation})
+
+      {:ok, _} ->
+        :ok
+
+      {:error, _} ->
+        Process.send_after(self(), message, @retirement_retry_ms)
+    end
+
+    {:noreply, s}
   end
 
   def handle_info(_message, s), do: {:noreply, s}
@@ -569,6 +598,8 @@ defmodule GenAgentServer.Tasks do
   end
 
   defp stop_agent(_s, _task), do: :ok
+
+  defp manager(s), do: Module.concat(s.server, "Manager")
 
   # `:task_id` marks the job as submitted here; recovery trusts nothing else.
   # `preview` is what the job keeps as its prompt preview: the prompt without

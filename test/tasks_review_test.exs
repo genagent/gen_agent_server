@@ -393,6 +393,24 @@ defmodule GenAgentServer.CrashingTaskStore do
   def close({db, _, _, _}), do: SQLite.close(db)
 end
 
+defmodule GenAgentServer.FailingAgentStore do
+  @behaviour GenAgentServer.Store
+  alias GenAgentServer.Store.File
+
+  @impl true
+  def init(opts) do
+    with {:ok, path} <- File.init(opts), do: {:ok, {path, Keyword.fetch!(opts, :before_save)}}
+  end
+
+  @impl true
+  def load({path, _before_save}), do: File.load(path)
+
+  @impl true
+  def save({path, before_save}, state) do
+    with :ok <- before_save.(state), do: File.save(path, state)
+  end
+end
+
 defmodule GenAgentServer.TasksCrashTest do
   use ExUnit.Case, async: false
 
@@ -2016,6 +2034,125 @@ defmodule GenAgentServer.TasksCrashTest do
     assert {:ok, %{"started_at" => nil}} = Server.await(task["job_id"], 5_000)
     assert {:ok, %{"state" => "stopped"}} = Server.task_get(task["id"])
     {task, busy}
+  end
+
+  test "a server restart retires the agent of a committed close", %{tmp_dir: dir} do
+    test = self()
+
+    pause_close = fn
+      %{"state" => "done"}, _events ->
+        send(test, :close_committed)
+
+        receive do
+          {:EXIT, _supervisor, :shutdown} -> exit(:shutdown)
+        end
+
+      _, _events ->
+        :ok
+    end
+
+    store = {Server.Store.File, path: Path.join(dir, "state.json")}
+    boot(dir, {:after_write, pause_close}, store: store)
+    task = finish!(start!("first"))
+    agent = task["agent"]
+    close = Task.async(fn -> catch_exit(Server.task_close(task["id"], "done")) end)
+    assert_receive :close_committed, 1_000
+    assert {:ok, _} = Server.get_agent(agent)
+    assert :ok = stop_supervised(Server)
+    Task.await(close)
+
+    id = task["id"]
+    failed = :atomics.new(1, [])
+
+    boot(dir, nil,
+      store: store,
+      before_read: fn
+        ^id ->
+          if :atomics.exchange(failed, 1, 1) == 0 do
+            send(test, :recovery_read_failed)
+            {:error, :disk}
+          else
+            :ok
+          end
+
+        _ ->
+          :ok
+      end
+    )
+
+    assert_receive :recovery_read_failed, 1_000
+    assert {:ok, %{"state" => "done"}} = Server.task_get(task["id"])
+    wait_for(fn -> Server.get_agent(agent) == {:error, {:unknown_agent, agent}} end, 400)
+    assert {:error, :task_closed} = Server.task_close(task["id"], "done")
+  end
+
+  test "close recovery keeps an agent that was recreated under the task's name", %{tmp_dir: dir} do
+    test = self()
+    store = {Server.Store.File, path: Path.join(dir, "state.json")}
+    boot(dir, nil, store: store)
+    task = finish!(start!("first"))
+    id = task["id"]
+    agent = task["agent"]
+    original = Server.agent_incarnation(agent)
+    assert {:ok, _} = Server.task_close(id, "dropped")
+    assert {:ok, _} = Server.start_agent(agent, persona: "worker")
+    replacement = Server.agent_incarnation(agent)
+    assert is_binary(replacement) and replacement != original
+    assert :ok = stop_supervised(Server)
+
+    boot(dir, nil,
+      store: store,
+      before_read: fn
+        ^id ->
+          send(test, :checked_closed_task)
+          :ok
+
+        _ ->
+          :ok
+      end
+    )
+
+    assert_receive :checked_closed_task, 1_000
+    :sys.get_state(Server.Tasks)
+    assert Server.agent_incarnation(agent) == replacement
+    assert {:ok, %{"state" => "dropped"}} = Server.task_get(id)
+  end
+
+  test "agent retirement is persisted after a temporary file store failure", %{tmp_dir: dir} do
+    test = self()
+    failing = :atomics.new(1, [])
+    path = Path.join(dir, "state.json")
+
+    before_save = fn %{"agents" => agents} ->
+      if map_size(agents) == 0 and :atomics.get(failing, 1) == 1 do
+        send(test, :retirement_save_failed)
+        {:error, :disk}
+      else
+        :ok
+      end
+    end
+
+    store = {GenAgentServer.FailingAgentStore, path: path, before_save: before_save}
+    boot(dir, nil, store: store)
+    task = finish!(start!("first"))
+    agent = task["agent"]
+    :atomics.put(failing, 1, 1)
+
+    assert {:ok, _} = Server.task_close(task["id"], "done")
+    assert_receive :retirement_save_failed, 1_000
+    assert {:error, {:unknown_agent, ^agent}} = Server.get_agent(agent)
+    assert {:ok, %{"agents" => %{^agent => _}}} = Server.Store.File.load(path)
+    :atomics.put(failing, 1, 0)
+
+    wait_for(
+      fn ->
+        match?(
+          {:ok, %{"agents" => agents}} when map_size(agents) == 0,
+          Server.Store.File.load(path)
+        )
+      end,
+      400
+    )
   end
 
   # Finding 2: the binding outlives a restart when the agents are saved.
