@@ -1,6 +1,23 @@
 defmodule GenAgentServer.MCPTest do
   use ExUnit.Case, async: false
 
+  defmodule DispatchObserver do
+    def handle_event([:snodo, :server, :dispatch, :start], _, %{method: "tools/call"}, observer) do
+      send(observer, {:dispatch_started, self()})
+
+      receive do
+        :start_wait ->
+          send(observer, {:wait_started, self(), System.monotonic_time(:millisecond)})
+      end
+    end
+
+    def handle_event([:snodo, :server, :dispatch, :stop], _, %{method: "tools/call"}, observer) do
+      send(observer, {:wait_finished, self(), System.monotonic_time(:millisecond)})
+    end
+
+    def handle_event(_, _, _, _), do: :ok
+  end
+
   setup context do
     for {n, _} <- GenAgent.list(), do: GenAgent.stop(n)
 
@@ -148,12 +165,14 @@ defmodule GenAgentServer.MCPTest do
     assert %{"status" => "completed", "result" => %{"text" => "done"}} = job
   end
 
-  test "a blocked progress acknowledgement cannot change the timeout snapshot", %{c: client} do
+  test "a blocked progress acknowledgement cannot change the timeout snapshot" do
     Process.register(self(), GenAgentServer.FakeBackend.TurnObserver)
     assert {:ok, _} = GenAgentServer.start_agent("progress-timeout")
     assert {:ok, id} = GenAgentServer.submit("progress-timeout", "progress-gated")
     assert_receive {:backend_progress_gate, 1, worker}, 2_000
     observer = self()
+    runtime = GenAgentServer.MCP.runtime(instrumentation: {DispatchObserver, observer})
+    assert {:ok, client} = Snodo.Client.direct(runtime)
 
     pending =
       Task.async(fn ->
@@ -171,14 +190,15 @@ defmodule GenAgentServer.MCPTest do
         )
       end)
 
-    assert_receive {:progress_pending, %{"progress" => 1}, consumer}, 2_000
-
-    assert [{_, %{from: {request, _}, timer: timer}}] =
-             Map.to_list(:sys.get_state(GenAgentServer.Jobs).waiter_jobs)
-
-    assert Process.read_timer(timer) in 0..650
+    assert_receive {:dispatch_started, request}, 2_000
     request_ref = Process.monitor(request)
-    assert_receive {:DOWN, ^request_ref, :process, ^request, :normal}, 1_500
+    send(request, :start_wait)
+
+    assert_receive {:wait_started, ^request, started_at}, 2_000
+    assert_receive {:progress_pending, %{"progress" => 1}, consumer}, 2_000
+    assert_receive {:wait_finished, ^request, finished_at}, 2_000
+    assert (finished_at - started_at) in 950..1450
+    assert_receive {:DOWN, ^request_ref, :process, ^request, :normal}, 2_000
 
     send(worker, :continue_progress)
     assert_receive {:backend_progress_gate, 2, ^worker}, 2_000
