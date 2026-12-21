@@ -108,7 +108,7 @@ defmodule GenAgentServer.Tasks do
         }
 
         recover(s)
-        GenAgentServer.Jobs.recover_retry_stops(Module.concat(s.server, Jobs))
+        GenAgentServer.Jobs.recover_task_stops(Module.concat(s.server, Jobs))
         {:ok, s}
 
       {:error, reason} ->
@@ -201,25 +201,26 @@ defmodule GenAgentServer.Tasks do
     end
   end
 
-  def handle_info({:recover_retry_stop, task_id, retry, token} = message, s) do
+  def handle_info({:recover_task_stop, task_id, id, kind, token} = message, s) do
     jobs = Module.concat(s.server, Jobs)
 
-    # A committed stop or close clears the marker in the same task-store write.
+    # A committed stop or close clears a retry marker and settles the current job.
     case s.mod.get(s.ref, task_id) do
-      {:ok, %{"pending_retry_job" => ^retry}} ->
-        GenAgentServer.Jobs.finish_retry_stop(jobs, retry, token, false)
+      {:ok, %{"pending_retry_job" => ^id}} when kind == :retry ->
+        GenAgentServer.Jobs.finish_task_stop(jobs, id, token, false)
 
-      {:ok, %{"state" => state} = task} when state in @closed ->
+      {:ok, %{"state" => state} = task} when state in @closed and kind == :retry ->
         case stop_agent(s, task) do
           {:error, :server_unavailable} ->
             Process.send_after(self(), message, @retry_outcome_delay_ms)
 
           _ ->
-            GenAgentServer.Jobs.finish_retry_stop(jobs, retry, token, true)
+            GenAgentServer.Jobs.finish_task_stop(jobs, id, token, true)
         end
 
-      {:ok, _} ->
-        GenAgentServer.Jobs.finish_retry_stop(jobs, retry, token, true)
+      {:ok, task} ->
+        cancel? = kind == :retry or match?(%{"settled_job" => ^id}, task)
+        GenAgentServer.Jobs.finish_task_stop(jobs, id, token, cancel?)
 
       {:error, _} ->
         Process.send_after(self(), message, @retry_outcome_delay_ms)
@@ -859,26 +860,51 @@ defmodule GenAgentServer.Tasks do
   end
 
   defp write_terminal(s, %{"pending_retry_job" => retry} = task, change) do
-    jobs = Module.concat(s.server, Jobs)
-    token = make_ref()
-
-    case call(fn -> GenAgentServer.Jobs.hold_retry_stop(jobs, retry, task["id"], token) end) do
-      :ok ->
-        result = save_terminal(s, settle(s, task), change)
-        GenAgentServer.Jobs.finish_retry_stop(jobs, retry, token, match?({:ok, _, _}, result))
-        result
-
-      :not_pending ->
-        with {:ok, task} <- resolve_retry(s, task), do: save_terminal(s, settle(s, task), change)
-
-      {:error, _} = error ->
-        # A timed-out hold request can still reach Jobs.
-        GenAgentServer.Jobs.finish_retry_stop(jobs, retry, token, false)
-        error
+    with :not_pending <- hold_terminal(s, task, retry, :retry, change),
+         {:ok, task} <- resolve_retry(s, task) do
+      write_current_terminal(s, task, change)
     end
   end
 
-  defp write_terminal(s, task, change), do: save_terminal(s, settle(s, task), change)
+  defp write_terminal(s, task, change), do: write_current_terminal(s, task, change)
+
+  defp write_current_terminal(s, task, change) do
+    id = task["job_id"]
+
+    case published_job(s, id) do
+      {:ok, %{"status" => "queued"}, _code} ->
+        case hold_terminal(s, task, id, :current_job, change) do
+          :not_pending -> save_terminal(s, settle(s, task), change)
+          result -> result
+        end
+
+      {:error, _} = error ->
+        error
+
+      _ ->
+        save_terminal(s, settle(s, task), change)
+    end
+  end
+
+  defp hold_terminal(s, task, id, kind, change) do
+    jobs = Module.concat(s.server, Jobs)
+    token = make_ref()
+
+    case call(fn -> GenAgentServer.Jobs.hold_task_stop(jobs, id, task["id"], kind, token) end) do
+      :ok ->
+        result = save_terminal(s, settle(s, task), change)
+        GenAgentServer.Jobs.finish_task_stop(jobs, id, token, match?({:ok, _, _}, result))
+        result
+
+      :not_pending ->
+        :not_pending
+
+      {:error, _} = error ->
+        # A timed-out hold request can still reach Jobs.
+        GenAgentServer.Jobs.finish_task_stop(jobs, id, token, false)
+        error
+    end
+  end
 
   defp save_terminal(s, task, change) do
     new = task |> change.() |> Map.delete("pending_retry_job")
@@ -1419,7 +1445,7 @@ defmodule GenAgentServer.Tasks do
   end
 
   defp reconcile_retry(s, %{"pending_retry_job" => id, "job_id" => id} = task) do
-    reconcile_retry(s, task, id, fn -> published_retry(s, id) end)
+    reconcile_retry(s, task, id, fn -> published_job(s, id) end)
   end
 
   defp reconcile_retry(s, %{"pending_retry_job" => id} = task) do
@@ -1432,7 +1458,9 @@ defmodule GenAgentServer.Tasks do
 
   defp reconcile_retry(_s, task), do: {:ok, task}
 
-  defp published_retry(s, id) do
+  defp published_job(_s, nil), do: :missing
+
+  defp published_job(s, id) do
     case GenAgentServer.job_record(id, server: s.server) do
       {job, code} -> {:ok, job, code}
       nil -> :missing

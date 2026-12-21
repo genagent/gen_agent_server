@@ -933,6 +933,106 @@ defmodule GenAgentServer.TasksCrashTest do
     end
   end
 
+  for {phase, state, status, final_state} <- [
+        {:after_write, "done", "cancelled", "done"},
+        {:before_write, "done", "completed", "ready_for_review"},
+        {:after_write, "stopped", "cancelled", "stopped"}
+      ] do
+    test "a Tasks crash #{phase} preserves the ordinary queue decision for #{state}", %{
+      tmp_dir: dir
+    } do
+      test = self()
+
+      pause = fn
+        %{"state" => unquote(state)}, _events ->
+          send(test, {:writing_terminal_state, self()})
+
+          receive do
+            :interrupt_write -> exit(:kill)
+          after
+            2_000 -> exit(:terminal_write_test_timeout)
+          end
+
+        _, _events ->
+          :ok
+      end
+
+      boot(dir, {unquote(phase), pause}, max_concurrent: 1)
+      assert {:ok, _} = Server.start_agent("other", persona: "worker")
+      assert {:ok, busy} = Server.submit("other", "slow:30000")
+      task = start!("queued")
+      id = task["id"]
+      job = task["job_id"]
+      assert {:ok, %{"status" => "queued"}} = Server.get_job(job)
+
+      writer =
+        Task.async(fn ->
+          case unquote(state) do
+            "done" -> catch_exit(Server.task_close(id, "done"))
+            "stopped" -> catch_exit(Server.task_stop(id))
+          end
+        end)
+
+      assert_receive {:writing_terminal_state, tasks}, 1_000
+
+      try do
+        assert {:ok, _} = Server.cancel(busy)
+        Server.capacity()
+        assert {:ok, %{"status" => "queued", "started_at" => nil}} = Server.get_job(job)
+      after
+        send(tasks, :interrupt_write)
+      end
+
+      Task.await(writer)
+      restarted()
+      assert {:ok, %{"status" => unquote(status)} = result} = Server.await(job, 5_000)
+      assert is_nil(result["started_at"]) == (unquote(status) == "cancelled")
+      assert {:ok, %{"state" => unquote(final_state)}} = Server.task_get(id)
+    end
+  end
+
+  test "a failed close leaves an ordinary job in front of later jobs for its agent", %{
+    tmp_dir: dir
+  } do
+    test = self()
+
+    pause = fn
+      %{"state" => "done"}, _events ->
+        send(test, {:writing_close, self()})
+
+        receive do
+          :refuse_close -> {:error, :disk}
+        after
+          2_000 -> exit(:close_write_test_timeout)
+        end
+
+      _, _events ->
+        :ok
+    end
+
+    boot(dir, {:before_write, pause}, max_concurrent: 1)
+    assert {:ok, _} = Server.start_agent("other", persona: "worker")
+    assert {:ok, busy} = Server.submit("other", "slow:30000")
+    task = start!("slow:30000")
+    original = task["job_id"]
+    assert {:ok, later} = Server.submit(task["agent"], "later")
+    close = Task.async(fn -> Server.task_close(task["id"], "done") end)
+    assert_receive {:writing_close, tasks}, 1_000
+
+    try do
+      assert {:ok, _} = Server.cancel(busy)
+      Server.capacity()
+      assert {:ok, %{"status" => "queued"}} = Server.get_job(original)
+      assert {:ok, %{"status" => "queued"}} = Server.get_job(later)
+    after
+      send(tasks, :refuse_close)
+    end
+
+    assert {:error, {:task_store_failed, :disk}} = Task.await(close)
+    wait_for(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(original)) end)
+    assert {:ok, %{"status" => "queued"}} = Server.get_job(later)
+  end
+
   test "recovery preserves worker input when a linked retry becomes lost", %{tmp_dir: dir} do
     boot(dir, nil,
       max_concurrent: 1,
