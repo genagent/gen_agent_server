@@ -44,7 +44,7 @@ defmodule GenAgentServer.JobStore.Writer do
   # caller's `from`, its row and its deadline, and starts a deadline process
   # (`arbiter`). Whichever claims the submission first in the claims table answers
   # the caller: the writer, once the record is written (`{:ok, id}`, after
-  # putting the row in Jobs' table and telling Jobs), or the arbiter at the
+  # putting the row in Jobs' table and before queuing it), or the arbiter at the
   # deadline (`job_store_unavailable`). A record whose acceptance was refused
   # is deleted before the writer takes its next message, so neither a reload
   # nor a restarted Jobs ever sees it. Nothing here waits on Jobs' mailbox.
@@ -81,12 +81,12 @@ defmodule GenAgentServer.JobStore.Writer do
     {arbiter, claim_ref}
   end
 
-  # A claims table gone with its writer refuses: the caller hears nothing
-  # else, and the restarted writer and Jobs start clean.
+  # If the writer's table disappears, the caller can learn of the scheduler
+  # restart through its call monitor. The arbiter cannot infer refusal.
   defp claim(claims, claim_ref, who) do
     :ets.insert_new(claims, {claim_ref, who})
   rescue
-    ArgumentError -> who == :deadline
+    ArgumentError -> false
   end
 
   defp forget_claim(claims, claim_ref) do
@@ -207,10 +207,9 @@ defmodule GenAgentServer.JobStore.Writer do
         delete(s, a.id)
 
       result == :ok and put_row(a) ->
-        # Jobs hears before the caller, so the caller's next call into Jobs
-        # finds the job accepted.
-        send(a.jobs, {:accepted, a.id})
+        # The row is readable now. Send success before allowing dispatch.
         GenServer.reply(a.from, {:ok, a.id})
+        send(a.jobs, {:accepted, a.id})
         send(a.arbiter, :done)
         s
 

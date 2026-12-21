@@ -370,8 +370,10 @@ deadline process of its own refuses it, so the answer no longer waits on
 the scheduler and a submit is never accepted after its caller's deadline.
 On a scheduler restart, admission claims tied to its discarded job table
 are cleared.
-The accepted job is readable as soon as `submit` returns; the scheduler
-queues it when it catches up. The delete of a refused record is synced too
+The accepted job is readable as soon as `submit` returns. The writer sends
+the success reply before telling the scheduler to queue it. If the writer
+exits mid-admission, the submit call can exit before its outcome is known.
+The delete of a refused record is synced too
 (with `delete_durable/2`, where a custom store has it; otherwise `delete/2`),
 and tried once more if it fails. Each failed attempt counts in the admin
 monitor's `job_store` health. The caller hears the refusal before the
