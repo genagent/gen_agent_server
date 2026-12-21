@@ -32,14 +32,30 @@ defmodule GenAgentServer.Store.Writer do
     {mod, args} = Keyword.fetch!(opts, :store)
 
     with {:ok, ref} <- mod.init(args),
-         {:ok, saved} <- mod.load(ref) do
+         {:ok, saved} <- mod.load(ref),
+         true <- valid_snapshot?(saved) do
       {:ok, {{mod, ref}, {:initial, saved}}}
     else
+      false -> {:stop, :invalid_agent_store_snapshot}
       {:error, reason} -> {:stop, reason}
     end
   end
 
+  defp valid_snapshot?(saved) when is_map(saved) do
+    Enum.all?(["personas", "agents", "agent_incarnations"], &is_map(saved[&1] || %{})) and
+      is_list(saved["deleted_agent_seeds"] || [])
+  end
+
+  defp valid_snapshot?(_saved), do: false
+
   @impl true
+  def code_change(_old, {mod, _} = store, _extra) when is_atom(mod), do: {:ok, {store, nil}}
+  def code_change(_old, state, _extra), do: {:ok, state}
+
+  @impl true
+  def handle_call(message, from, {mod, _} = store) when is_atom(mod),
+    do: handle_call(message, from, {store, nil})
+
   def handle_call(:load, _from, {store, {:initial, saved}}),
     do: {:reply, {:ok, saved}, {store, nil}}
 
@@ -49,6 +65,9 @@ defmodule GenAgentServer.Store.Writer do
     do: {:reply, persist(store, snapshot), state}
 
   @impl true
+  def handle_cast(message, {mod, _} = store) when is_atom(mod),
+    do: handle_cast(message, {store, nil})
+
   def handle_cast({:save, snapshot, notify}, {store, _} = state) do
     result = persist(store, snapshot)
     if notify, do: send_result(notify, result)

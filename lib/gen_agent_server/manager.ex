@@ -173,17 +173,7 @@ defmodule GenAgentServer.Manager do
   end
 
   defp store_writer(opts) do
-    case {Keyword.fetch(opts, :store_writer), opts[:store]} do
-      {{:ok, name}, _} ->
-        name
-
-      {:error, {mod, _} = store} when mod != GenAgentServer.Store.Memory ->
-        {:ok, writer} = Writer.start_link(store: store)
-        writer
-
-      _ ->
-        nil
-    end
+    opts[:store_writer]
   end
 
   defp load_store(nil, {mod, args}) when mod != GenAgentServer.Store.Memory do

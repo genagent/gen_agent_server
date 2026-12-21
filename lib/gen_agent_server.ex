@@ -222,23 +222,20 @@ defmodule GenAgentServer do
   end
 
   defp agent_store_writer(server) do
-    key = {__MODULE__, :agent_store_layout}
     name = Module.concat(server, Store.Writer)
 
-    layout =
-      case Process.get(key) do
-        nil ->
-          # A live supervisor upgrade cannot start a newly added child.
-          existing? = Process.whereis(Module.concat(server, AgentTasks)) != nil
-          layout = if existing? and is_nil(Process.whereis(name)), do: :legacy, else: :ordered
-          Process.put(key, layout)
-          layout
-
-        layout ->
-          layout
+    # A live supervisor upgrade cannot start a newly added child.
+    if Process.whereis(Module.concat(server, AgentTasks)) do
+      with pid when is_pid(pid) <- Process.whereis(name),
+           {:links, links} <- Process.info(pid, :links),
+           true <- self() in links do
+        name
+      else
+        _ -> nil
       end
-
-    if layout == :ordered, do: name
+    else
+      name
+    end
   end
 
   # OTP calls init/1 again during a live supervisor code change. Keep the
