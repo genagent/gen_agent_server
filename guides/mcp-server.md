@@ -241,7 +241,7 @@ For more than one restricted client, see "Scoped principals" below.
 
 Tools: `backends_list`, `options_reference`, `persona_list/get/put/delete`,
 `agent_list/get/start/update/stop/delete/notify`, `run`, `submit`, `job_wait`,
-`job_get`, `job_list`, `job_cancel`, `job_changes`, `monitor`, `usage`.
+`job_get`, `job_list`, `job_cancel`, `job_changes`, `job_events`, `monitor`, `usage`.
 
 ## Scoped principals
 

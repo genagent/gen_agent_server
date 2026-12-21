@@ -95,7 +95,8 @@ defmodule GenAgentServer.JobEventsTest do
     assert {:ok, %{"status" => "cancelled", "events" => [], "cursor" => ^cursor, "gap" => false}} =
              Server.job_events(queued, cursor: cursor)
 
-    assert {:ok, %{"status" => "interrupted"}} = Server.cancel(blocker)
+    assert {:ok, _} = Server.cancel(blocker)
+    assert {:ok, %{"status" => "interrupted"}} = Server.await(blocker, 5_000)
     {completed, _} = finish("tool")
     assert {:ok, %{"events" => [_ | _]}} = Server.job_events(completed)
 

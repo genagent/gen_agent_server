@@ -234,7 +234,7 @@ defmodule GenAgentServer.Jobs do
 
       true ->
         {:ok, lineage} = checked
-        id = "job_" <> (:crypto.strong_rand_bytes(6) |> Base.encode16(case: :lower))
+        id = new_job_id(s)
 
         job = %{
           "id" => id,
@@ -810,6 +810,14 @@ defmodule GenAgentServer.Jobs do
   def handle_info(_msg, s), do: {:noreply, s}
 
   # ----------------------------------------------------------------- helpers
+  defp new_job_id(s) do
+    id = "job_" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+
+    if Map.has_key?(s.accepting, id) or :ets.member(s.table, id),
+      do: new_job_id(s),
+      else: id
+  end
+
   defp event_owner(:admin), do: %{}
   defp event_owner(:runner), do: %{created_by: :runner, principal: nil}
   defp event_owner({:scoped, scope}), do: %{principal: scope.name}
