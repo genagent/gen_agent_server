@@ -1314,7 +1314,19 @@ defmodule GenAgentServerTest do
       boot(path, job_ttl_ms: 0)
       {:ok, _} = GenAgentServer.start_agent("a")
       assert {:ok, %{"id" => id, "status" => "completed"}} = GenAgentServer.ask("a", "hi")
-      send(Process.whereis(GenAgentServer.Jobs), :sweep)
+      jobs = Process.whereis(GenAgentServer.Jobs)
+      # Simulate a wall clock ahead of the VM clock at the job's finish time.
+      finished_ms = System.system_time(:millisecond) + 86_400_000
+      finished_at = finished_ms |> DateTime.from_unix!(:millisecond) |> DateTime.to_iso8601()
+
+      :sys.replace_state(jobs, fn state ->
+        assert state.expiry_clock == (&System.os_time/1)
+        [{^id, job, private}] = :ets.lookup(state.table, id)
+        :ets.insert(state.table, {id, %{job | "finished_at" => finished_at}, private})
+        %{state | expiry_clock: fn :millisecond -> finished_ms end}
+      end)
+
+      send(jobs, :sweep)
       GenAgentServer.capacity()
       assert {:error, {:unknown_job, ^id}} = GenAgentServer.get_job(id)
       assert GenAgentServer.usage()["total"]["jobs"] == %{"completed" => 1}

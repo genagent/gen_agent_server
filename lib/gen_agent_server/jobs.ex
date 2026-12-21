@@ -66,6 +66,8 @@ defmodule GenAgentServer.Jobs do
       # The task process, told about finished jobs when tasks are enabled.
       tasks: opts[:tasks],
       ttl: Keyword.get(opts, :job_ttl_ms, 3_600_000),
+      # DateTime.utc_now(), which stamps completed jobs, uses the OS wall clock.
+      expiry_clock: &System.os_time/1,
       max_jobs: Keyword.get(opts, :max_jobs, 1_000),
       limit: Keyword.get(opts, :max_concurrent, 8),
       backend_limits: Keyword.get(opts, :max_concurrent_per_backend, %{}),
@@ -780,8 +782,7 @@ defmodule GenAgentServer.Jobs do
   end
 
   def handle_info(:sweep, s) do
-    # The terminal timestamps come from DateTime.utc_now(), which uses the OS clock.
-    cutoff = System.os_time(:millisecond) - s.ttl
+    cutoff = s.expiry_clock.(:millisecond) - s.ttl
 
     terminal =
       for {id, %{"status" => st, "finished_at" => f}, _} <- :ets.tab2list(s.table),
