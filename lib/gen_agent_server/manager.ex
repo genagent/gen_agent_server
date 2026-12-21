@@ -670,8 +670,8 @@ defmodule GenAgentServer.Manager do
     {:noreply, %{s | requests: Map.delete(s.requests, id)}}
   end
 
-  def handle_cast({:task_agent_incarnations, tasks}, s) do
-    send(tasks, {:task_agent_incarnations, s.incarnations})
+  def handle_cast({:task_agent_incarnations, tasks, open_agents}, s) do
+    send(tasks, {:task_agent_incarnations, Map.drop(s.incarnations, open_agents)})
     {:noreply, s}
   end
 

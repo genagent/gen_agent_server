@@ -109,9 +109,9 @@ defmodule GenAgentServer.Tasks do
           close_workers: %{}
         }
 
-        recover(s)
+        open_agents = recover_open_tasks(s)
         GenAgentServer.Jobs.recover_task_stops(Module.concat(s.server, Jobs))
-        GenServer.cast(manager(s), {:task_agent_incarnations, self()})
+        GenServer.cast(manager(s), {:task_agent_incarnations, self(), open_agents})
         {:ok, s}
 
       {:error, reason} ->
@@ -1581,7 +1581,7 @@ defmodule GenAgentServer.Tasks do
 
   # A task left "working" with no job running cannot move again by itself.
   # Nothing is resubmitted.
-  defp recover(s) do
+  defp recover_open_tasks(s) do
     {:ok, tasks} = s.mod.list(s.ref, %{open: true})
 
     Enum.each(tasks, fn
@@ -1603,6 +1603,8 @@ defmodule GenAgentServer.Tasks do
       task ->
         recover(s, task, job(s, task["job_id"]))
     end)
+
+    Enum.map(tasks, & &1["agent"])
   end
 
   defp resolve_retry(s, task) do

@@ -2098,6 +2098,7 @@ defmodule GenAgentServer.TasksCrashTest do
     assert {:ok, _} = Server.start_agent(agent, persona: "worker")
     replacement = Server.agent_incarnation(agent)
     assert is_binary(replacement) and replacement != original
+    open_id = finish!(start!("still open"))["id"]
     assert :ok = stop_supervised(Server)
 
     boot(dir, nil,
@@ -2107,6 +2108,10 @@ defmodule GenAgentServer.TasksCrashTest do
           send(test, :checked_closed_task)
           :ok
 
+        ^open_id ->
+          send(test, :checked_open_task)
+          :ok
+
         _ ->
           :ok
       end
@@ -2114,6 +2119,7 @@ defmodule GenAgentServer.TasksCrashTest do
 
     assert_receive :checked_closed_task, 1_000
     :sys.get_state(Server.Tasks)
+    refute_received :checked_open_task
     assert Server.agent_incarnation(agent) == replacement
     assert {:ok, %{"state" => "dropped"}} = Server.task_get(id)
   end
