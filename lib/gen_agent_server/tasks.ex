@@ -31,6 +31,12 @@ defmodule GenAgentServer.Tasks do
   @label_bytes 64
   @key_bytes 200
   @report_bytes 4096
+  @report_key_bytes 24
+  @redacted_key "[redacted]"
+  @report_key_run ~r/[A-Za-z0-9_-]{#{@report_key_bytes},}/
+  # Allow for the largest possible shrinkage from redaction and one key of lookahead.
+  @report_scan_bytes div(@report_bytes * @report_key_bytes, byte_size(@redacted_key)) +
+                       @report_key_bytes
   @question_bytes 1024
   @max_options 8
   @option_bytes 200
@@ -1056,7 +1062,11 @@ defmodule GenAgentServer.Tasks do
         else: %{
           new
           | "last_report" =>
-              job |> get_in(["result", "text"]) |> redact(task) |> bounded(@report_bytes)
+              job
+              |> get_in(["result", "text"])
+              |> bounded(@report_scan_bytes)
+              |> redact(task)
+              |> bounded(@report_bytes)
         }
 
     if task["state"] == "working", do: %{new | "state" => "ready_for_review"}, else: new
@@ -1072,15 +1082,34 @@ defmodule GenAgentServer.Tasks do
   end
 
   # A worker that repeats its prompt, or writes its key into a report, would
-  # repeat the key: every key-shaped token whose hash is the task's is
-  # replaced, wherever it appears (quoted, in JSON, or bare).
+  # repeat the key. Check each possible start within a run of key characters,
+  # including keys adjacent to other such characters.
   defp redact(text, %{"report_key_hash" => hash}) when is_binary(text) and is_binary(hash) do
-    Regex.replace(~r/[A-Za-z0-9_-]{24}/, text, fn token ->
-      if :crypto.hash_equals(key_hash(token), hash), do: "[redacted]", else: token
+    Regex.replace(@report_key_run, text, fn run ->
+      redact_key_run(run, run, hash, [])
     end)
   end
 
   defp redact(text, _task), do: text
+
+  defp redact_key_run(
+         <<candidate::binary-size(@report_key_bytes), rest::binary>> = suffix,
+         run,
+         hash,
+         parts
+       ) do
+    if :crypto.hash_equals(key_hash(candidate), hash) do
+      prefix = binary_part(run, 0, byte_size(run) - byte_size(suffix))
+      redact_key_run(rest, rest, hash, [@redacted_key, prefix | parts])
+    else
+      <<_byte, next::binary>> = suffix
+      redact_key_run(next, run, hash, parts)
+    end
+  end
+
+  defp redact_key_run(_suffix, run, _hash, parts) do
+    [run | parts] |> Enum.reverse() |> IO.iodata_to_binary()
+  end
 
   # A task left "working" with no job running cannot move again by itself.
   # Nothing is resubmitted.

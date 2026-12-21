@@ -973,6 +973,27 @@ defmodule GenAgentServer.TasksCase do
           assert inspect(received) =~ GenAgentServer.Tasks.key_hash(k)
         end
 
+        test "job reports redact embedded and adjacent task keys" do
+          task = finish!(start!("x"))
+          k = key(task)
+          unrelated = String.duplicate("abc", 16)
+          prompt = "pré-#{unrelated}prefix#{k}suffix #{k}#{k}"
+
+          assert {:ok, %{"route" => "prompt", "job_id" => job}} =
+                   Server.task_message(task["id"], prompt)
+
+          assert {:ok, _result} = Server.await(job, 5_000)
+          report = get!(task["id"])["last_report"]
+
+          redacted? =
+            String.contains?(
+              report,
+              "pré-#{unrelated}prefix[redacted]suffix [redacted][redacted]"
+            )
+
+          assert redacted?, "the report should contain the redacted text"
+        end
+
         test "a worker that repeats its prompt does not put its key in the report" do
           task = finish!(start!("x", runner_access: true))
           k = key(task)
