@@ -797,6 +797,85 @@ defmodule GenAgentServer.TasksCrashTest do
     assert {:error, {:unknown_agent, ^agent}} = Server.get_agent(agent)
   end
 
+  test "close retires the agent while its held job's cancellation is still being saved", %{
+    tmp_dir: dir
+  } do
+    boot(dir, nil,
+      max_concurrent: 1,
+      job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")}
+    )
+
+    assert {:ok, _} = Server.start_agent("busy", persona: "worker")
+    assert {:ok, _} = Server.submit("busy", "slow:30000")
+    task = start!("queued")
+    job = task["job_id"]
+    agent = task["agent"]
+    assert {:ok, %{"status" => "queued"}} = Server.get_job(job)
+    writer = Process.whereis(Server.JobStore.Writer)
+    :ok = :sys.suspend(writer)
+
+    try do
+      close = Task.async(fn -> Server.task_close(task["id"], "done") end)
+      assert {:ok, {:ok, %{"state" => "done"}}} = Task.yield(close, 1_000)
+      assert {:error, {:unknown_agent, ^agent}} = Server.get_agent(agent)
+      assert Map.has_key?(:sys.get_state(Server.Jobs).settling, job)
+    after
+      :ok = :sys.resume(writer)
+    end
+
+    assert {:ok, %{"status" => "cancelled", "started_at" => nil}} = Server.await(job, 5_000)
+  end
+
+  test "recovery interrupts every closed task's job while Manager is stalled", %{tmp_dir: dir} do
+    boot(dir, nil, max_concurrent: 2)
+    tasks = [start!("slow:30000"), start!("slow:30000")]
+
+    for %{"job_id" => job} <- tasks do
+      wait_for(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(job)) end)
+    end
+
+    tasks_pid = Process.whereis(Server.Tasks)
+    jobs = Process.whereis(Server.Jobs)
+
+    # Seed two committed closes whose retirement is still pending.
+    :sys.replace_state(tasks_pid, fn s ->
+      for %{"id" => id, "agent" => agent, "job_id" => job} <- tasks do
+        assert {:ok, row} = s.mod.get(s.ref, id)
+        assert :ok = Server.Jobs.hold_task_close(jobs, id, agent, row["incarnation"], make_ref())
+
+        closed = %{
+          row
+          | "state" => "done",
+            "outcome" => "done",
+            "closed_at" => DateTime.utc_now() |> DateTime.to_iso8601(),
+            "settled_job" => job
+        }
+
+        assert :ok = s.mod.commit(s.ref, closed, [])
+      end
+
+      s
+    end)
+
+    manager = Process.whereis(Server.Manager)
+    :ok = :sys.suspend(manager)
+
+    try do
+      Process.exit(tasks_pid, :kill)
+
+      for %{"job_id" => job} <- tasks do
+        assert {:ok, result} = Server.await(job, 2_000)
+        assert result["status"] == "interrupted"
+      end
+    after
+      :ok = :sys.resume(manager)
+    end
+
+    for %{"agent" => agent} <- tasks do
+      wait_for(fn -> Server.get_agent(agent) == {:error, {:unknown_agent, agent}} end)
+    end
+  end
+
   for admission <- [:accepted, :refused, :refused_before_close] do
     test "a close holds the agent when retry admission is #{admission}", %{
       tmp_dir: dir

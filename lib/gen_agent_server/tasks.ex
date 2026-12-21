@@ -223,9 +223,7 @@ defmodule GenAgentServer.Tasks do
   def handle_info({:recover_task_close, id, token} = message, s) do
     case s.mod.get(s.ref, id) do
       {:ok, %{"state" => state} = task} when state in @closed ->
-        job = task["job_id"]
-        if match?({:ok, %{"status" => "running"}, _}, published_job(s, job)), do: cancel(s, job)
-        retire_closed_task(s, task, token)
+        recover_closed_task(s.server, task, token)
 
       {:ok, _} ->
         finish_task_close(s, id, token)
@@ -862,8 +860,9 @@ defmodule GenAgentServer.Tasks do
     with :ok <- call(hold),
          {:ok, task, new, stop_hold} <- write_terminal(s, task, change) do
       finish_task_hold(s, stop_hold, true)
-      if running?(s, task), do: cancel(s, task["job_id"])
-      retire_closed_task(s, task, token)
+      job = task["job_id"]
+      if not match?({^job, _, _}, stop_hold) and running?(s, task), do: cancel(s, job)
+      retire_closed_task(s, task, token, self())
       {:ok, public(s, new, :admin)}
     else
       {:error, _} = error ->
@@ -872,11 +871,24 @@ defmodule GenAgentServer.Tasks do
     end
   end
 
-  defp retire_closed_task(s, task, token) do
+  # Neither a slow cancellation nor a stalled Manager should hold up another
+  # committed close that Tasks has to recover.
+  defp recover_closed_task(server, task, token) do
+    owner = self()
+    s = %{server: server}
+
+    spawn(fn ->
+      job = task["job_id"]
+      if match?({:ok, %{"status" => "running"}, _}, published_job(s, job)), do: cancel(s, job)
+      retire_closed_task(s, task, token, owner)
+    end)
+  end
+
+  defp retire_closed_task(s, task, token, owner) do
     case stop_agent(s, task) do
       {:error, :server_unavailable} ->
         message = {:recover_task_close, task["id"], token}
-        Process.send_after(self(), message, @retry_outcome_delay_ms)
+        Process.send_after(owner, message, @retry_outcome_delay_ms)
 
       _ ->
         finish_task_close(s, task["id"], token)
