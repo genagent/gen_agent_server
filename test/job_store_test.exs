@@ -52,11 +52,15 @@ defmodule GenAgentServer.JobStoreTest do
           write.()
 
         test ->
+          ref = Process.monitor(test)
           send(test, {:saving, self()})
 
           receive do
-            :go -> write.()
+            :go -> Process.demonitor(ref, [:flush])
+            {:DOWN, ^ref, :process, ^test, _reason} -> :ok
           end
+
+          write.()
       end
     end
   end
