@@ -281,8 +281,12 @@ defmodule GenAgentServer.Tasks do
 
   def handle_call({:stop, id, reason}, _from, s), do: {:reply, stop(s, id, reason), s}
 
-  def handle_call({:close, id, outcome, note}, _from, s),
-    do: {:reply, close(s, id, outcome, note), s}
+  def handle_call({:close, id, outcome, note}, from, s) do
+    case close(s, id, outcome, note, from) do
+      :pending -> {:noreply, s}
+      error -> {:reply, error, s}
+    end
+  end
 
   def handle_call({:changes, attrs}, _from, s), do: {:reply, changes(s, attrs), s}
 
@@ -839,16 +843,16 @@ defmodule GenAgentServer.Tasks do
     |> key_delivery(job(s, task["job_id"]))
   end
 
-  defp close(s, id, outcome, note) do
+  defp close(s, id, outcome, note, from) do
     with {:ok, outcome} <- one_of(outcome, "outcome", @closed),
          {:ok, note} <- optional(note, "note", @question_bytes),
          {:ok, task} <- fetch_record(s, id, :admin),
          :ok <- open(task) do
-      close_while_held(s, task, &closed_task(&1, outcome, note))
+      close_while_held(s, task, &closed_task(&1, outcome, note), from)
     end
   end
 
-  defp close_while_held(s, task, change) do
+  defp close_while_held(s, task, change, from) do
     id = task["id"]
     jobs = Module.concat(s.server, Jobs)
     token = make_ref()
@@ -860,14 +864,30 @@ defmodule GenAgentServer.Tasks do
     with :ok <- call(hold),
          {:ok, task, new, stop_hold} <- write_terminal(s, task, change) do
       finish_task_hold(s, stop_hold, true)
-      job = task["job_id"]
-      if not match?({^job, _, _}, stop_hold) and running?(s, task), do: cancel(s, job)
-      retire_closed_task(s, task, token, self())
-      {:ok, public(s, new, :admin)}
+      reply = {:ok, public(s, new, :admin)}
+      owner = self()
+      server = %{server: s.server}
+
+      spawn(fn ->
+        cancel_closed_job(server, task["job_id"], stop_hold)
+        retire_closed_task(server, task, token, owner)
+        GenServer.reply(from, reply)
+      end)
+
+      :pending
     else
       {:error, _} = error ->
         finish_task_close(s, id, token)
         error
+    end
+  end
+
+  defp cancel_closed_job(_s, id, {id, _, _}), do: :ok
+
+  defp cancel_closed_job(s, id, _hold) do
+    case published_job(s, id) do
+      {:ok, %{"status" => status}, _} when status not in @terminal -> cancel(s, id)
+      _ -> :ok
     end
   end
 

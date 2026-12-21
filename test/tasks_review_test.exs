@@ -794,7 +794,7 @@ defmodule GenAgentServer.TasksCrashTest do
     restarted()
     assert {:ok, %{"state" => "done"}} = Server.task_get(task["id"])
     agent = task["agent"]
-    assert {:error, {:unknown_agent, ^agent}} = Server.get_agent(agent)
+    wait_for(fn -> Server.get_agent(agent) == {:error, {:unknown_agent, agent}} end)
   end
 
   test "close retires the agent while its held job's cancellation is still being saved", %{
@@ -826,13 +826,38 @@ defmodule GenAgentServer.TasksCrashTest do
     assert {:ok, %{"status" => "cancelled", "started_at" => nil}} = Server.await(job, 5_000)
   end
 
-  test "recovery interrupts every closed task's job while Manager is stalled", %{tmp_dir: dir} do
-    boot(dir, nil, max_concurrent: 2)
+  test "a new close leaves recovery free to interrupt other jobs while Manager is stalled", %{
+    tmp_dir: dir
+  } do
+    test = self()
+    restarting = :atomics.new(1, [])
+
+    boot(dir, nil,
+      max_concurrent: 2,
+      before_list: fn filters ->
+        if filters == %{open: true} and :atomics.compare_exchange(restarting, 1, 1, 0) == :ok do
+          send(test, {:recovering, self()})
+
+          receive do
+            :continue_recovery -> :ok
+          after
+            2_000 -> {:error, :test_timeout}
+          end
+        else
+          :ok
+        end
+      end
+    )
+
+    fresh = finish!(start!("fresh"))
     tasks = [start!("slow:30000"), start!("slow:30000")]
 
-    for %{"job_id" => job} <- tasks do
-      wait_for(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(job)) end)
-    end
+    later =
+      for %{"job_id" => job, "agent" => agent} <- tasks do
+        wait_for(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(job)) end)
+        assert {:ok, later} = Server.submit(agent, "queued after close")
+        later
+      end
 
     tasks_pid = Process.whereis(Server.Tasks)
     jobs = Process.whereis(Server.Jobs)
@@ -860,19 +885,37 @@ defmodule GenAgentServer.TasksCrashTest do
     manager = Process.whereis(Server.Manager)
     :ok = :sys.suspend(manager)
 
-    try do
-      Process.exit(tasks_pid, :kill)
+    close =
+      try do
+        :atomics.put(restarting, 1, 1)
+        Process.exit(tasks_pid, :kill)
+        assert_receive {:recovering, recovered}, 1_000
+        close = :gen_server.send_request(recovered, {:close, fresh["id"], "done", nil})
+        send(recovered, :continue_recovery)
 
-      for %{"job_id" => job} <- tasks do
-        assert {:ok, result} = Server.await(job, 2_000)
-        assert result["status"] == "interrupted"
+        for %{"job_id" => job} <- tasks do
+          assert {:ok, result} = Server.await(job, 2_000)
+          assert result["status"] == "interrupted"
+        end
+
+        for job <- later do
+          assert {:ok, %{"status" => "queued", "started_at" => nil}} = Server.get_job(job)
+        end
+
+        assert :timeout = :gen_server.wait_response(close, 0)
+        close
+      after
+        :ok = :sys.resume(manager)
       end
-    after
-      :ok = :sys.resume(manager)
-    end
+
+    assert {:reply, {:ok, %{"state" => "done"}}} = :gen_server.wait_response(close, 1_000)
 
     for %{"agent" => agent} <- tasks do
       wait_for(fn -> Server.get_agent(agent) == {:error, {:unknown_agent, agent}} end)
+    end
+
+    for job <- later do
+      assert {:ok, %{"status" => "failed", "started_at" => nil}} = Server.await(job, 5_000)
     end
   end
 
@@ -1134,7 +1177,7 @@ defmodule GenAgentServer.TasksCrashTest do
 
       if unquote(operation) == :close do
         agent = task["agent"]
-        assert {:error, {:unknown_agent, ^agent}} = Server.get_agent(agent)
+        wait_for(fn -> Server.get_agent(agent) == {:error, {:unknown_agent, agent}} end)
       end
     end
   end
