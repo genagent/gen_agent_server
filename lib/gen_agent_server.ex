@@ -92,6 +92,7 @@ defmodule GenAgentServer do
 
   @default __MODULE__
   @call 15_000
+  @task_call 60_000
 
   def child_spec(opts) do
     %{
@@ -1705,9 +1706,40 @@ defmodule GenAgentServer do
   agent. A closed task accepts no further changes. Option `:note`.
   """
   def task_close(task_id, outcome, opts \\ []) do
-    with :ok <- unsupported(opts, "task_close") do
-      input = %{task_id: task_id, outcome: outcome, note: opts[:note]}
-      task_call(input, &{:close, &1["task_id"], &1["outcome"], &1["note"]}, opts)
+    with :ok <- unsupported(opts, "task_close"),
+         do: close_task_call(%{task_id: task_id, outcome: outcome, note: opts[:note]}, opts)
+  end
+
+  defp close_task_call(input, opts) do
+    deadline = System.monotonic_time(:millisecond) + @task_call
+    # The acknowledgement can arrive before task_call returns. A reply alias
+    # delivers it once and drops late acknowledgements if the caller times out.
+    ack = Process.alias([:reply])
+
+    try do
+      case task_call(input, &{:close, &1["task_id"], &1["outcome"], &1["note"], ack}, opts) do
+        {:closing, result} -> await_task_close(input.task_id, ack, result, deadline)
+        error -> error
+      end
+    after
+      Process.unalias(ack)
+
+      receive do
+        {:task_close_ack, ^ack} -> :ok
+      after
+        0 -> :ok
+      end
+    end
+  end
+
+  defp await_task_close(task_id, ack, result, deadline) do
+    remaining = max(0, deadline - System.monotonic_time(:millisecond))
+
+    receive do
+      {:task_close_ack, ^ack} -> result
+    after
+      remaining ->
+        exit({:timeout, {__MODULE__, :task_close, [task_id]}})
     end
   end
 
@@ -1751,7 +1783,7 @@ defmodule GenAgentServer do
   defp call_tasks(_name, {:error, _} = error), do: error
 
   defp call_tasks(name, message) do
-    GenServer.call(name, message, 60_000)
+    GenServer.call(name, message, @task_call)
   catch
     :exit, {:noproc, _} -> {:error, :server_unavailable}
   end

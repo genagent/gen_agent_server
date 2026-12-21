@@ -767,6 +767,415 @@ defmodule GenAgentServer.TasksCrashTest do
     end
   end
 
+  test "recovery interrupts a closed task's running job while Manager is unavailable", %{
+    tmp_dir: dir
+  } do
+    crash_after_close = fn
+      %{"state" => "done"}, _events -> exit(:kill)
+      _, _events -> :ok
+    end
+
+    boot(dir, {:after_write, crash_after_close})
+    task = start!("slow:30000")
+    job = task["job_id"]
+    wait_for(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(job)) end)
+
+    manager = Process.whereis(Server.Manager)
+    :ok = :sys.suspend(manager)
+
+    try do
+      catch_exit(Server.task_close(task["id"], "done"))
+      assert {:ok, result} = Server.await(job, 1_000)
+      assert result["status"] == "interrupted"
+    after
+      :ok = :sys.resume(manager)
+    end
+
+    restarted()
+    assert {:ok, %{"state" => "done"}} = Server.task_get(task["id"])
+    agent = task["agent"]
+    wait_for(fn -> Server.get_agent(agent) == {:error, {:unknown_agent, agent}} end)
+  end
+
+  test "close retires the agent while its held job's cancellation is still being saved", %{
+    tmp_dir: dir
+  } do
+    boot(dir, nil,
+      max_concurrent: 1,
+      job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")}
+    )
+
+    assert {:ok, _} = Server.start_agent("busy", persona: "worker")
+    assert {:ok, _} = Server.submit("busy", "slow:30000")
+    task = start!("queued")
+    job = task["job_id"]
+    agent = task["agent"]
+    assert {:ok, %{"status" => "queued"}} = Server.get_job(job)
+    writer = Process.whereis(Server.JobStore.Writer)
+    :ok = :sys.suspend(writer)
+
+    try do
+      close = Task.async(fn -> Server.task_close(task["id"], "done") end)
+      assert {:ok, {:ok, %{"state" => "done"}}} = Task.yield(close, 1_000)
+      assert {:error, {:unknown_agent, ^agent}} = Server.get_agent(agent)
+      assert Map.has_key?(:sys.get_state(Server.Jobs).settling, job)
+    after
+      :ok = :sys.resume(writer)
+    end
+
+    assert {:ok, %{"status" => "cancelled", "started_at" => nil}} = Server.await(job, 5_000)
+  end
+
+  for disposition <- [:resume, :restart] do
+    test "close still retires the agent after a worker exit when Tasks must #{disposition}", %{
+      tmp_dir: dir
+    } do
+      boot(dir, nil, job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")})
+      task = start!("slow:30000")
+      job = task["job_id"]
+      agent = task["agent"]
+      wait_for(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(job)) end)
+
+      writer = Process.whereis(Server.JobStore.Writer)
+      manager = Process.whereis(Server.Manager)
+      :ok = :sys.suspend(writer)
+      :ok = :sys.suspend(manager)
+      close = Task.async(fn -> Server.task_close(task["id"], "done") end)
+
+      try do
+        try do
+          wait_for(fn ->
+            jobs = :sys.get_state(Server.Jobs)
+            Map.has_key?(jobs.settling, job) and Map.has_key?(jobs.cancelling, job)
+          end)
+
+          [{worker, _}] = :sys.get_state(Server.Jobs).cancelling[job]
+          tasks = Process.whereis(Server.Tasks)
+          :ok = :sys.suspend(tasks)
+
+          try do
+            monitor = Process.monitor(worker)
+            Process.exit(worker, :kill)
+            assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}, 1_000
+            assert Task.yield(close, 100) == nil
+          after
+            case unquote(disposition) do
+              :resume -> :ok = :sys.resume(tasks)
+              :restart -> Process.exit(tasks, :kill)
+            end
+          end
+        after
+          :ok = :sys.resume(writer)
+        end
+
+        if unquote(disposition) == :resume do
+          assert {:ok, {:ok, %{"state" => "done"}}} = Task.yield(close, 1_000)
+        end
+
+        assert Map.has_key?(:sys.get_state(Server.Jobs).closing_agents, task["id"])
+      after
+        :ok = :sys.resume(manager)
+      end
+
+      if unquote(disposition) == :restart do
+        assert {:ok, %{"state" => "done"}} = Task.await(close, 2_000)
+      end
+
+      wait_for(
+        fn ->
+          Server.get_agent(agent) == {:error, {:unknown_agent, agent}} and
+            not Map.has_key?(:sys.get_state(Server.Jobs).closing_agents, task["id"])
+        end,
+        400
+      )
+    end
+  end
+
+  test "close sends its acknowledgement before Jobs drops the gate", %{tmp_dir: dir} do
+    boot(dir, nil, job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")})
+    task = start!("slow:30000")
+    id = task["id"]
+    job = task["job_id"]
+    agent = task["agent"]
+    wait_for(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(job)) end)
+
+    writer = Process.whereis(Server.JobStore.Writer)
+    :ok = :sys.suspend(writer)
+    close = Task.async(fn -> Server.task_close(id, "done") end)
+
+    {worker, ack} =
+      try do
+        wait_for(fn ->
+          jobs = :sys.get_state(Server.Jobs)
+          Map.has_key?(jobs.settling, job) and Map.has_key?(jobs.cancelling, job)
+        end)
+
+        jobs = :sys.get_state(Server.Jobs)
+        [{worker, _}] = jobs.cancelling[job]
+        assert 1 = :erlang.trace(worker, true, [:send])
+        {worker, jobs.closing_agents[id].ack}
+      after
+        :ok = :sys.resume(writer)
+      end
+
+    assert_receive {:trace, ^worker, :send, {:"$gen_call", _, {:agent_stop, ^agent, _}}, _},
+                   1_000
+
+    receive do
+      {:trace, ^worker, :send, {:task_close_ack, ^ack}, _} ->
+        :ok
+
+      {:trace, ^worker, :send, {:"$gen_cast", {:finish_task_close, ^id, _}}, _} ->
+        flunk("the worker released the gate before acknowledging the close")
+    after
+      1_000 -> flunk("the worker did not acknowledge the close")
+    end
+
+    assert_receive {:trace, ^worker, :send, {:"$gen_cast", {:finish_task_close, ^id, _}}, _},
+                   1_000
+
+    assert {:ok, %{"state" => "done"}} = Task.await(close, 1_000)
+  end
+
+  test "a close can return after retirement while Tasks is stalled", %{tmp_dir: dir} do
+    boot(dir, nil)
+    task = finish!(start!("first"))
+    agent = task["agent"]
+    manager = Process.whereis(Server.Manager)
+    :ok = :sys.suspend(manager)
+    close = Task.async(fn -> Server.task_close(task["id"], "done") end)
+
+    tasks =
+      try do
+        wait_for(fn ->
+          {:messages, messages} = Process.info(manager, :messages)
+          Enum.any?(messages, &match?({:"$gen_call", _, {:agent_stop, ^agent, _}}, &1))
+        end)
+
+        tasks = Process.whereis(Server.Tasks)
+        :ok = :sys.suspend(tasks)
+        tasks
+      after
+        :ok = :sys.resume(manager)
+      end
+
+    try do
+      assert {:ok, %{"state" => "done"}} = Task.await(close, 1_000)
+      assert {:error, {:unknown_agent, ^agent}} = Server.get_agent(agent)
+      wait_for(fn -> not Map.has_key?(:sys.get_state(Server.Jobs).closing_agents, task["id"]) end)
+    after
+      :ok = :sys.resume(tasks)
+    end
+  end
+
+  test "a new close leaves recovery free to interrupt other jobs while Manager is stalled", %{
+    tmp_dir: dir
+  } do
+    test = self()
+    restarting = :atomics.new(1, [])
+
+    boot(dir, nil,
+      max_concurrent: 2,
+      before_list: fn filters ->
+        if filters == %{open: true} and :atomics.compare_exchange(restarting, 1, 1, 0) == :ok do
+          send(test, {:recovering, self()})
+
+          receive do
+            :continue_recovery -> :ok
+          after
+            2_000 -> {:error, :test_timeout}
+          end
+        else
+          :ok
+        end
+      end
+    )
+
+    fresh = finish!(start!("fresh"))
+    tasks = [start!("slow:30000"), start!("slow:30000")]
+
+    later =
+      for %{"job_id" => job, "agent" => agent} <- tasks do
+        wait_for(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(job)) end)
+        assert {:ok, later} = Server.submit(agent, "queued after close")
+        later
+      end
+
+    tasks_pid = Process.whereis(Server.Tasks)
+    jobs = Process.whereis(Server.Jobs)
+
+    # Seed two committed closes whose retirement is still pending.
+    :sys.replace_state(tasks_pid, fn s ->
+      for %{"id" => id, "agent" => agent, "job_id" => job} <- tasks do
+        assert {:ok, row} = s.mod.get(s.ref, id)
+        assert :ok = Server.Jobs.hold_task_close(jobs, id, agent, row["incarnation"], make_ref())
+
+        closed = %{
+          row
+          | "state" => "done",
+            "outcome" => "done",
+            "closed_at" => DateTime.utc_now() |> DateTime.to_iso8601(),
+            "settled_job" => job
+        }
+
+        assert :ok = s.mod.commit(s.ref, closed, [])
+      end
+
+      s
+    end)
+
+    manager = Process.whereis(Server.Manager)
+    :ok = :sys.suspend(manager)
+
+    close =
+      try do
+        :atomics.put(restarting, 1, 1)
+        Process.exit(tasks_pid, :kill)
+        assert_receive {:recovering, recovered}, 1_000
+        fresh_id = fresh["id"]
+        close = Task.async(fn -> Server.task_close(fresh_id, "done") end)
+
+        wait_for(fn ->
+          {:messages, messages} = Process.info(recovered, :messages)
+          Enum.any?(messages, &match?({:"$gen_call", _, {:close, ^fresh_id, "done", nil, _}}, &1))
+        end)
+
+        send(recovered, :continue_recovery)
+
+        for %{"job_id" => job} <- tasks do
+          assert {:ok, result} = Server.await(job, 2_000)
+          assert result["status"] == "interrupted"
+        end
+
+        wait_for(fn ->
+          {:messages, messages} = Process.info(manager, :messages)
+
+          Enum.all?(tasks, fn %{"agent" => agent} ->
+            Enum.any?(messages, &match?({:"$gen_call", _, {:agent_stop, ^agent, _}}, &1))
+          end)
+        end)
+
+        gates = :sys.get_state(jobs).closing_agents
+        for %{"id" => id} <- tasks, do: assert(Map.has_key?(gates, id))
+
+        for job <- later do
+          assert {:ok, %{"status" => "queued", "started_at" => nil}} = Server.get_job(job)
+        end
+
+        assert Task.yield(close, 0) == nil
+        close
+      after
+        :ok = :sys.resume(manager)
+      end
+
+    assert {:ok, %{"state" => "done"}} = Task.await(close, 1_000)
+
+    for %{"agent" => agent} <- tasks do
+      wait_for(fn -> Server.get_agent(agent) == {:error, {:unknown_agent, agent}} end)
+    end
+
+    for job <- later do
+      assert {:ok, %{"status" => "failed", "started_at" => nil}} = Server.await(job, 5_000)
+    end
+  end
+
+  for admission <- [:accepted, :refused, :refused_before_close] do
+    test "a close holds the agent when retry admission is #{admission}", %{
+      tmp_dir: dir
+    } do
+      boot(dir, nil,
+        max_concurrent: 1,
+        job_store_timeout_ms: 3_000,
+        job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")}
+      )
+
+      {task, busy} = stopped_before_first_turn()
+      agent = task["agent"]
+      assert {:ok, already_queued} = Server.submit(agent, "queued before close")
+      writer = Process.whereis(Server.JobStore.Writer)
+      manager = Process.whereis(Server.Manager)
+      :ok = :sys.suspend(writer)
+
+      {retry, close} =
+        try do
+          retry = restart_during_retry_admission(task["id"])
+
+          if unquote(admission) == :refused_before_close do
+            wait_for(
+              fn -> not Map.has_key?(:sys.get_state(Server.Jobs).accepting, retry) end,
+              800
+            )
+          end
+
+          :ok = :sys.suspend(manager)
+          close = Task.async(fn -> Server.task_close(task["id"], "done") end)
+          {retry, close}
+        catch
+          kind, reason ->
+            :sys.resume(writer)
+            :erlang.raise(kind, reason, __STACKTRACE__)
+        end
+
+      later =
+        try do
+          cancel =
+            try do
+              wait_for(fn ->
+                {:messages, messages} = Process.info(manager, :messages)
+                Enum.any?(messages, &match?({:"$gen_call", _, {:agent_stop, ^agent, _}}, &1))
+              end)
+
+              cancel = Task.async(fn -> Server.cancel(busy) end)
+              wait_for(fn -> Map.has_key?(:sys.get_state(Server.Jobs).settling, busy) end)
+
+              if unquote(admission) != :refused_before_close do
+                assert Map.has_key?(:sys.get_state(Server.Jobs).accepting, retry)
+              end
+
+              assert {:ok, %{"status" => "queued"}} = Server.get_job(already_queued)
+
+              if unquote(admission) == :refused do
+                wait_for(
+                  fn -> not Map.has_key?(:sys.get_state(Server.Jobs).accepting, retry) end,
+                  800
+                )
+
+                assert {:error, {:unknown_job, ^retry}} = Server.get_job(retry)
+                assert %{"queued" => 1} = Server.capacity()
+              end
+
+              cancel
+            after
+              :ok = :sys.resume(writer)
+            end
+
+          assert {:ok, _} = Task.await(cancel)
+          assert {:ok, later} = Server.submit(agent, "later")
+          assert {:ok, _} = Server.JobStore.Writer.load(Server.JobStore.Writer)
+          Server.capacity()
+
+          assert {:ok, %{"status" => "queued", "started_at" => nil}} =
+                   Server.get_job(already_queued)
+
+          assert {:ok, %{"status" => "queued", "started_at" => nil}} = Server.get_job(later)
+          later
+        after
+          :ok = :sys.resume(manager)
+        end
+
+      assert {:ok, %{"state" => "done"}} = Task.await(close)
+
+      assert {:ok, %{"status" => "failed", "started_at" => nil}} =
+               Server.await(already_queued, 5_000)
+
+      assert {:ok, %{"status" => "failed", "started_at" => nil}} = Server.await(later, 5_000)
+
+      if unquote(admission) == :accepted do
+        assert {:ok, %{"status" => "cancelled", "started_at" => nil}} = Server.await(retry, 5_000)
+      end
+    end
+  end
+
   test "an accepted retry waits for a pending stop write and runs if the write fails", %{
     tmp_dir: dir
   } do
@@ -928,9 +1337,253 @@ defmodule GenAgentServer.TasksCrashTest do
 
       if unquote(operation) == :close do
         agent = task["agent"]
-        assert {:error, {:unknown_agent, ^agent}} = Server.get_agent(agent)
+        wait_for(fn -> Server.get_agent(agent) == {:error, {:unknown_agent, agent}} end)
       end
     end
+  end
+
+  for {phase, state, status, final_state} <- [
+        {:after_write, "done", "cancelled", "done"},
+        {:before_write, "done", "completed", "ready_for_review"},
+        {:after_write, "stopped", "cancelled", "stopped"}
+      ] do
+    test "a Tasks crash #{phase} preserves the ordinary queue decision for #{state}", %{
+      tmp_dir: dir
+    } do
+      test = self()
+
+      pause = fn
+        %{"state" => unquote(state)}, _events ->
+          send(test, {:writing_terminal_state, self()})
+
+          receive do
+            :interrupt_write -> exit(:kill)
+          after
+            2_000 -> exit(:terminal_write_test_timeout)
+          end
+
+        _, _events ->
+          :ok
+      end
+
+      boot(dir, {unquote(phase), pause}, max_concurrent: 1)
+      assert {:ok, _} = Server.start_agent("other", persona: "worker")
+      assert {:ok, busy} = Server.submit("other", "slow:30000")
+      task = start!("queued")
+      id = task["id"]
+      job = task["job_id"]
+      assert {:ok, %{"status" => "queued"}} = Server.get_job(job)
+
+      writer =
+        Task.async(fn ->
+          case unquote(state) do
+            "done" -> catch_exit(Server.task_close(id, "done"))
+            "stopped" -> catch_exit(Server.task_stop(id))
+          end
+        end)
+
+      assert_receive {:writing_terminal_state, tasks}, 1_000
+
+      try do
+        assert {:ok, _} = Server.cancel(busy)
+        Server.capacity()
+        assert {:ok, %{"status" => "queued", "started_at" => nil}} = Server.get_job(job)
+      after
+        send(tasks, :interrupt_write)
+      end
+
+      Task.await(writer)
+      restarted()
+      assert {:ok, %{"status" => unquote(status)} = result} = Server.await(job, 5_000)
+      assert is_nil(result["started_at"]) == (unquote(status) == "cancelled")
+      assert {:ok, %{"state" => unquote(final_state)}} = Server.task_get(id)
+    end
+  end
+
+  test "a resumed task never dispatches its older held job after another settlement", %{
+    tmp_dir: dir
+  } do
+    test = self()
+    phase = :atomics.new(1, [])
+
+    crash_after_stop = fn
+      %{"last_report" => "original stop"}, _events ->
+        if :atomics.compare_exchange(phase, 1, 0, 1) == :ok, do: exit(:kill), else: :ok
+
+      _, _events ->
+        :ok
+    end
+
+    boot(dir, {:after_write, crash_after_stop},
+      max_concurrent: 1,
+      before_read: fn _id ->
+        if :atomics.compare_exchange(phase, 1, 1, 2) == :ok do
+          send(test, :failed_hold_recovery_read)
+          {:error, :disk}
+        else
+          :ok
+        end
+      end
+    )
+
+    assert {:ok, _} = Server.start_agent("other", persona: "worker")
+    assert {:ok, busy} = Server.submit("other", "slow:30000")
+    task = start!("first")
+    id = task["id"]
+    original = task["job_id"]
+    catch_exit(Server.task_stop(id, reason: "original stop"))
+    restarted()
+    assert_receive :failed_hold_recovery_read, 1_000
+
+    assert {:ok, %{"route" => "prompt", "job_id" => later}} = Server.task_message(id, "again")
+    assert {:ok, _} = Server.cancel(later)
+    assert {:ok, %{"job_id" => ^later, "state" => "stopped"}} = Server.task_get(id)
+    assert {:ok, %{"status" => "queued"}} = Server.get_job(original)
+
+    assert {:ok, _} = Server.cancel(busy)
+    assert {:ok, completed} = Server.await(original, 5_000)
+    assert completed["status"] == "cancelled"
+    assert is_nil(completed["started_at"])
+  end
+
+  test "a close holds later jobs until the agent retires even if its current job is cancelled",
+       %{tmp_dir: dir} do
+    boot(dir, nil, max_concurrent: 2, max_pending: 2, job_ttl_ms: 0)
+    assert {:ok, _} = Server.start_agent("first-slot", persona: "worker")
+    assert {:ok, _} = Server.start_agent("second-slot", persona: "worker")
+    assert {:ok, first} = Server.submit("first-slot", "slow:30000")
+    assert {:ok, second} = Server.submit("second-slot", "slow:30000")
+    task = start!("queued")
+    agent = task["agent"]
+    original = task["job_id"]
+    assert {:ok, later} = Server.submit(agent, "later")
+    assert {:ok, %{"status" => "queued"}} = Server.get_job(original)
+    manager = Process.whereis(Server.Manager)
+    :ok = :sys.suspend(manager)
+
+    close = Task.async(fn -> Server.task_close(task["id"], "done") end)
+
+    try do
+      wait_for(fn ->
+        {:messages, messages} = Process.info(manager, :messages)
+        Enum.any?(messages, &match?({:"$gen_call", _, {:agent_stop, ^agent, _}}, &1))
+      end)
+
+      assert {:ok, _} = Server.cancel(first)
+      Server.capacity()
+      assert {:ok, %{"status" => "queued"}} = Server.get_job(later)
+
+      assert {:ok, _} = Server.cancel(original)
+      assert %{"queued" => 1} = Server.capacity()
+      send(Server.Jobs, :sweep)
+      assert %{"queued" => 1} = Server.capacity()
+      assert {:error, {:unknown_job, ^original}} = Server.get_job(original)
+
+      assert {:ok, unrelated} = Server.submit("first-slot", "unrelated")
+      assert {:ok, %{"status" => "completed"}} = Server.await(unrelated, 5_000)
+      assert {:ok, _} = Server.cancel(second)
+      Server.capacity()
+      assert {:ok, %{"status" => "queued", "started_at" => nil}} = Server.get_job(later)
+    after
+      :ok = :sys.resume(manager)
+    end
+
+    assert {:ok, %{"state" => "done"}} = Task.await(close)
+    assert {:ok, result} = Server.await(later, 5_000)
+    assert result["status"] == "failed"
+    assert is_nil(result["started_at"])
+  end
+
+  test "releasing a hold cannot dispatch a job whose cancellation is still being written", %{
+    tmp_dir: dir
+  } do
+    test = self()
+
+    pause_close = fn
+      %{"state" => "done"}, _events ->
+        send(test, {:writing_close, self()})
+
+        receive do
+          :refuse_close -> {:error, :disk}
+        after
+          2_000 -> exit(:close_write_test_timeout)
+        end
+
+      _, _events ->
+        :ok
+    end
+
+    boot(dir, {:before_write, pause_close},
+      max_concurrent: 1,
+      job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")}
+    )
+
+    assert {:ok, _} = Server.start_agent("other", persona: "worker")
+    assert {:ok, busy} = Server.submit("other", "slow:30000")
+    task = start!("queued")
+    job = task["job_id"]
+    close = Task.async(fn -> Server.task_close(task["id"], "done") end)
+    assert_receive {:writing_close, tasks}, 1_000
+    assert {:ok, _} = Server.cancel(busy)
+    writer = Process.whereis(Server.JobStore.Writer)
+    :ok = :sys.suspend(writer)
+
+    cancel = Task.async(fn -> Server.cancel(job) end)
+
+    try do
+      wait_for(fn -> Map.has_key?(:sys.get_state(Server.Jobs).settling, job) end)
+      send(tasks, :refuse_close)
+      assert {:error, {:task_store_failed, :disk}} = Task.await(close)
+      refute Map.has_key?(:sys.get_state(Server.Jobs).inflight, job)
+    after
+      :ok = :sys.resume(writer)
+    end
+
+    assert {:ok, result} = Task.await(cancel)
+    assert result["status"] == "cancelled"
+    assert is_nil(result["started_at"])
+  end
+
+  test "a failed close leaves an ordinary job in front of later jobs for its agent", %{
+    tmp_dir: dir
+  } do
+    test = self()
+
+    pause = fn
+      %{"state" => "done"}, _events ->
+        send(test, {:writing_close, self()})
+
+        receive do
+          :refuse_close -> {:error, :disk}
+        after
+          2_000 -> exit(:close_write_test_timeout)
+        end
+
+      _, _events ->
+        :ok
+    end
+
+    boot(dir, {:before_write, pause}, max_concurrent: 1)
+    assert {:ok, _} = Server.start_agent("other", persona: "worker")
+    assert {:ok, busy} = Server.submit("other", "slow:30000")
+    task = start!("slow:30000")
+    original = task["job_id"]
+    assert {:ok, later} = Server.submit(task["agent"], "later")
+    close = Task.async(fn -> Server.task_close(task["id"], "done") end)
+    assert_receive {:writing_close, tasks}, 1_000
+
+    try do
+      assert {:ok, _} = Server.cancel(busy)
+      Server.capacity()
+      assert {:ok, %{"status" => "queued"}} = Server.get_job(original)
+      assert {:ok, %{"status" => "queued"}} = Server.get_job(later)
+    after
+      send(tasks, :refuse_close)
+    end
+
+    assert {:error, {:task_store_failed, :disk}} = Task.await(close)
+    wait_for(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(original)) end)
+    assert {:ok, %{"status" => "queued"}} = Server.get_job(later)
   end
 
   test "recovery preserves worker input when a linked retry becomes lost", %{tmp_dir: dir} do

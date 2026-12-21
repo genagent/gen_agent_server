@@ -48,13 +48,19 @@ defmodule GenAgentServer.Jobs do
   def lookup_task_retry(jobs, id, task_id, token),
     do: GenServer.cast(jobs, {:lookup_task_retry, id, task_id, self(), token})
 
-  def hold_retry_stop(name, id, task_id, token),
-    do: GenServer.call(name, {:hold_retry_stop, id, task_id, token})
+  def hold_task_stop(name, id, task_id, kind, token),
+    do: GenServer.call(name, {:hold_task_stop, id, task_id, kind, token})
 
-  def finish_retry_stop(name, id, token, cancel?),
-    do: GenServer.cast(name, {:finish_retry_stop, id, token, cancel?})
+  def finish_task_stop(name, id, token, cancel?),
+    do: GenServer.cast(name, {:finish_task_stop, id, token, cancel?})
 
-  def recover_retry_stops(name), do: GenServer.cast(name, {:recover_retry_stops, self()})
+  def hold_task_close(name, task_id, agent, incarnation, token, ack \\ nil),
+    do: GenServer.call(name, {:hold_task_close, task_id, agent, incarnation, token, ack})
+
+  def finish_task_close(name, task_id, token),
+    do: GenServer.cast(name, {:finish_task_close, task_id, token})
+
+  def recover_task_stops(name), do: GenServer.cast(name, {:recover_task_stops, self()})
 
   @impl true
   def init(opts) do
@@ -101,7 +107,8 @@ defmodule GenAgentServer.Jobs do
       tombstones: %{},
       cancelling: %{},
       pending: [],
-      retry_holds: %{},
+      task_stop_holds: %{},
+      closing_agents: %{},
       inflight: %{},
       busy: MapSet.new(),
       refs: %{},
@@ -245,13 +252,13 @@ defmodule GenAgentServer.Jobs do
       match?(%Scope{}, meta[:scope]) and not Scope.reaches?(meta[:scope], agent, target) ->
         {:reply, {:error, {:unknown_agent, agent}}, s}
 
-      length(s.pending) + map_size(s.accepting) >= s.max_pending ->
+      queued_count(s) + map_size(s.accepting) >= s.max_pending ->
         {:reply, {:error, {:queue_full, s.max_pending}}, s}
 
       match?({:error, _}, checked) ->
         {:reply, checked, s}
 
-      retry_id && (is_map_key(s.accepting, retry_id) or :ets.member(s.table, retry_id)) ->
+      retry_id && used_job_id?(s, retry_id) ->
         {:reply, {:error, :server_unavailable}, s}
 
       true ->
@@ -365,15 +372,20 @@ defmodule GenAgentServer.Jobs do
     {:reply, retry_status(s, id, task_id), s}
   end
 
-  def handle_call({:hold_retry_stop, id, task_id, token}, {owner, _}, s) do
-    case {s.accepting[id], Process.whereis(s.tasks)} do
-      {%{priv: %{task_retry?: true, task_id: ^task_id}} = entry, ^owner}
-      when not is_map_key(entry, :retry_stop) ->
-        entry = Map.put(entry, :retry_stop, {owner, token})
-        {:reply, :ok, put_in(s.accepting[id], entry)}
+  def handle_call({:hold_task_stop, id, task_id, kind, token}, {owner, _}, s) do
+    if Process.whereis(s.tasks) == owner do
+      grant_task_stop_hold(s, id, task_id, {owner, token, kind})
+    else
+      {:reply, :not_pending, s}
+    end
+  end
 
-      _ ->
-        {:reply, :not_pending, s}
+  def handle_call({:hold_task_close, task_id, agent, incarnation, token, ack}, {owner, _}, s) do
+    if Process.whereis(s.tasks) == owner and not is_map_key(s.closing_agents, task_id) do
+      hold = %{owner: owner, token: token, agent: agent, incarnation: incarnation, ack: ack}
+      {:reply, :ok, put_in(s.closing_agents[task_id], hold)}
+    else
+      {:reply, {:error, :server_unavailable}, s}
     end
   end
 
@@ -386,7 +398,7 @@ defmodule GenAgentServer.Jobs do
        "max_concurrent_per_backend" => s.backend_limits,
        "running" => map_size(s.inflight),
        "running_by_backend" => by_backend,
-       "queued" => length(s.pending)
+       "queued" => queued_count(s)
      }, s}
   end
 
@@ -548,9 +560,8 @@ defmodule GenAgentServer.Jobs do
         {:reply, {:ok, job}, s}
 
       [{_, job, %{ref: nil}}] ->
-        # Not dispatched yet: drop it from our queue.
         {admission, accepting} = Map.pop(s.accepting, id)
-        s = %{s | accepting: accepting, pending: List.delete(s.pending, id)}
+        s = remove_cancelled_pending(%{s | accepting: accepting}, id, admission)
         # The writer's row can be readable before the queue notification.
         s = if admission, do: record_submission(s, id, job), else: s
 
@@ -583,14 +594,14 @@ defmodule GenAgentServer.Jobs do
     {:noreply, s}
   end
 
-  def handle_cast({:finish_retry_stop, id, token, cancel?}, s) do
-    case {s.retry_holds[id], s.accepting[id]} do
-      {%{retry_stop: {_owner, ^token}} = entry, _} ->
-        s = %{s | retry_holds: Map.delete(s.retry_holds, id)}
-        {:noreply, release_published_retry(s, id, entry, cancel?)}
+  def handle_cast({:finish_task_stop, id, token, cancel?}, s) do
+    case {s.task_stop_holds[id], s.accepting[id]} do
+      {%{task_stop: {_owner, ^token, _kind}} = entry, _} ->
+        s = %{s | task_stop_holds: Map.delete(s.task_stop_holds, id)}
+        {:noreply, release_held_job(s, id, entry, cancel?)}
 
-      {nil, %{retry_stop: {_owner, ^token}} = entry} ->
-        released = entry |> Map.delete(:retry_stop) |> Map.put(:cancel_before_dispatch, cancel?)
+      {nil, %{task_stop: {_owner, ^token, _kind}} = entry} ->
+        released = entry |> Map.delete(:task_stop) |> Map.put(:cancel_before_dispatch, cancel?)
         {:noreply, put_in(s.accepting[id], released)}
 
       _ ->
@@ -598,12 +609,28 @@ defmodule GenAgentServer.Jobs do
     end
   end
 
-  def handle_cast({:recover_retry_stops, tasks}, s) do
+  def handle_cast({:finish_task_close, task_id, token}, s) do
+    case s.closing_agents[task_id] do
+      %{token: ^token} ->
+        s = %{s | closing_agents: Map.delete(s.closing_agents, task_id)}
+        {:noreply, dispatch_pending(s)}
+
+      _ ->
+        {:noreply, s}
+    end
+  end
+
+  def handle_cast({:recover_task_stops, tasks}, s) do
     if Process.whereis(s.tasks) == tasks do
-      for {id, %{retry_stop: {owner, token}, priv: %{task_id: task_id}}} <-
-            Map.merge(s.accepting, s.retry_holds),
+      for {task_id, %{owner: owner, token: token, ack: ack}} <- s.closing_agents,
           owner != tasks do
-        send(tasks, {:recover_retry_stop, task_id, id, token})
+        send(tasks, {:recover_task_close, task_id, token, ack})
+      end
+
+      for {id, %{task_stop: {owner, token, kind}, priv: %{task_id: task_id}}} <-
+            Map.merge(s.accepting, s.task_stop_holds),
+          owner != tasks do
+        send(tasks, {:recover_task_stop, task_id, id, kind, token})
       end
     end
 
@@ -749,8 +776,17 @@ defmodule GenAgentServer.Jobs do
         notify_retry_decided(s, entry.priv, id)
         s = uncount_child(%{s | accepting: accepting}, entry.lineage)
 
-        # The task write still needs reconciliation even if the writer refused the job.
-        s = if entry[:retry_stop], do: put_in(s.retry_holds[id], entry), else: s
+        # A refusal has no queue position. Keep its hold so the saved task
+        # state still decides whether to release a close's incarnation gate.
+        s =
+          case entry do
+            %{task_stop: _} ->
+              put_in(s.task_stop_holds[id], Map.put(entry, :refused?, true))
+
+            _ ->
+              s
+          end
+
         {:noreply, s}
     end
   end
@@ -881,9 +917,54 @@ defmodule GenAgentServer.Jobs do
   def handle_info(_msg, s), do: {:noreply, s}
 
   # ----------------------------------------------------------------- helpers
+  defp queued_count(s) do
+    # Cancelled or expired holds keep their position without using a slot.
+    # Refused holds were never in the queue.
+    held_without_job =
+      Enum.count(s.task_stop_holds, fn
+        {_id, %{refused?: true}} -> false
+        {id, _} -> not match?([{_, %{"status" => "queued"}, _}], row(s, id))
+      end)
+
+    length(s.pending) - held_without_job
+  end
+
+  defp remove_cancelled_pending(s, id, %{task_stop: _} = admission) do
+    # The writer accepted it, but Jobs has not handled the queue notification yet.
+    %{s | task_stop_holds: Map.put(s.task_stop_holds, id, admission), pending: s.pending ++ [id]}
+  end
+
+  defp remove_cancelled_pending(s, id, _admission) when is_map_key(s.task_stop_holds, id), do: s
+
+  defp remove_cancelled_pending(s, id, _admission),
+    do: %{s | pending: List.delete(s.pending, id)}
+
+  defp grant_task_stop_hold(s, id, task_id, {_, _, kind} = hold) do
+    case {s.task_stop_holds[id], s.accepting[id], row(s, id)} do
+      {%{}, _, _} ->
+        {:reply, {:error, :server_unavailable}, s}
+
+      {nil, %{task_stop: _}, _} ->
+        {:reply, {:error, :server_unavailable}, s}
+
+      {nil, %{priv: %{task_id: ^task_id} = priv} = entry, _}
+      when kind == :current_job or priv.task_retry? == true ->
+        {:reply, :ok, put_in(s.accepting[id], Map.put(entry, :task_stop, hold))}
+
+      {nil, nil, [{_, %{"status" => "queued"} = job, %{task_id: ^task_id} = priv}]}
+      when kind == :current_job ->
+        # The job is already in pending. Leave it in place until the task write ends.
+        entry = %{job: job, priv: priv, task_stop: hold}
+        {:reply, :ok, put_in(s.task_stop_holds[id], entry)}
+
+      _ ->
+        {:reply, :not_pending, s}
+    end
+  end
+
   defp retry_status(s, id, task_id) do
-    case {:ets.lookup(s.table, id), s.retry_holds[id] || s.accepting[id]} do
-      {_, %{retry_stop: _, priv: %{task_id: ^task_id}}} -> :accepting
+    case {:ets.lookup(s.table, id), s.task_stop_holds[id] || s.accepting[id]} do
+      {_, %{task_stop: _, priv: %{task_id: ^task_id}}} -> :accepting
       {[{^id, job, %{task_id: ^task_id} = priv}], _} -> {:ok, job, priv[:error_code]}
       {[], %{priv: %{task_id: ^task_id}}} -> :accepting
       _ -> :missing
@@ -893,10 +974,12 @@ defmodule GenAgentServer.Jobs do
   defp new_job_id(s) do
     id = new_id()
 
-    if Map.has_key?(s.accepting, id) or :ets.member(s.table, id),
-      do: new_job_id(s),
-      else: id
+    if used_job_id?(s, id), do: new_job_id(s), else: id
   end
+
+  defp used_job_id?(s, id),
+    do:
+      is_map_key(s.accepting, id) or is_map_key(s.task_stop_holds, id) or :ets.member(s.table, id)
 
   defp event_owner(:admin), do: %{}
   defp event_owner(:runner), do: %{created_by: :runner, principal: nil}
@@ -1036,9 +1119,9 @@ defmodule GenAgentServer.Jobs do
   # can settle an already readable row while its outcome write is still out.
   defp promote(s, id) do
     case s.accepting[id] do
-      %{retry_stop: _} = entry ->
+      %{task_stop: _} = entry ->
         s = %{s | accepting: Map.delete(s.accepting, id), pending: s.pending ++ [id]}
-        s = put_in(s.retry_holds[id], entry)
+        s = put_in(s.task_stop_holds[id], entry)
         record_submission(s, id, entry.job)
 
       _ ->
@@ -1046,7 +1129,7 @@ defmodule GenAgentServer.Jobs do
     end
   end
 
-  defp release_published_retry(s, id, entry, cancel?) do
+  defp release_held_job(s, id, entry, cancel?) do
     case row(s, id) do
       [{_, %{"status" => "queued"}, _}] when cancel? ->
         %{s | pending: List.delete(s.pending, id)}
@@ -1429,18 +1512,24 @@ defmodule GenAgentServer.Jobs do
   # One clause per dispatch outcome; splitting it would scatter the order.
   # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
   defp dispatch_pending(s) do
-    # `held` collects agents with an earlier job still waiting, so later jobs
-    # of the same agent keep their place behind it.
+    # A close holds the incarnation even before its job is admitted. As we
+    # walk the queue, any other earlier waiting job also holds its own agent.
+    held =
+      Enum.reduce(s.closing_agents, MapSet.new(), fn {_id, hold}, held ->
+        %{agent: agent, incarnation: incarnation} = hold
+        hold_job_agent(held, agent, s.targets[agent], incarnation)
+      end)
+
     {s, keep, _held} =
-      Enum.reduce(s.pending, {s, [], MapSet.new()}, fn id, {s, keep, held} ->
-        case :ets.lookup(s.table, id) do
-          [{_, %{"status" => "queued", "agent" => agent}, priv}] ->
+      Enum.reduce(s.pending, {s, [], held}, fn id, {s, keep, held} ->
+        case {s.task_stop_holds[id], row(s, id)} do
+          {%{job: %{"agent" => agent}, priv: %{incarnation: incarnation}}, _} ->
+            {s, [id | keep], hold_job_agent(held, agent, s.targets[agent], incarnation)}
+
+          {nil, [{_, %{"status" => "queued", "agent" => agent}, priv}]} ->
             t = s.targets[agent]
 
             cond do
-              is_map_key(s.retry_holds, id) ->
-                {s, [id | keep], hold_retry_agent(held, agent, t, priv.incarnation)}
-
               is_nil(t) or t.incarnation != priv.incarnation ->
                 {complete(s, id, "failed", nil, {:agent_gone, agent}), keep, held}
 
@@ -1469,10 +1558,10 @@ defmodule GenAgentServer.Jobs do
     %{s | pending: Enum.reverse(keep)}
   end
 
-  defp hold_retry_agent(held, agent, %{incarnation: incarnation}, incarnation),
+  defp hold_job_agent(held, agent, %{incarnation: incarnation}, incarnation),
     do: MapSet.put(held, agent)
 
-  defp hold_retry_agent(held, _agent, _target, _incarnation), do: held
+  defp hold_job_agent(held, _agent, _target, _incarnation), do: held
 
   # Pushes and caller lookups can arrive out of order; the manager's sequence
   # number decides which is newer.

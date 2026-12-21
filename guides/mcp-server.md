@@ -732,6 +732,10 @@ new agent receives the text.
 | `task_close` | admin | `done` or `dropped`, with an optional `note`; stops the job and the agent. |
 | `task_changes` | admin | Events after a `cursor`; without one, a snapshot of open tasks and a cursor. |
 
+A queued task job waits while `task_stop` or `task_close` saves the new state.
+It is cancelled when the write succeeds and keeps its queue position if the
+write fails.
+
 To answer a `needs_input` question, pass the question with the answer as
 `expected_question`, exactly as `task_get` returned it. The task must still be
 in `needs_input` with that question. If its question is different, it has
