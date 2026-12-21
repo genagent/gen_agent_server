@@ -4,7 +4,8 @@ defmodule GenAgentServer.FakeBackend do
   keyed by session id, so resuming a session id restores its history across
   agent restarts. Prompts: "slow:<ms>" sleeps, "crash" raises in the turn
   task, "tool" emits a tool_use, "fail" returns an error terminal, and "priced"
-  reports cost and cache tokens.
+  reports cost and cache tokens. "block:<label>" signals the registered
+  TurnObserver and waits for cancellation.
   """
   @behaviour GenAgent.Backend
   alias GenAgent.Event
@@ -93,9 +94,18 @@ defmodule GenAgentServer.FakeBackend do
             _ = state
 
             case prompt do
-              "slow:" <> ms -> Process.sleep(String.to_integer(ms))
-              "crash" -> raise "boom"
-              _ -> :ok
+              "slow:" <> ms ->
+                Process.sleep(String.to_integer(ms))
+
+              "block:" <> label ->
+                send(__MODULE__.TurnObserver, {:backend_turn_started, label, self()})
+                Process.sleep(:infinity)
+
+              "crash" ->
+                raise "boom"
+
+              _ ->
+                :ok
             end
 
             tag = session.opts[:persona_tag] || "none"
