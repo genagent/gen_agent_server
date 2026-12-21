@@ -826,6 +826,47 @@ defmodule GenAgentServer.TasksCrashTest do
     assert {:ok, %{"status" => "cancelled", "started_at" => nil}} = Server.await(job, 5_000)
   end
 
+  test "close still retires the agent when its cancellation worker exits", %{tmp_dir: dir} do
+    boot(dir, nil, job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")})
+    task = start!("slow:30000")
+    job = task["job_id"]
+    agent = task["agent"]
+    wait_for(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(job)) end)
+
+    writer = Process.whereis(Server.JobStore.Writer)
+    manager = Process.whereis(Server.Manager)
+    :ok = :sys.suspend(writer)
+    :ok = :sys.suspend(manager)
+    close = Task.async(fn -> Server.task_close(task["id"], "done") end)
+
+    try do
+      try do
+        wait_for(fn ->
+          jobs = :sys.get_state(Server.Jobs)
+          Map.has_key?(jobs.settling, job) and Map.has_key?(jobs.cancelling, job)
+        end)
+
+        [{worker, _}] = :sys.get_state(Server.Jobs).cancelling[job]
+        Process.exit(worker, :kill)
+      after
+        :ok = :sys.resume(writer)
+      end
+
+      assert {:ok, {:ok, %{"state" => "done"}}} = Task.yield(close, 1_000)
+      assert Map.has_key?(:sys.get_state(Server.Jobs).closing_agents, task["id"])
+    after
+      :ok = :sys.resume(manager)
+    end
+
+    wait_for(
+      fn ->
+        Server.get_agent(agent) == {:error, {:unknown_agent, agent}} and
+          not Map.has_key?(:sys.get_state(Server.Jobs).closing_agents, task["id"])
+      end,
+      400
+    )
+  end
+
   test "a new close leaves recovery free to interrupt other jobs while Manager is stalled", %{
     tmp_dir: dir
   } do
