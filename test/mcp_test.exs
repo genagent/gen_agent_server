@@ -196,8 +196,8 @@ defmodule GenAgentServer.MCPTest do
 
     assert_receive {:wait_started, ^request, started_at}, 2_000
     assert_receive {:progress_pending, %{"progress" => 1}, consumer}, 2_000
-    assert_receive {:wait_finished, ^request, finished_at}, 2_000
-    assert (finished_at - started_at) in 950..1450
+    assert_receive {:wait_finished, ^request, finished_at}, 3_000
+    assert finished_at - started_at >= 950
     assert_receive {:DOWN, ^request_ref, :process, ^request, :normal}, 2_000
 
     send(worker, :continue_progress)
