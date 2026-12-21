@@ -23,7 +23,8 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
       dependency). Disabled by default.
     * `--config PATH` — JSON with `base`, `personas`, `agents` and optional
       `delegation` limits (`max_depth`, `max_children`) and
-      `runner_job_visibility` (`"reachable"`, the default, or `"all"`)
+      `runner_job_visibility` (`"reachable"`, the default, or `"all"`) and
+      `mcp.tools` (tool name `allow` and `deny` lists)
       (defaults to the bundled `priv/default_config.json`).
     * `--workdir PATH` — base working directory for agents (default
       `$GEN_AGENT_SERVER_WORKDIR` or the current directory).
@@ -71,6 +72,8 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
   """
   use Mix.Task
 
+  @compile {:no_warn_undefined, GenAgentServer.MCP}
+
   @switches [
     stdio: :boolean,
     http: :boolean,
@@ -100,6 +103,14 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
        do: Application.put_env(:claude_wrapper, :runner, ClaudeWrapper.Runner.Forcola)
   end
 
+  defp require_mcp!(:bridge), do: :ok
+
+  defp require_mcp!(_mode) do
+    unless Code.ensure_loaded?(GenAgentServer.MCP) do
+      Mix.raise("serving MCP over stdio or HTTP requires the optional :snodo dependency")
+    end
+  end
+
   @impl true
   def run(argv) do
     {opts, _rest} = OptionParser.parse!(argv, strict: @switches)
@@ -114,6 +125,7 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
         true -> {:stdio, nil}
       end
 
+    require_mcp!(mode)
     use_leak_free_claude_runner()
 
     # stdout is the MCP wire in stdio modes: keep Mix and Logger off it.
@@ -131,8 +143,10 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
         GenAgentServer.MCP.Bridge.run(connect, read_token(token_file(opts), false))
 
       :stdio ->
-        start_runner(opts, opts[:state] || env("GEN_AGENT_SERVER_STATE"))
-        GenAgentServer.MCP.serve_stdio()
+        config = server_config(opts)
+        runtime = GenAgentServer.MCP.runtime_for_tools(tool_policy(config))
+        start_runner(opts, opts[:state] || env("GEN_AGENT_SERVER_STATE"), [], config)
+        GenAgentServer.MCP.serve_stdio(runtime, [])
 
       :http ->
         serve_http(opts)
@@ -142,6 +156,9 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
   # One branch per command-line option.
   # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
   defp serve_http(opts) do
+    config = server_config(opts)
+    runtime = GenAgentServer.MCP.runtime_for_tools(tool_policy(config))
+
     state =
       opts[:state] || env("GEN_AGENT_SERVER_STATE") ||
         Path.expand("~/.local/share/gen_agent_server/state.json")
@@ -195,10 +212,9 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
       token_file: runner_path && Path.expand(runner_path)
     ]
 
-    start_runner(opts, state, hooks)
-
     {mod, args} =
       GenAgentServer.MCP.http_child_spec(
+        runtime,
         ip: ip,
         port: port,
         token: token,
@@ -207,6 +223,7 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
         allowed_origins: Keyword.get_values(opts, :allowed_origin)
       )
 
+    start_runner(opts, state, hooks, config)
     {:ok, _} = Supervisor.start_link([{mod, args}], strategy: :one_for_one)
 
     Mix.shell().info(
@@ -219,8 +236,7 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
 
   # One branch per command-line option.
   # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
-  defp start_runner(opts, state_path, hooks \\ []) do
-    config = load_config(opts[:config] || env("GEN_AGENT_SERVER_CONFIG"))
+  defp start_runner(opts, state_path, hooks, config) do
     workdir = Path.expand(opts[:workdir] || env("GEN_AGENT_SERVER_WORKDIR") || File.cwd!())
 
     base =
@@ -311,10 +327,56 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
     Enum.uniq(from_env ++ Keyword.get_values(opts, :scrub_env))
   end
 
+  defp server_config(opts), do: load_config(opts[:config] || env("GEN_AGENT_SERVER_CONFIG"))
+
   defp load_config(nil),
     do: load_config(Application.app_dir(:gen_agent_server, "priv/default_config.json"))
 
-  defp load_config(path), do: path |> File.read!() |> JSON.decode!()
+  defp load_config(path) do
+    # Keep object pairs until the policy path has been checked for duplicates.
+    decoder = [object_finish: fn pairs, acc -> {{:object, pairs}, acc} end]
+
+    case JSON.decode(File.read!(path), nil, decoder) do
+      {decoded, nil, ""} -> config_value(decoded, [])
+      {_, nil, _rest} -> Mix.raise("config #{path} has trailing data")
+      {:error, reason} -> Mix.raise("could not decode config #{path}: #{inspect(reason)}")
+    end
+  end
+
+  defp config_value({:object, pairs}, path) do
+    policy_fields =
+      case path do
+        [] -> ["mcp"]
+        ["mcp"] -> ["tools"]
+        ["tools", "mcp"] -> ["allow", "deny"]
+        _ -> []
+      end
+
+    for field <- policy_fields, Enum.count(pairs, &(elem(&1, 0) == field)) > 1 do
+      name = [field | path] |> Enum.reverse() |> Enum.join(".")
+      Mix.raise("config has duplicate field #{name}")
+    end
+
+    Map.new(pairs, fn {key, value} -> {key, config_value(value, [key | path])} end)
+  end
+
+  defp config_value(values, path) when is_list(values),
+    do: Enum.map(values, &config_value(&1, [:element | path]))
+
+  defp config_value(value, _path), do: value
+
+  defp tool_policy(config) do
+    case Map.get(config, "mcp", %{}) do
+      mcp when is_map(mcp) ->
+        case Map.keys(mcp) -- ["tools"] do
+          [] -> Map.get(mcp, "tools", %{})
+          unknown -> Mix.raise("config mcp has unknown fields: #{inspect(Enum.sort(unknown))}")
+        end
+
+      _ ->
+        Mix.raise("config mcp must be an object")
+    end
+  end
 
   # {token, scope} per principal in the file. Token values never appear in
   # error messages.

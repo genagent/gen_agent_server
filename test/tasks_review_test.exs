@@ -303,7 +303,7 @@ defmodule GenAgentServer.TasksOutcomeTest do
   end
 end
 
-# Kills the task process, once, right after or instead of a write.
+# Injects failures or waits at task-store writes.
 defmodule GenAgentServer.CrashingTaskStore do
   @behaviour GenAgentServer.TaskStore
 
@@ -322,7 +322,9 @@ defmodule GenAgentServer.CrashingTaskStore do
   # :fail_after_first - every write but the first returns an error.
   # {:crash_when, fun} - the first matching write crashes before committing.
   # {:reject_when, fun} - matching writes return a store error.
+  # {:before_write, fun} - waits or returns an error before a selected write.
   @impl true
+
   # One clause per trip mode.
   # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
   def commit({db, trip, at, _before_read}, record, events) do
@@ -414,6 +416,55 @@ defmodule GenAgentServer.TasksCrashTest do
   defp crash_start(prompt) do
     catch_exit(Server.task_start("A title", prompt, persona: "worker", idempotency_key: "k"))
     restarted()
+  end
+
+  test "a bound report refuses an agent retired while settlement is saving", %{tmp_dir: dir} do
+    owner = self()
+    writes = :atomics.new(1, [])
+    gate = make_ref()
+
+    before_write = fn
+      %{"state" => "ready_for_review"}, _events ->
+        case :atomics.add_get(writes, 1, 1) do
+          1 ->
+            {:error, :disk}
+
+          2 ->
+            send(owner, {:settling, self(), gate})
+
+            receive do
+              {:resume_settlement, ^gate} -> :ok
+            after
+              5_000 -> {:error, :test_timeout}
+            end
+
+          _ ->
+            :ok
+        end
+
+      _, _ ->
+        :ok
+    end
+
+    boot(dir, {:before_write, before_write})
+    %{"id" => id, "agent" => agent, "job_id" => job_id} = start!("original report")
+    assert {:ok, %{"status" => "completed"}} = Server.await(job_id, 5_000)
+
+    caller =
+      Task.async(fn -> Server.task_update(id, session_agent: agent, report: "late report") end)
+
+    assert_receive {:settling, tasks, ^gate}, 5_000
+
+    try do
+      assert :ok = Server.stop_agent(agent)
+    after
+      send(tasks, {:resume_settlement, gate})
+    end
+
+    assert {:error, {:unknown_task, ^id}} = Task.await(caller)
+    assert {:ok, %{"last_report" => report, "events" => events}} = Server.task_get(id)
+    assert report =~ "original report"
+    assert Enum.map(events, & &1["kind"]) == ~w(task.created task.working task.ready_for_review)
   end
 
   defp restarted do

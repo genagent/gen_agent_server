@@ -42,9 +42,9 @@ defmodule GenAgentServer.JobStore.Writer do
   @doc false
   # An acceptance the writer decides (#209). Jobs hands over the job, the
   # caller's `from`, its row and its deadline, and starts a deadline process
-  # (`arbiter`). Whichever claims the job first in the claims table answers
+  # (`arbiter`). Whichever claims the submission first in the claims table answers
   # the caller: the writer, once the record is written (`{:ok, id}`, after
-  # putting the row in Jobs' table and telling Jobs), or the arbiter at the
+  # putting the row in Jobs' table and before queuing it), or the arbiter at the
   # deadline (`job_store_unavailable`). A record whose acceptance was refused
   # is deleted before the writer takes its next message, so neither a reload
   # nor a restarted Jobs ever sees it. Nothing here waits on Jobs' mailbox.
@@ -55,36 +55,47 @@ defmodule GenAgentServer.JobStore.Writer do
   # The deadline side of an acceptance: a process of its own, so neither a
   # busy Jobs nor a stalled store delays the caller's refusal.
   # `claims` is the claims table by id, taken when Jobs started.
-  def start_arbiter(claims, id, from, jobs, wait) do
-    spawn(fn ->
-      receive do
-        :done -> forget_claim(claims, id)
-      after
-        wait ->
-          if claim(claims, id, :deadline) do
-            GenServer.reply(from, {:error, :job_store_unavailable})
-            send(jobs, {:accept_refused, id})
-          else
-            # The writer won; it is telling Jobs and the caller.
-            forget_claim(claims, id)
-          end
-      end
-    end)
+  def start_arbiter(claims, id, from, {jobs, job_table}, wait) do
+    claim_ref = {job_table, make_ref()}
+
+    arbiter =
+      spawn(fn ->
+        receive do
+          :done -> forget_claim(claims, claim_ref)
+        after
+          wait ->
+            if claim(claims, claim_ref, :deadline) do
+              GenServer.reply(from, {:error, :job_store_unavailable})
+              send(jobs, {:accept_refused, id})
+
+              # A replacement scheduler may already have loaded before this
+              # deadline fired. Retire any claim it could not have seen.
+              if job_table_gone?(job_table), do: forget_claim(claims, claim_ref)
+            else
+              # The writer won; it is telling Jobs and the caller.
+              forget_claim(claims, claim_ref)
+            end
+        end
+      end)
+
+    {arbiter, claim_ref}
   end
 
-  # A claims table gone with its writer refuses: the caller hears nothing
-  # else, and the restarted writer and Jobs start clean.
-  defp claim(claims, id, who) do
-    :ets.insert_new(claims, {id, who})
+  # If the writer's table disappears, the caller can learn of the scheduler
+  # restart through its call monitor. The arbiter cannot infer refusal.
+  defp claim(claims, claim_ref, who) do
+    :ets.insert_new(claims, {claim_ref, who})
   rescue
-    ArgumentError -> who == :deadline
+    ArgumentError -> false
   end
 
-  defp forget_claim(claims, id) do
-    :ets.delete(claims, id)
+  defp forget_claim(claims, claim_ref) do
+    :ets.delete(claims, claim_ref)
   rescue
     ArgumentError -> true
   end
+
+  defp job_table_gone?(table), do: :ets.info(table, :owner) == :undefined
 
   defp record(job, priv) do
     %{
@@ -145,6 +156,10 @@ defmodule GenAgentServer.JobStore.Writer do
 
   @impl true
   def handle_call(:load, _from, s) do
+    for {{job_table, _} = claim_ref, _winner} <- :ets.tab2list(s.claims),
+        job_table_gone?(job_table),
+        do: forget_claim(s.claims, claim_ref)
+
     case s.mod.load(s.ref) do
       {:ok, rows} -> {:reply, {:ok, rows}, %{s | lines: length(rows)}}
       {:error, _} = error -> {:reply, error, s}
@@ -169,9 +184,9 @@ defmodule GenAgentServer.JobStore.Writer do
   end
 
   def handle_cast({:accept, record, a}, s) do
-    if :ets.member(s.claims, a.id) do
-      # Refused at its deadline before we got to it: nothing to write.
-      forget_claim(s.claims, a.id)
+    if :ets.member(s.claims, a.claim) or job_table_gone?(a.table) do
+      # The deadline answered first or the scheduler has already exited.
+      forget_claim(s.claims, a.claim)
       {:noreply, s}
     else
       {result, s} = write(s, s.durable, record)
@@ -186,16 +201,15 @@ defmodule GenAgentServer.JobStore.Writer do
 
   defp decide(s, result, a) do
     cond do
-      not claim(s.claims, a.id, :writer) ->
+      not claim(s.claims, a.claim, :writer) ->
         # The deadline answered first: the record must not stay.
-        forget_claim(s.claims, a.id)
+        forget_claim(s.claims, a.claim)
         delete(s, a.id)
 
       result == :ok and put_row(a) ->
-        # Jobs hears before the caller, so the caller's next call into Jobs
-        # finds the job accepted.
-        send(a.jobs, {:accepted, a.id})
+        # The row is readable now. Send success before allowing dispatch.
         GenServer.reply(a.from, {:ok, a.id})
+        send(a.jobs, {:accepted, a.id})
         send(a.arbiter, :done)
         s
 

@@ -53,8 +53,16 @@ defmodule GenAgentServer.ScopeApiTest do
         {:scoped, &Server.run("p", [persona: "worker"] ++ &1), &match?({:error, _}, &1)},
       {:await, 3} =>
         {:scoped, &Server.await(job, 1_000, &1), &match?({:error, {:unknown_job, _}}, &1)},
+      {:await_many, 4} =>
+        {:scoped, &Server.await_many([job], :all, 0, &1),
+         &match?({:error, {:unknown_job, _}}, &1)},
+      {:await_many_with_lineage, 4} =>
+        {:scoped, &Server.await_many_with_lineage([job], :all, 0, &1),
+         &match?({:error, {:unknown_job, _}}, &1)},
       {:get_job, 2} =>
         {:scoped, &Server.get_job(job, &1), &match?({:error, {:unknown_job, _}}, &1)},
+      {:job_events, 2} =>
+        {:scoped, &Server.job_events(job, &1), &match?({:error, {:unknown_job, _}}, &1)},
       {:list_jobs, 1} => {:scoped, &Server.list_jobs(&1), &(&1 == [])},
       {:list_job_summaries, 2} => {:scoped, &Server.list_job_summaries(&1, :runner), &(&1 == [])},
       {:job_labels_visible?, 2} =>

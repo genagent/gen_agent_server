@@ -3,8 +3,8 @@
 ```elixir
 # mix.exs
 {:gen_agent_server, github: "genagent/gen_agent_server"},
-{:gen_agent_claude, "~> 0.9.0"},   # whichever backends you use
-{:gen_agent_codex, "~> 0.11.1"}
+{:gen_agent_claude, "~> 0.10.0"},  # whichever backends you use
+{:gen_agent_codex, "~> 0.11.2"}
 
 # supervision tree
 {GenAgentServer,
@@ -288,7 +288,7 @@ in one of three ways, and none runs as admin when given one:
 
 - **Applies it**, as the MCP adapter does for that principal: persona and
   agent reads, `notify/3`, `submit/3`, `ask/3`, `run/2`, `await/3`,
-  `get_job/2`, `list_jobs/1`, `list_job_summaries/2`,
+  `get_job/2`, `job_events/2`, `list_jobs/1`, `list_job_summaries/2`,
   `job_labels_visible?/2`, `cancel/2` and `task_update/2`.
 - **Refuses it** with `{:error, {:scope_unsupported, name}}`: admin writes
   (personas, agents), `message/3`, `hook_event/3`, `capacity/1`,
@@ -301,6 +301,24 @@ in one of three ways, and none runs as admin when given one:
 
 A `scope:` that is not a `GenAgentServer.Scope` (a decoded config map, for
 example) raises `ArgumentError` in every function, `RunnerView` included.
+
+## Polling a job's events
+
+Read progress with `GenAgentServer.job_events/2`. Save the returned cursor
+and pass it back to read the next page. A page reflects the current job
+status and the events received so far.
+
+```elixir
+{:ok, page} = GenAgentServer.job_events(job_id, actor: :runner)
+{:ok, next} = GenAgentServer.job_events(job_id, actor: :runner, cursor: page["cursor"])
+```
+
+The journal retains up to 64 events per job in memory. Each entry contains
+a normalized kind and its UTC receipt time from the best-effort stream.
+Runners and scoped principals can read journals for their own visible jobs.
+If `"gap"` is true, resume from the oldest events returned on that page.
+A terminal job keeps its final result available through `get_job/2`
+independently of how many events the journal can serve.
 
 ## Stores
 
@@ -350,9 +368,13 @@ writer does anything else). Once the scheduler takes the submit, the job
 store's writer decides the acceptance and answers the caller itself, or a
 deadline process of its own refuses it, so the answer no longer waits on
 the scheduler and a submit is never accepted after its caller's deadline.
-The accepted job is readable as soon as `submit` returns; the scheduler
-queues it when it catches up. The delete of a refused record is synced too
-(with `delete_durable/2`, where a custom store has it; otherwise `delete/2`),
+On a scheduler restart, admission claims tied to its discarded job table
+are cleared.
+The accepted job is readable as soon as `submit` returns. The writer sends
+the success reply before telling the scheduler to queue it. If the writer
+exits mid-admission, the submit call can exit before its outcome is known.
+The delete of a refused record is synced too (with `delete_durable/2`,
+where a custom store has it; otherwise `delete/2`),
 and tried once more if it fails. Each failed attempt counts in the admin
 monitor's `job_store` health. The caller hears the refusal before the
 delete, so a crash in between, or both attempts failing, can bring the
@@ -406,7 +428,9 @@ definition. Runner redaction still applies. No separate full prompt, event
 stream, PID, reference or monitor is saved. **Protect the file** since short
 prompts fit in the preview and results can quote inputs or contain secrets.
 
-Sweeps remove terminal jobs after `job_ttl_ms` (one hour by default) and
+Sweeps remove terminal jobs once `job_ttl_ms` (one hour by default) has
+elapsed since the job's `finished_at` timestamp. A TTL of zero makes a
+terminal job eligible for the first sweep after it finishes. Sweeps also
 evict the oldest outcomes over `max_jobs` (1,000 by default). The server
 compacts the log on load and at a sweep with more than twice as many lines
 as live records. A truncated final write is recoverable. A corrupt interior
@@ -460,13 +484,20 @@ the job when a job store is configured.
   attempt's message ends in `(delegation_limit)` and the attempt does not
   count. `run` checks `parent_job` and the limits before it starts its
   throwaway agent.
-- The server does not know which job an MCP call comes from, so `parent_job`
-  is stated by the caller. The delegation limits bind only callers that
-  state it; a caller that leaves it out creates a top-level job. How an agent
-  learns its own job id (for example from its prompt) is up to the host.
-  Scoped principals (#153, planned) close this gap by letting the server
-  know a scoped caller's job, so the limits cannot be skipped by leaving
-  `parent_job` out.
+- For server-assigned lineage, configure a scoped principal with
+  [a session agent](mcp-server.md#scoped-principals) and give that token to
+  that agent. At submission, the scheduler derives the parent from the
+  session agent's running job. A caller that supplies its expected job ID
+  receives an error if that job is no longer eligible. Without a running
+  session job, callers can name an eligible parent or omit `parent_job` to
+  submit at the top level.
+- Admission reserves a fan-out slot while a durable write is pending. A
+  refused admission releases the reservation. Each accepted child counts for
+  the life of the parent job and settles independently, including after
+  parent cancellation. Stored lineage remains part of the child record across
+  restarts and after the parent expires, subject to the caller's job visibility.
+  Queued or running records recovered from a job store become `lost` when
+  the scheduler restarts.
 
 ## Usage and telemetry
 

@@ -83,6 +83,17 @@ defmodule GenAgentServer.RunnerView do
     end
   end
 
+  @doc "Wait for a job set and project its snapshots for the caller."
+  def await_many(ids, mode, timeout \\ 300_000, opts \\ []) do
+    with {:ok, opts, view} <- read_opts(opts),
+         {:ok, jobs, visible} <- GenAgentServer.await_many_with_lineage(ids, mode, timeout, opts) do
+      {:ok,
+       Enum.map(jobs, fn job ->
+         job |> job_details(opts, visible) |> GenAgentServer.JobView.apply(view)
+       end)}
+    end
+  end
+
   @doc """
   List jobs as the caller may see them: `GenAgentServer.list_jobs/1`
   (filters `:agent`, `:status`, `:labels`, `:limit`) with the caller's
@@ -110,8 +121,10 @@ defmodule GenAgentServer.RunnerView do
   @doc "A job as the caller may see it (see the module doc)."
   @spec job(map(), opts()) :: map()
   def job(job, opts \\ []) do
-    opts = check!(opts)
+    job_details(job, check!(opts), nil)
+  end
 
+  defp job_details(job, opts, visible_lineage) do
     cond do
       not runner?(opts) ->
         job
@@ -125,7 +138,7 @@ defmodule GenAgentServer.RunnerView do
         job
         |> Map.replace("error", job["error"] && (code || "backend_error"))
         |> Map.replace("error_info", nil)
-        |> runner_lineage(opts)
+        |> runner_lineage(opts, visible_lineage)
         |> runner_labels(job, opts)
     end
   end
@@ -245,11 +258,16 @@ defmodule GenAgentServer.RunnerView do
 
   # A runner's own job may descend from jobs a runner cannot see: such a link
   # reads as nil rather than naming the hidden job.
-  defp runner_lineage(job, opts) do
+  defp runner_lineage(job, opts, visible_lineage \\ nil) do
     Enum.reduce(~w(parent_job root_job), job, fn key, job ->
       case job[key] do
         id when is_binary(id) ->
-          if lineage_hidden?(id, opts), do: Map.put(job, key, nil), else: job
+          hidden? =
+            if visible_lineage,
+              do: not MapSet.member?(visible_lineage, id),
+              else: lineage_hidden?(id, opts)
+
+          if hidden?, do: Map.put(job, key, nil), else: job
 
         _ ->
           job
@@ -302,6 +320,11 @@ defmodule GenAgentServer.RunnerView do
     :runner_persona_required,
     :runner_backend_override,
     :invalid_event,
+    :invalid_wait_ids,
+    :invalid_wait_mode,
+    :invalid_wait_timeout,
+    :invalid_cursor,
+    :invalid_limit,
     :tasks_disabled,
     :task_closed,
     :server_unavailable,

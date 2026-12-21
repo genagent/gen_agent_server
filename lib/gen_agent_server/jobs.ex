@@ -29,7 +29,7 @@ defmodule GenAgentServer.Jobs do
   use GenServer
 
   alias GenAgent.Client
-  alias GenAgentServer.{JobChanges, Scope, Usage}
+  alias GenAgentServer.{JobChanges, JobEvents, Scope, Usage}
   alias GenAgentServer.JobStore.Writer
 
   @terminal ~w(completed failed cancelled interrupted lost)
@@ -70,6 +70,8 @@ defmodule GenAgentServer.Jobs do
       # The task process, told about finished jobs when tasks are enabled.
       tasks: opts[:tasks],
       ttl: Keyword.get(opts, :job_ttl_ms, 3_600_000),
+      # DateTime.utc_now(), which stamps completed jobs, uses the OS wall clock.
+      expiry_clock: &System.os_time/1,
       max_jobs: Keyword.get(opts, :max_jobs, 1_000),
       limit: Keyword.get(opts, :max_concurrent, 8),
       backend_limits: Keyword.get(opts, :max_concurrent_per_backend, %{}),
@@ -93,9 +95,12 @@ defmodule GenAgentServer.Jobs do
       refs: %{},
       monitors: %{},
       changes: JobChanges.new(),
+      event_logs: %{},
       # Our monitor ref => {pid, subscription ref} for job change subscribers.
       subscribers: %{},
+      # Job id => caller monitors. Each monitor owns one wait, even across jobs.
       waiters: %{},
+      waiter_jobs: %{},
       # Submits whose acceptance the writer is deciding: id => %{job, priv,
       # lineage}. The writer or the deadline answers the caller; we hear which
       # and only then queue the job (or release its delegation slot).
@@ -133,6 +138,7 @@ defmodule GenAgentServer.Jobs do
       task_id: record["task_id"],
       principal: record["principal"],
       runner_labels: record["runner_labels"] == true,
+      event_cursor: {JobEvents.epoch(), true},
       last_event: nil,
       submitted: nil,
       dispatched: nil
@@ -238,7 +244,7 @@ defmodule GenAgentServer.Jobs do
 
       true ->
         {:ok, lineage} = checked
-        id = retry_id || new_id()
+        id = retry_id || new_job_id(s)
 
         job = %{
           "id" => id,
@@ -295,6 +301,7 @@ defmodule GenAgentServer.Jobs do
           submitted: System.monotonic_time(),
           dispatched: nil,
           last_event: nil,
+          event_cursor: {JobEvents.epoch(), false},
           usage: nil,
           cost_usd: nil
         }
@@ -320,7 +327,9 @@ defmodule GenAgentServer.Jobs do
             # The delegation slot is reserved now, so concurrent submits
             # cannot overrun the limit; released if the write is refused.
             s = count_child(s, lineage)
-            arbiter = Writer.start_arbiter(s.claims_id, id, from, self(), wait)
+
+            {arbiter, claim} =
+              Writer.start_arbiter(s.claims_id, id, from, {self(), s.table_id}, wait)
 
             Writer.accept(s.writer, %{
               id: id,
@@ -330,7 +339,8 @@ defmodule GenAgentServer.Jobs do
               row: {id, job, priv},
               table: s.table_id,
               jobs: self(),
-              arbiter: arbiter
+              arbiter: arbiter,
+              claim: claim
             })
 
             entry = %{job: job, priv: priv, lineage: lineage}
@@ -384,6 +394,23 @@ defmodule GenAgentServer.Jobs do
     {:reply, reply, s}
   end
 
+  def handle_call({:job_events, id, cursor, limit, role}, _from, s) do
+    owner = Map.put(event_owner(role), :event_cursor, :"$2")
+    match = {{id, %{"status" => :"$1"}, owner}, [], [{{:"$1", :"$2"}}]}
+
+    result =
+      case :ets.select(s.table, [match]) do
+        [{status, event_cursor}] ->
+          with {:ok, page} <- JobEvents.page(s.event_logs[id], event_cursor, cursor, limit),
+               do: {:ok, Map.merge(page, %{"job_id" => id, "status" => status})}
+
+        [] ->
+          {:error, {:unknown_job, id}}
+      end
+
+    {:reply, result, s}
+  end
+
   # `ref` is the subscriber's own monitor of this process, created with an
   # alias: changes are sent to the alias, so they stop the moment the
   # subscriber demonitors, and a restart and the changes share one ref.
@@ -419,10 +446,24 @@ defmodule GenAgentServer.Jobs do
         {:reply, {:ok, job}, s}
 
       _job ->
-        timer = Process.send_after(self(), {:await_timeout, id, from}, timeout)
+        {:noreply, add_waiter(s, [id], [id], :single, timeout, from)}
+    end
+  end
 
-        {:noreply,
-         %{s | waiters: Map.update(s.waiters, id, [{from, timer}], &[{from, timer} | &1])}}
+  def handle_call({:await_many, ids, mode, deadline}, from, s) do
+    case snapshots(s, ids) do
+      {:ok, jobs} = result ->
+        pending = for %{"id" => id, "status" => status} <- jobs, status not in @terminal, do: id
+        timeout = max(0, deadline - System.monotonic_time(:millisecond))
+
+        if timeout == 0 or pending == [] or (mode == :any and length(pending) < length(ids)) do
+          {:reply, result, s}
+        else
+          {:noreply, add_waiter(s, ids, pending, mode, timeout, from)}
+        end
+
+      {:error, _} = error ->
+        {:reply, error, s}
     end
   end
 
@@ -434,21 +475,6 @@ defmodule GenAgentServer.Jobs do
     wait = max(sent_at + s.store_timeout - System.monotonic_time(:millisecond), 0)
     Process.send_after(self(), {:cancel_deadline, elem(msg, 1), from}, wait)
     handle_call(msg, from, s)
-  end
-
-  # A job the writer has accepted (its row is in the table) but whose
-  # `{:accepted}` we have not handled yet is queued before a cancel acts on
-  # it, so the cancel cannot be undone by the late `{:accepted}`. A job still
-  # being decided is not known to anyone yet.
-  def handle_call(msg, from, s)
-      when is_tuple(msg) and tuple_size(msg) in 2..3 and elem(msg, 0) == :cancel and
-             is_map_key(s.accepting, elem(msg, 1)) do
-    id = elem(msg, 1)
-    s = promote(s, id)
-
-    if is_map_key(s.accepting, id),
-      do: {:reply, {:error, {:unknown_job, id}}, s},
-      else: handle_call(msg, from, s)
   end
 
   # A runner may cancel only jobs of agents it can reach, decided here against
@@ -488,7 +514,7 @@ defmodule GenAgentServer.Jobs do
           else: {:reply, {:error, {:unknown_job, id}}, s}
 
       _ ->
-        handle_call({:cancel, id}, from, s)
+        {:reply, {:error, {:unknown_job, id}}, s}
     end
   end
 
@@ -504,10 +530,14 @@ defmodule GenAgentServer.Jobs do
       [{_, %{"status" => st} = job, _}] when st in @terminal ->
         {:reply, {:ok, job}, s}
 
-      [{_, _job, %{ref: nil}}] ->
+      [{_, job, %{ref: nil}}] ->
         # Not dispatched yet: drop it from our queue.
-        s =
-          complete(%{s | pending: List.delete(s.pending, id)}, id, "cancelled", nil, :cancelled)
+        {admission, accepting} = Map.pop(s.accepting, id)
+        s = %{s | accepting: accepting, pending: List.delete(s.pending, id)}
+        # The writer's row can be readable before the queue notification.
+        s = if admission, do: record_submission(s, id, job), else: s
+
+        s = complete(s, id, "cancelled", nil, :cancelled)
 
         if is_map_key(s.settling, id),
           do: {:noreply, add_canceller(s, id, from)},
@@ -550,21 +580,13 @@ defmodule GenAgentServer.Jobs do
     do: {:noreply, settle(s, ref, "failed", nil, {:rejected, reason})}
 
   def handle_info({:gen_agent, :event, _name, ref, event}, s) do
-    with id when is_binary(id) <- s.refs[ref],
-         [{_, job, priv}] <- :ets.lookup(s.table, id) do
-      first? = job["progress"]["events"] == 0
-      received = System.monotonic_time()
-      job = progress(job, event)
-      priv = priv |> Map.put(:last_event, received) |> capture_usage(event)
-      :ets.insert(s.table, {id, job, priv})
-
-      if first? do
-        emit(:first_event, job, %{
-          duration_ms: elapsed_ms(priv.submitted, received),
-          dispatch_to_first_event_ms: elapsed_ms(priv.dispatched, received)
-        })
+    s =
+      with id when is_binary(id) <- s.refs[ref],
+           [{_, job, priv}] <- :ets.lookup(s.table, id) do
+        record_event(s, id, job, priv, event)
+      else
+        _ -> s
       end
-    end
 
     {:noreply, s}
   end
@@ -730,6 +752,11 @@ defmodule GenAgentServer.Jobs do
   def handle_info({:DOWN, mon, :process, _pid, _reason}, s) when is_map_key(s.subscribers, mon),
     do: {:noreply, %{s | subscribers: Map.delete(s.subscribers, mon)}}
 
+  def handle_info({:DOWN, mon, :process, _pid, _reason}, s) when is_map_key(s.waiter_jobs, mon) do
+    {_waiter, s} = remove_waiter(s, mon)
+    {:noreply, s}
+  end
+
   def handle_info({:DOWN, mon, :process, pid, _reason}, s) when is_map_key(s.target_mons, mon) do
     {n, mons} = Map.pop(s.target_mons, mon)
     s = %{s | target_mons: mons}
@@ -763,14 +790,14 @@ defmodule GenAgentServer.Jobs do
     end
   end
 
-  def handle_info({:await_timeout, id, from}, s) do
-    {mine, rest} = Enum.split_with(Map.get(s.waiters, id, []), fn {f, _} -> f == from end)
-    if mine != [], do: GenServer.reply(from, {:ok, lookup(s, id)})
-    {:noreply, %{s | waiters: Map.put(s.waiters, id, rest)}}
+  def handle_info({:await_timeout, monitor}, s) do
+    {waiter, s} = remove_waiter(s, monitor)
+    if waiter, do: GenServer.reply(waiter.from, waiter_reply(s, waiter))
+    {:noreply, s}
   end
 
   def handle_info(:sweep, s) do
-    cutoff = now_ms() - s.ttl
+    cutoff = s.expiry_clock.(:millisecond) - s.ttl
 
     terminal =
       for {id, %{"status" => st, "finished_at" => f}, _} <- :ets.tab2list(s.table),
@@ -789,17 +816,50 @@ defmodule GenAgentServer.Jobs do
 
     removed = expired ++ oldest
     Enum.each(removed, &:ets.delete(s.table, &1))
+    s = Enum.reduce(removed, s, &expire_waiters(&2, &1))
     Writer.sweep(s.writer, removed, :ets.info(s.table, :size))
     stale = now_ms() - 60_000
     tombstones = Map.reject(s.tombstones, fn {_, {_, at}} -> at < stale end)
 
     Process.send_after(self(), :sweep, @sweep_ms)
-    {:noreply, %{s | tombstones: tombstones}}
+    {:noreply, %{s | tombstones: tombstones, event_logs: Map.drop(s.event_logs, removed)}}
   end
 
   def handle_info(_msg, s), do: {:noreply, s}
 
   # ----------------------------------------------------------------- helpers
+  defp new_job_id(s) do
+    id = new_id()
+
+    if Map.has_key?(s.accepting, id) or :ets.member(s.table, id),
+      do: new_job_id(s),
+      else: id
+  end
+
+  defp event_owner(:admin), do: %{}
+  defp event_owner(:runner), do: %{created_by: :runner, principal: nil}
+  defp event_owner({:scoped, scope}), do: %{principal: scope.name}
+
+  defp record_event(s, id, job, priv, event) do
+    first? = job["progress"]["events"] == 0
+    received = System.monotonic_time()
+    job = progress(job, event)
+    priv = priv |> Map.put(:last_event, received) |> capture_usage(event)
+    :ets.insert(s.table, {id, job, priv})
+
+    if first? do
+      emit(:first_event, job, %{
+        duration_ms: elapsed_ms(priv.submitted, received),
+        dispatch_to_first_event_ms: elapsed_ms(priv.dispatched, received)
+      })
+    end
+
+    log =
+      JobEvents.record(s.event_logs[id], Map.get(event, :kind), job["progress"]["last_event_at"])
+
+    %{s | event_logs: Map.put(s.event_logs, id, log)}
+  end
+
   defp change_snapshot(s, limit) do
     %{
       "snapshot" => GenAgentServer.Monitor.snapshot(s, :admin, limit, @terminal),
@@ -910,19 +970,18 @@ defmodule GenAgentServer.Jobs do
   defp claims_id(nil), do: nil
   defp claims_id(writer), do: :ets.whereis(Writer.claims(writer))
 
-  # Queue a job the writer accepted, once: its row is in the table. A row
-  # something here already settled (it was read and acted on before we
-  # heard) stays as it is and is not queued again.
+  # Only the writer's notification can release a job to dispatch. A cancel
+  # can settle an already readable row while its outcome write is still out.
   defp promote(s, id) do
-    with %{} = entry <- s.accepting[id],
-         [{_, job, _}] <- :ets.lookup(s.table, id) do
-      s = %{s | accepting: Map.delete(s.accepting, id)}
+    {entry, accepting} = Map.pop(s.accepting, id)
+    s = %{s | accepting: accepting}
 
-      if job["status"] in @terminal,
-        do: s,
-        else: accept(s, id, entry.job, entry.priv)
-    else
-      _ -> s
+    case {entry, row(s, id)} do
+      {%{} = entry, [{_, %{"status" => status}, _}]} when status not in @terminal ->
+        accept(s, id, entry.job, entry.priv)
+
+      _ ->
+        s
     end
   end
 
@@ -931,8 +990,7 @@ defmodule GenAgentServer.Jobs do
   defp accept(s, id, job, priv) do
     :ets.insert(s.table, {id, job, priv})
     notify_retry_decided(s, priv, id)
-    emit(:submitted, job, %{system_time: System.system_time()})
-    s = record_change(s, id, "queued")
+    s = record_submission(s, id, job)
     dispatch_pending(%{s | pending: s.pending ++ [id]})
   end
 
@@ -941,6 +999,11 @@ defmodule GenAgentServer.Jobs do
   end
 
   defp notify_retry_decided(_s, _priv, _id), do: :ok
+
+  defp record_submission(s, id, job) do
+    emit(:submitted, job, %{system_time: System.system_time()})
+    record_change(s, id, "queued")
+  end
 
   # Terminal bookkeeping shared by dispatched and never-dispatched jobs.
   # Callers run dispatch_pending/1 afterwards when a slot may have freed.
@@ -998,20 +1061,89 @@ defmodule GenAgentServer.Jobs do
         s = record_change(s, id, job["status"])
         # Before the waiters, so a caller that saw the job end finds its task moved.
         notify_tasks(s, job, priv)
-        {waiters, rest} = Map.pop(s.waiters, id, [])
-
-        Enum.each(waiters, fn {from, timer} ->
-          Process.cancel_timer(timer)
-          GenServer.reply(from, {:ok, job})
-        end)
+        s = settle_waiters(s, id)
 
         {cancellers, cancelling} = Map.pop(s.cancelling, id, [])
         Enum.each(cancellers, &GenServer.reply(&1, {:ok, job}))
-        %{s | waiters: rest, cancelling: cancelling}
+        %{s | cancelling: cancelling}
 
       # Evicted before its write came back: nothing left to announce.
       [] ->
         s
+    end
+  end
+
+  defp add_waiter(s, ids, pending, mode, timeout, {pid, _tag} = from) do
+    monitor = Process.monitor(pid)
+    timer = Process.send_after(self(), {:await_timeout, monitor}, timeout)
+    waiter = %{from: from, timer: timer, ids: ids, pending: MapSet.new(pending), mode: mode}
+
+    waiters =
+      Enum.reduce(ids, s.waiters, fn id, waiters ->
+        Map.update(waiters, id, MapSet.new([monitor]), &MapSet.put(&1, monitor))
+      end)
+
+    %{s | waiters: waiters, waiter_jobs: Map.put(s.waiter_jobs, monitor, waiter)}
+  end
+
+  defp settle_waiters(s, id) do
+    Enum.reduce(Map.get(s.waiters, id, []), s, fn monitor, s ->
+      waiter = Map.fetch!(s.waiter_jobs, monitor)
+      pending = MapSet.delete(waiter.pending, id)
+
+      if waiter.mode == :all and MapSet.size(pending) > 0 do
+        put_in(s.waiter_jobs[monitor].pending, pending)
+      else
+        {waiter, s} = remove_waiter(s, monitor)
+        GenServer.reply(waiter.from, waiter_reply(s, waiter))
+        s
+      end
+    end)
+  end
+
+  defp expire_waiters(s, id) do
+    Enum.reduce(Map.get(s.waiters, id, []), s, fn monitor, s ->
+      {waiter, s} = remove_waiter(s, monitor)
+      GenServer.reply(waiter.from, {:error, {:unknown_job, id}})
+      s
+    end)
+  end
+
+  defp waiter_reply(s, %{mode: :single, ids: [id]}), do: {:ok, lookup(s, id)}
+  defp waiter_reply(s, %{ids: ids}), do: snapshots(s, ids)
+
+  defp snapshots(s, ids) do
+    Enum.reduce_while(ids, {:ok, []}, fn id, {:ok, jobs} ->
+      case lookup(s, id) do
+        nil -> {:halt, {:error, {:unknown_job, id}}}
+        job -> {:cont, {:ok, [job | jobs]}}
+      end
+    end)
+    |> case do
+      {:ok, jobs} -> {:ok, Enum.reverse(jobs)}
+      error -> error
+    end
+  end
+
+  defp remove_waiter(s, monitor) do
+    case Map.pop(s.waiter_jobs, monitor) do
+      {nil, _} ->
+        {nil, s}
+
+      {waiter, waiter_jobs} ->
+        Process.cancel_timer(waiter.timer)
+        Process.demonitor(monitor, [:flush])
+
+        waiters =
+          Enum.reduce(waiter.ids, s.waiters, fn id, waiters ->
+            remaining = waiters |> Map.fetch!(id) |> MapSet.delete(monitor)
+
+            if MapSet.size(remaining) == 0,
+              do: Map.delete(waiters, id),
+              else: Map.put(waiters, id, remaining)
+          end)
+
+        {waiter, %{s | waiters: waiters, waiter_jobs: waiter_jobs}}
     end
   end
 

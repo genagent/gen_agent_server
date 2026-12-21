@@ -24,10 +24,21 @@ if Code.ensure_loaded?(Snodo.Server) do
     def put_instance(name), do: :persistent_term.put({__MODULE__, :instance}, name)
     def instance, do: :persistent_term.get({__MODULE__, :instance}, GenAgentServer)
 
-    @doc "Serve over stdin/stdout until EOF. Logs must not go to stdout."
+    @doc """
+    Serve over stdin/stdout until EOF. Logs must not go to stdout.
+
+    `tools:` accepts a map with optional `"allow"` and `"deny"` lists of
+    registered tool names. Omit `"allow"` to start with the full catalog.
+    """
     def serve_stdio(opts \\ []) do
+      {policy, opts} = Keyword.pop(opts, :tools, %{})
+      serve_stdio(runtime_for_tools(policy), opts)
+    end
+
+    @doc false
+    def serve_stdio(%Snodo.Server.Runtime{} = runtime, opts) do
       Snodo.Transport.Stdio.serve(
-        runtime(),
+        runtime,
         Keyword.put_new(opts, :request_timeout, @request_timeout)
       )
     end
@@ -48,8 +59,16 @@ if Code.ensure_loaded?(Snodo.Server) do
     Each token authenticates as a runner narrowed to its scope (see
     `GenAgentServer.Scope`). They need `token`, and every token must differ from
     the admin token, the runner token and each other.
+
+    `tools:` selects this listener's tool catalog using the same policy as
+    `serve_stdio/1`.
     """
     def http_child_spec(opts) do
+      http_child_spec(runtime_for_tools(Keyword.get(opts, :tools, %{})), opts)
+    end
+
+    @doc false
+    def http_child_spec(%Snodo.Server.Runtime{} = runtime, opts) do
       ip = Keyword.get(opts, :ip, {127, 0, 0, 1})
       port = Keyword.get(opts, :port, 4790)
 
@@ -75,7 +94,7 @@ if Code.ensure_loaded?(Snodo.Server) do
 
       {Snodo.Transport.StreamableHTTP.Server,
        [
-         runtime: runtime(),
+         runtime: runtime,
          ip: ip,
          port: port,
          request_timeout: @request_timeout,
@@ -84,10 +103,57 @@ if Code.ensure_loaded?(Snodo.Server) do
        ]}
     end
 
+    @doc false
+    def runtime_for_tools(policy) when is_map(policy) do
+      case Map.keys(policy) -- ["allow", "deny"] do
+        [] ->
+          :ok
+
+        unknown ->
+          raise ArgumentError, "mcp.tools has unknown fields: #{inspect(Enum.sort(unknown))}"
+      end
+
+      if map_size(policy) == 0 do
+        runtime()
+      else
+        router = router()
+        names = Map.keys(router.tools)
+        allowed = tool_names(policy, "allow", names, names)
+        denied = tool_names(policy, "deny", [], names)
+        tools = router.tools |> Map.take(allowed) |> Map.drop(denied)
+        runtime(router: %{router | tools: tools})
+      end
+    end
+
+    def runtime_for_tools(_policy), do: raise(ArgumentError, "mcp.tools must be an object")
+
+    defp tool_names(policy, field, default, catalog) do
+      names = Map.get(policy, field, default)
+
+      unless tool_name_list?(names) do
+        raise ArgumentError, "mcp.tools.#{field} must be a list of tool names"
+      end
+
+      case Enum.uniq(names) -- catalog do
+        [] ->
+          names
+
+        unknown ->
+          raise ArgumentError,
+                "mcp.tools.#{field} has unknown tool names: #{inspect(Enum.sort(unknown))}"
+      end
+    end
+
+    defp tool_name_list?([]), do: true
+    defp tool_name_list?([name | rest]) when is_binary(name), do: tool_name_list?(rest)
+    defp tool_name_list?(_), do: false
+
     # ------------------------------------------------------------- discovery
     resource(GenAgentServer.MCP.Schemas.Index)
     resource(GenAgentServer.MCP.Schemas.MonitorV1)
     resource(GenAgentServer.MCP.Schemas.MonitorV2)
+    resource(GenAgentServer.MCP.Schemas.JobWaitManyV1)
+    resource(GenAgentServer.MCP.Schemas.JobEventsV1)
 
     tool "backends_list",
       description:
@@ -570,6 +636,63 @@ if Code.ensure_loaded?(Snodo.Server) do
       end
     end
 
+    tool "job_wait_many",
+      description:
+        "Wait for any or all of up to 32 jobs, then return one snapshot per unique ID in request order. On timeout returns the latest snapshots. Missing, expired or inaccessible jobs fail the wait." do
+      argument(
+        "job_ids",
+        %{
+          "type" => "array",
+          "items" => %{"type" => "string", "minLength" => 1},
+          "minItems" => 1,
+          "maxItems" => 32
+        },
+        required: true
+      )
+
+      argument("mode", :string, enum: ["any", "all"], required: true)
+      argument("wait_seconds", :integer, minimum: 0, maximum: 600)
+      argument("view", :string, enum: ["full", "summary"])
+
+      @impl true
+      def call(args, ctx) do
+        helpers = GenAgentServer.MCP.Helpers
+
+        with {:ok, view} <- helpers.view(args),
+             {:ok, timeout} <- wait_timeout(Map.get(args, "wait_seconds", 60)) do
+          opts = [
+            server: GenAgentServer.MCP.instance(),
+            actor: helpers.actor(ctx),
+            scope: helpers.scope(ctx),
+            view: view
+          ]
+
+          jobs =
+            GenAgentServer.RunnerView.await_many(
+              args["job_ids"],
+              mode(args["mode"]),
+              timeout,
+              opts
+            )
+
+          helpers.reply(jobs, &%{"jobs" => &1}, ctx)
+        else
+          {:error, reply} -> {:ok, reply}
+        end
+      end
+
+      defp wait_timeout(seconds) when is_integer(seconds) and seconds in 0..600,
+        do: {:ok, seconds * 1000}
+
+      defp wait_timeout(_),
+        do:
+          {:error, Snodo.Result.error("invalid wait_seconds: expected an integer from 0 to 600")}
+
+      defp mode("any"), do: :any
+      defp mode("all"), do: :all
+      defp mode(_), do: nil
+    end
+
     tool "job_get",
       description:
         "Read a job: status, progress (events, tool calls, last activity), result, error. A lost job may have changed files before restart. Inspect before resubmitting." do
@@ -590,6 +713,33 @@ if Code.ensure_loaded?(Snodo.Server) do
           {:error, reply} ->
             {:ok, reply}
         end
+      end
+    end
+
+    tool "job_events",
+      description:
+        "Read a retained job's recent event kinds and receipt times. Pass the last cursor to resume. Runners can read the journal of their own visible jobs." do
+      argument("job_id", :string, required: true)
+
+      argument("cursor", :string,
+        description: "Cursor from the previous page. Omit to start at the oldest retained event."
+      )
+
+      argument("limit", :integer, minimum: 1, maximum: 64)
+
+      @impl true
+      def call(%{"job_id" => id} = args, ctx) do
+        helpers = GenAgentServer.MCP.Helpers
+
+        opts = [
+          actor: helpers.actor(ctx),
+          scope: helpers.scope(ctx),
+          server: GenAgentServer.MCP.instance(),
+          cursor: args["cursor"],
+          limit: Map.get(args, "limit", 20)
+        ]
+
+        helpers.reply(GenAgentServer.job_events(id, opts), & &1, ctx)
       end
     end
 
@@ -1090,6 +1240,15 @@ if Code.ensure_loaded?(Snodo.Server) do
     # parsed) then narrows whatever the role may see, so it can never widen it.
     def wait_job(arg, seconds, inst, ctx, view \\ :full)
 
+    def wait_job({:ok, id}, seconds, inst, %Snodo.Context{progress: progress} = ctx, view)
+        when is_binary(id) and id != "" and not is_nil(progress) and is_integer(seconds) and
+               seconds > 0 do
+      opts = [server: inst, actor: actor(ctx), scope: scope(ctx), view: view]
+      deadline = System.monotonic_time(:millisecond) + min(seconds, 600) * 1000
+      result = await_with_progress(id, deadline, opts, ctx)
+      reply(result, &%{"job" => &1}, ctx)
+    end
+
     def wait_job({:ok, id}, seconds, inst, ctx, view) do
       seconds = seconds |> max(0) |> min(600)
 
@@ -1123,6 +1282,48 @@ if Code.ensure_loaded?(Snodo.Server) do
     end
 
     def wait_job(error, _seconds, _inst, ctx, _view), do: reply(error, & &1, ctx)
+
+    @progress_interval_ms 500
+
+    defp await_with_progress(id, deadline, opts, ctx) do
+      owner = self()
+
+      # Keep the settlement wait active while the transport acknowledges progress.
+      reporter =
+        Task.async(fn ->
+          ctx = Snodo.Progress.handoff(ctx, owner, self())
+          sample_progress(id, deadline, Keyword.put(opts, :view, :summary), ctx, 0)
+        end)
+
+      try do
+        with {:ok, [job]} <-
+               GenAgentServer.RunnerView.await_many([id], :all, remaining_ms(deadline), opts),
+             do: {:ok, job}
+      after
+        Task.shutdown(reporter, :brutal_kill)
+      end
+    end
+
+    defp sample_progress(id, deadline, opts, ctx, reported) do
+      Process.sleep(min(remaining_ms(deadline), @progress_interval_ms))
+
+      with true <- remaining_ms(deadline) > 0,
+           {:ok, %{"status" => status, "progress" => %{"events" => count}}}
+           when status in ["queued", "running"] <- GenAgentServer.RunnerView.get_job(id, opts),
+           true <- remaining_ms(deadline) > 0,
+           :ok <- if(count > reported, do: Snodo.Progress.report(ctx, count), else: :ok) do
+        sample_progress(id, deadline, opts, ctx, max(count, reported))
+      else
+        _ -> :ok
+      end
+    rescue
+      # The summary read can lose its ETS table during a scheduler restart.
+      ArgumentError -> :ok
+    catch
+      :exit, _ -> :ok
+    end
+
+    defp remaining_ms(deadline), do: max(0, deadline - System.monotonic_time(:millisecond))
 
     defp instance, do: GenAgentServer.MCP.instance()
 

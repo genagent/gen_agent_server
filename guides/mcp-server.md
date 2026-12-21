@@ -1,6 +1,11 @@
 # Standalone MCP server
 
-Requires the optional `:snodo` dependency.
+Hosting MCP over HTTP or stdio requires the optional `:snodo` dependency.
+The stdio bridge forwards to a remote server and starts OTP's TLS applications
+when it forwards over HTTPS. If only the bridge needs TLS in a self-contained
+Mix release, set `applications: [asn1: :load, public_key: :load, ssl: :load]`
+in the release configuration. Keep the startup modes required by any other
+release applications that depend on these OTP applications.
 
 ```sh
 mix gen_agent_server.serve                     # stdio, in-memory: one private runner per client
@@ -17,6 +22,37 @@ personas can grant agents shell access. See `mix help gen_agent_server.serve`.
 [`examples/cross-review.json`](https://github.com/genagent/gen_agent_server/blob/main/examples/cross-review.json) adds personas in
 which one model family implements and another reviews. See
 [`examples/README.md`](https://github.com/genagent/gen_agent_server/blob/main/examples/README.md).
+
+## Select the tools a listener exposes
+
+Set `mcp.tools` in the `--config` JSON to limit what a stdio or HTTP listener
+lists and accepts. A listener for review jobs can expose the tools to choose
+a persona, start work, and inspect, wait for or cancel it.
+
+```json
+{
+  "mcp": {
+    "tools": {
+      "allow": ["persona_list", "run", "job_get", "job_wait", "job_cancel"]
+    }
+  }
+}
+```
+
+With no `allow` list, selection starts from the full catalog. An empty
+`allow` list disables all tools. Use `deny` to remove names from the
+selection. If a name appears in both lists, `deny` wins. Both lists must use
+registered tool names. The server rejects unknown or duplicate policy fields
+and invalid values at startup. An allow list excludes tools added in a later
+release until you opt in. A deny list keeps newly registered tools available.
+
+In Elixir, pass the same map as `tools: %{"allow" => ["persona_list", "run",
+"job_get", "job_wait", "job_cancel"]}` to `GenAgentServer.MCP.serve_stdio/1`
+or `GenAgentServer.MCP.http_child_spec/1`. Restart the listener to change the
+selection. A stdio bridge uses the remote HTTP listener's selection. Enabled
+tools still apply the caller's permissions and response redaction. Configure
+the tools available inside a worker turn separately with the persona's
+`options.tools`.
 
 ## Discovering tool output schemas
 
@@ -210,7 +246,7 @@ For more than one restricted client, see "Scoped principals" below.
 
 Tools: `backends_list`, `options_reference`, `persona_list/get/put/delete`,
 `agent_list/get/start/update/stop/delete/notify`, `run`, `submit`, `job_wait`,
-`job_get`, `job_list`, `job_cancel`, `job_changes`, `monitor`, `usage`.
+`job_get`, `job_list`, `job_cancel`, `job_changes`, `job_events`, `monitor`, `usage`.
 
 ## Scoped principals
 
@@ -267,23 +303,17 @@ Configure them with `--principals-file PATH` (or
 
 **Session agent and delegation.** Set `session_agent` to the agent whose
 session holds the principal's token (for example an agent that the host runs
-with this token in its MCP configuration). While that agent runs a job, every
-`submit` or `run` from the principal is a child of that job: the server sets
-`parent_job` itself, so the delegation limits (see [Delegation lineage](library.md#delegation-lineage))
-apply and cannot be skipped by leaving `parent_job` out. Stating a different
-`parent_job` is refused. When the session agent runs no job, calls are
-top-level. The session agent's own jobs are visible to the principal as
-metadata (they are the parents of its jobs); the agent itself is reachable
-only if the scope also selects it.
+with this token in its MCP configuration). At submission, the scheduler sets
+`parent_job` from that agent's running job. A stated `parent_job` must match
+that job while it runs. With an idle or absent session agent, calls without
+`parent_job` are top-level and calls with one use the ordinary parent checks.
+The session agent's own jobs are visible to the principal as metadata. Its
+agent is reachable only if the scope also selects it.
 
-The server decides by whether the session agent is busy, not by which
-process called. Keep the token in the session agent's configuration only: a
-`run` agent or worker that also holds it would attach its calls to the
-session agent's job (depth 1, so only the fan-out limit binds), and once that
-job ends its calls are top-level with no limits. Under this inference,
-delegation depth is effectively 1. A `session_agent` that is not an agent
-name is refused; one that names no existing agent never runs a job, so every
-call is top-level.
+Keep the token in the session agent's configuration. All callers that use
+that token share the running job's fan-out budget. The child depth is the
+parent's recorded depth plus one. See
+[Delegation lineage](library.md#delegation-lineage) for the limits.
 
 **Revocation and changes.** Scopes are read at start; remove a principal or
 change its scope and restart to apply. A queued job of a principal fails with
@@ -315,6 +345,8 @@ snapshots. A null age means no stream event has arrived. A quiet interval
 alone cannot tell you whether the provider is stuck. `elapsed_ms` starts at
 submission. `queue_ms` stops increasing at dispatch. Use the job ID with
 `job_get` for details or `job_wait` to wait for a particular result.
+If `job_wait` reaches its timeout, it returns the latest job snapshot.
+Ending the wait leaves the job running or queued. Use `job_cancel` to stop it.
 
 Admins also see global limits, backend load and limits, the backend for
 each sampled job and why a job is queued. An agent can be busy even when
@@ -445,6 +477,58 @@ bin/gas job_get '{"job_id":"job_…"}'
 Omit `view` or use `"full"` for the usual response. Lists still return brief
 entries. Reading a summary leaves the full result available until job expiry
 or, with in-memory storage, a server restart.
+
+## Progress notifications during a wait
+
+MCP clients can request progress notifications on `run`, `submit` and
+`job_wait` by giving the request a progress token. On a transport that
+supports notifications, a wait samples the job's visible event counter and
+reports increases. The value is a count of observed events. A quiet job can
+stay at the same count, and several events may appear in one update.
+
+Each wait still has one observation deadline set by `wait_seconds`.
+Progress leaves the worker's execution deadline and final result alone.
+When a wait returns an active job, save its ID and use `job_wait` again or
+poll `job_get` with `"view":"summary"`.
+
+## Waiting for a set of jobs
+
+Call `job_wait_many` with up to 32 job IDs and a `mode` of `"any"` or
+`"all"`. A job that is already terminal counts toward the condition. The
+response contains a `jobs` array in request order, with repeated IDs collapsed
+to their first occurrence. An empty list or a missing, expired or inaccessible
+job returns an error for the request.
+
+```sh
+bin/gas job_wait_many '{"job_ids":["job_…","job_…"],"mode":"any","wait_seconds":30,"view":"summary"}'
+```
+
+The wait returns snapshots when the condition is met or its timeout expires.
+Check each status to see which jobs finished. Other jobs can continue after
+the response, and reading a result leaves it available for future reads.
+The Elixir API is `GenAgentServer.await_many(ids, mode, timeout_ms, opts)`,
+where the mode is `:any` or `:all`. Use `GenAgentServer.RunnerView.await_many/4`
+when returning those snapshots to a runner.
+
+## Polling one job's event journal
+
+Call `job_events` with a job ID to read normalized event kinds and UTC
+receipt times. Runners and scoped principals can read the journal of their
+own visible jobs. The journal records the best-effort stream and omits
+tool names, inputs and outputs, generated text, and backend errors.
+
+```sh
+bin/gas job_events '{"job_id":"job_…","limit":20}'
+bin/gas job_events '{"job_id":"job_…","cursor":"…","limit":20}'
+```
+
+Save the returned `cursor` to resume after the page. A true `has_more`
+means another page is immediately available. A true `gap` means the page
+starts at the oldest retained event because the cursor fell behind, belonged
+to another journal, or referred to a journal lost at restart. The server
+keeps up to 64 events per retained job. The tool is an immediate observation
+and leaves the job's execution deadline alone. Use `job_get` for the full
+result after the job finishes.
 
 ## Watching known jobs from the shell
 
@@ -751,7 +835,12 @@ with `session_agent` set only on that agent's task. An in-VM caller that
 knows the calling agent passes `session_agent:` to `task_update/2` for the
 same limit; a caller held to its session agent's task gets `parent_id` as
 `null`. The caller's reach is read once, at the start of an update: an agent
-relabelled out of a scope while that update runs does not stop it.
+relabelled out of a scope while that update runs does not stop it. That read
+(and, for `session_agent:`, the bound agent's launch) happens in the caller's
+own process before it reaches the task process, so an update waiting on a
+stalled agent manager does not hold up other task calls. A restricted
+update checks the agent incarnation when it reads the task and again before
+saving the report. These checks run without waiting on the manager.
 
 The first prompt's closing line names the tool to report with: `task_update`,
 or the `:task_report_tool` library option when an embedding application

@@ -115,6 +115,52 @@ defmodule GenAgentServer.HTTPTest do
     Port.close(port)
   end
 
+  test "embedded listeners select a local catalog and the bridge mirrors it", %{url: unfiltered} do
+    port = GenAgentServer.TestLoopback.port()
+
+    listener =
+      GenAgentServer.MCP.http_child_spec(
+        port: port,
+        token: "s3cret",
+        tools: %{"allow" => ~w(persona_list run), "deny" => ["run"]}
+      )
+
+    start_supervised!(listener, id: :filtered_listener)
+    bridge = bridge("http://127.0.0.1:#{port}/mcp")
+
+    try do
+      assert %{"result" => %{"protocolVersion" => "2025-06-18"}} =
+               call_bridge(bridge, JSON.decode!(@init))
+
+      assert %{"result" => %{"tools" => [%{"name" => "persona_list"}]}} =
+               call_bridge(bridge, %{
+                 "jsonrpc" => "2.0",
+                 "id" => 2,
+                 "method" => "tools/list",
+                 "params" => %{}
+               })
+
+      assert %{"error" => %{"message" => "Unknown tool: run"}} =
+               call_bridge(bridge, %{
+                 "jsonrpc" => "2.0",
+                 "id" => 3,
+                 "method" => "tools/call",
+                 "params" => %{"name" => "run", "arguments" => %{}}
+               })
+
+      assert {:ok, client} =
+               Snodo.Client.connect({:http, unfiltered},
+                 headers: [{"authorization", "Bearer s3cret"}]
+               )
+
+      assert {:ok, tools} = Snodo.Client.list_tools(client)
+      assert Enum.any?(tools, &(&1["name"] == "run"))
+      Snodo.Client.close(client)
+    after
+      Port.close(bridge)
+    end
+  end
+
   # A raw request, so Host and Origin can be set freely.
   defp raw(url, host, extra \\ []) do
     %URI{port: port} = URI.parse(url)
