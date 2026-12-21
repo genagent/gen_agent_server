@@ -71,6 +71,17 @@ defmodule GenAgentServer.HistoryTest do
       50
     )
 
+    File.mkdir_p!(
+      Path.join(codex, "sessions/2026/11/20/rollout-2026-12-21T01-10-00-thread.jsonl")
+    )
+
+    write_session(
+      codex,
+      "sessions/2026/12/.21/rollout-2026-12-21T01-10-00-backup.jsonl",
+      [codex_record(allowed)],
+      50
+    )
+
     start_catalog(%{"claude" => source(claude, [allowed]), "codex" => source(codex, [allowed])})
 
     assert {:ok, [active, archived, claude_session]} = Server.history_list()

@@ -86,25 +86,30 @@ defmodule GenAgentServer.History do
   defp files(provider, root, projects) do
     with true <- Code.ensure_loaded?(@providers[provider]),
          {:ok, files} <- native_files(provider, root) do
-      {:ok,
-       for {id, path, rollout, archived?} <- files,
-           {:ok, path, stat} <- [regular_file(root, path)] do
-         %{
-           id: id,
-           path: path,
-           rollout: rollout,
-           archived?: archived?,
-           provider: provider,
-           projects: projects,
-           root: root,
-           identity: identity(stat),
-           mtime: stat.mtime
-         }
-       end}
+      entries =
+        for {id, path, rollout, archived?} <- files,
+            {:ok, path, stat} <- [regular_file(root, path)] do
+          %{
+            id: id,
+            path: path,
+            rollout: rollout,
+            archived?: archived?,
+            provider: provider,
+            projects: projects,
+            root: root,
+            identity: identity(stat),
+            mtime: stat.mtime
+          }
+        end
+
+      {:ok, dedupe(provider, entries)}
     else
       _ -> {:error, {:history_unavailable, provider}}
     end
   end
+
+  defp dedupe("codex", entries), do: Enum.uniq_by(entries, &{&1.id, &1.rollout, &1.archived?})
+  defp dedupe("claude", entries), do: entries
 
   defp native_files("claude", root) do
     with {:ok, files} <- Claude.list_session_files(Claude.at(root)) do
@@ -122,14 +127,16 @@ defmodule GenAgentServer.History do
 
     entries =
       for {pattern, archived?} <- patterns,
-          relative <- :filelib.wildcard(pattern, String.to_charlist(root)),
-          path = Path.join(root, List.to_string(relative)),
+          match <- :filelib.wildcard(pattern, String.to_charlist(root)),
+          relative = List.to_string(match),
+          Enum.all?(Path.split(relative), &(not String.starts_with?(&1, "."))),
+          path = Path.join(root, relative),
           %{"id" => id, "rollout" => rollout} <-
             [Regex.named_captures(@codex_rollout, Path.basename(path))] do
         {id, path, if(rollout == "", do: nil, else: rollout), archived?}
       end
 
-    {:ok, Enum.uniq_by(entries, fn {id, _, rollout, archived?} -> {id, rollout, archived?} end)}
+    {:ok, entries}
   end
 
   defp regular_file(root, path) do
