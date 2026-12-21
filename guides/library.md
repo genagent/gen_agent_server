@@ -486,16 +486,18 @@ the job when a job store is configured.
   throwaway agent.
 - For server-assigned lineage, configure a scoped principal with
   [a session agent](mcp-server.md#scoped-principals) and give that token to
-  that agent. While its job runs, `run` and `submit` derive the parent
-  from that job. The caller can omit `parent_job`, or pass the same job
-  ID. Without a running session job, callers can name an eligible parent or
-  omit `parent_job` to submit at the top level.
+  that agent. At submission, the scheduler derives the parent from the
+  session agent's running job. A caller that supplies its expected job ID
+  receives an error if that job is no longer eligible. Without a running
+  session job, callers can name an eligible parent or omit `parent_job` to
+  submit at the top level.
 - Admission reserves a fan-out slot while a durable write is pending. A
   refused admission releases the reservation. Each accepted child counts for
   the life of the parent job and settles independently, including after
   parent cancellation. Stored lineage remains part of the child record across
   restarts and after the parent expires, subject to the caller's job visibility.
-  Jobs that were unsettled at restart become `lost` and cannot accept children.
+  Queued or running records recovered from a job store become `lost` when
+  the scheduler restarts.
 
 ## Usage and telemetry
 
