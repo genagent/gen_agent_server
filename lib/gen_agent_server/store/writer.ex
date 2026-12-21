@@ -72,6 +72,11 @@ defmodule GenAgentServer.Store.Writer do
     end
   end
 
+  defp send_result({pid, {:session_reply, name, tag, from, reply}}, result) do
+    if from, do: GenServer.reply(from, persistence_reply(result, reply))
+    send(pid, {:agent_store_saved, {:session, name, tag}, result})
+  end
+
   defp send_result({pid, tag}, result), do: send(pid, {:agent_store_saved, tag, result})
 
   def persistence_reply(:ok, reply), do: reply

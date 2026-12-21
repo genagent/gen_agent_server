@@ -54,7 +54,7 @@ defmodule GenAgentServer.Manager do
   @impl true
   def code_change(_old, %{store: _} = s, _extra) do
     # A live Manager keeps its existing store handle until it restarts.
-    {:ok, Map.merge(s, %{store_writer: nil, session_writes: %{}})}
+    {:ok, Map.merge(s, %{store_writer: nil, session_writes: %{}, session_reads: []})}
   end
 
   def code_change(_old, s, _extra), do: {:ok, s}
@@ -63,17 +63,7 @@ defmodule GenAgentServer.Manager do
   def handle_continue({:load, opts, backends}, nil) do
     store_writer = store_writer(opts)
 
-    {legacy_store, saved} =
-      case {store_writer, opts[:store]} do
-        {nil, {mod, args}} when mod != GenAgentServer.Store.Memory ->
-          {:ok, ref} = mod.init(args)
-          {:ok, saved} = mod.load(ref)
-          {{mod, ref}, saved}
-
-        _ ->
-          {:ok, saved} = Writer.load(store_writer)
-          {nil, saved}
-      end
+    {legacy_store, saved} = load_store(store_writer, opts[:store])
 
     seeds = Keyword.get(opts, :agents, %{})
     deleted_seeds = saved["deleted_agent_seeds"] || []
@@ -137,6 +127,7 @@ defmodule GenAgentServer.Manager do
           opts[:task_store] != nil or Map.has_key?(saved, "agent_incarnations"),
       retirement_save_pending: false,
       session_writes: %{},
+      session_reads: [],
       # Bumped by every successful agent_update, which replaces the running
       # agent. Queued runner jobs are bound to the revision they were admitted
       # under.
@@ -193,6 +184,17 @@ defmodule GenAgentServer.Manager do
       _ ->
         nil
     end
+  end
+
+  defp load_store(nil, {mod, args}) when mod != GenAgentServer.Store.Memory do
+    {:ok, ref} = mod.init(args)
+    {:ok, saved} = mod.load(ref)
+    {{mod, ref}, saved}
+  end
+
+  defp load_store(writer, _store) do
+    {:ok, saved} = Writer.load(writer)
+    {nil, saved}
   end
 
   defp boot_agent(s, name, attrs) do
@@ -433,7 +435,7 @@ defmodule GenAgentServer.Manager do
               s = %{s | revisions: Map.update(s.revisions, n, 1, &(&1 + 1))}
               s = store_spec(s, n, new)
               reply = {:ok, describe(s, n, new)}
-              reply_after_save_if_kept(notify(s, n), n, from, reply)
+              reply_after_replacement(notify(s, n), n, from, reply, current["session_id"])
 
             {:error, _} = e ->
               # Keep the agent on its old definition if the new one failed; any
@@ -495,12 +497,7 @@ defmodule GenAgentServer.Manager do
           runner_access?(elem(fetch_spec(s, n), 1)) ->
         {:ok, spec} = fetch_spec(s, n)
 
-        reply_after_writes(
-          s,
-          from,
-          {:ok, describe(s, n, spec, :runner)},
-          is_map_key(s.session_writes, n)
-        )
+        reply_after_sessions(s, from, {:ok, describe(s, n, spec, :runner)}, [n])
 
       true ->
         {:reply, {:error, {:unknown_agent, n}}, s}
@@ -516,12 +513,7 @@ defmodule GenAgentServer.Manager do
       match?({:ok, _}, fetch_spec(s, n)) and Scope.reaches?(scope, n, elem(fetch_spec(s, n), 1)) ->
         {:ok, spec} = fetch_spec(s, n)
 
-        reply_after_writes(
-          s,
-          from,
-          {:ok, describe(s, n, spec, :runner)},
-          is_map_key(s.session_writes, n)
-        )
+        reply_after_sessions(s, from, {:ok, describe(s, n, spec, :runner)}, [n])
 
       true ->
         {:reply, {:error, {:unknown_agent, n}}, s}
@@ -534,12 +526,7 @@ defmodule GenAgentServer.Manager do
   def handle_call({:agent_get, n, role}, from, s) do
     case fetch_spec(s, n) do
       {:ok, spec} ->
-        reply_after_writes(
-          s,
-          from,
-          {:ok, describe(s, n, spec, role)},
-          is_map_key(s.session_writes, n)
-        )
+        reply_after_sessions(s, from, {:ok, describe(s, n, spec, role)}, [n])
 
       e ->
         {:reply, e, s}
@@ -570,8 +557,7 @@ defmodule GenAgentServer.Manager do
           do: invalid_summary(n, entry, base_role(role))
 
     reply = Enum.sort_by(active ++ invalid, & &1["name"])
-    pending? = Enum.any?(active, &is_map_key(s.session_writes, &1["name"]))
-    reply_after_writes(s, from, reply, pending?)
+    reply_after_sessions(s, from, reply, Enum.map(active, & &1["name"]))
   end
 
   def handle_call({:whereis, n}, _f, s), do: {:reply, Map.get(s.pids, n), s}
@@ -776,7 +762,19 @@ defmodule GenAgentServer.Manager do
         do: %{s | session_writes: Map.delete(s.session_writes, n)},
         else: s
 
-    {:noreply, s}
+    reads =
+      Enum.flat_map(s.session_reads, fn {from, reply, tags} ->
+        tags = MapSet.delete(tags, tag)
+
+        if MapSet.size(tags) == 0 do
+          GenServer.reply(from, reply)
+          []
+        else
+          [{from, reply, tags}]
+        end
+      end)
+
+    {:noreply, %{s | session_reads: reads}}
   end
 
   def handle_info({:agent_store_saved, :retirement_failed, _result}, s),
@@ -1710,6 +1708,14 @@ defmodule GenAgentServer.Manager do
       else: reply_now(s, from, reply)
   end
 
+  defp reply_after_replacement(s, n, from, reply, previous_session) do
+    if s.store_writer != nil and is_map_key(s.agents, n) and session_of(s, n) != previous_session do
+      {:noreply, save_session(s, n, from, reply)}
+    else
+      reply_after_save_if_kept(s, n, from, reply)
+    end
+  end
+
   defp reply_now(s, nil, _reply), do: {:noreply, s}
   defp reply_now(s, _from, reply), do: {:reply, reply, s}
 
@@ -1738,6 +1744,14 @@ defmodule GenAgentServer.Manager do
 
   defp reply_after_writes(s, from, reply, _pending), do: reply_now(s, from, reply)
 
+  defp reply_after_sessions(s, from, reply, names) do
+    tags = s.session_writes |> Map.take(names) |> Map.values() |> MapSet.new()
+
+    if MapSet.size(tags) == 0,
+      do: {:reply, reply, s},
+      else: {:noreply, %{s | session_reads: [{from, reply, tags} | s.session_reads]}}
+  end
+
   defp queue_retirement_save(%{retirement_save_pending: true} = s), do: s
 
   defp queue_retirement_save(s) do
@@ -1756,12 +1770,16 @@ defmodule GenAgentServer.Manager do
 
   defp save_session(s, n) do
     if s.store_writer && is_map_key(s.agents, n) do
-      tag = make_ref()
-      Writer.save(s.store_writer, snapshot(s), {self(), {:session, n, tag}})
-      put_in(s.session_writes[n], tag)
+      save_session(s, n, nil, :ok)
     else
       s
     end
+  end
+
+  defp save_session(s, n, from, reply) do
+    tag = make_ref()
+    Writer.save(s.store_writer, snapshot(s), {self(), {:session_reply, n, tag, from, reply}})
+    put_in(s.session_writes[n], tag)
   end
 
   defp snapshot(s) do
