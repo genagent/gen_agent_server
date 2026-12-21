@@ -6,13 +6,10 @@ defmodule GenAgentServer.JobEventsTest do
 
   @agent "event-journal"
 
-  setup tags do
+  setup do
     start_supervised!(
       {Server,
-       backends: %{"fake" => FakeBackend},
-       base: %{"backend" => "fake"},
-       max_concurrent: 1,
-       job_ttl_ms: Map.get(tags, :job_ttl_ms, 3_600_000)}
+       backends: %{"fake" => FakeBackend}, base: %{"backend" => "fake"}, max_concurrent: 1}
     )
 
     assert {:ok, _} = Server.start_agent(@agent, runner_access: true)
@@ -83,7 +80,6 @@ defmodule GenAgentServer.JobEventsTest do
     assert {:error, :invalid_actor} = Server.job_events(owned, role: :runner)
   end
 
-  @tag job_ttl_ms: 0
   test "a queued job exposes cancellation with an empty journal and expires with other jobs" do
     Process.register(self(), FakeBackend.TurnObserver)
     assert {:ok, blocker} = Server.submit(@agent, "block:journal")
@@ -102,6 +98,13 @@ defmodule GenAgentServer.JobEventsTest do
     assert {:ok, %{"status" => "interrupted"}} = Server.cancel(blocker)
     {completed, _} = finish("tool")
     assert {:ok, %{"events" => [_ | _]}} = Server.job_events(completed)
+
+    table = Server.Jobs.table(Server.Jobs)
+
+    for id <- [queued, completed] do
+      [{^id, job, private}] = :ets.lookup(table, id)
+      :ets.insert(table, {id, %{job | "finished_at" => "2000-01-01T00:00:00Z"}, private})
+    end
 
     send(Server.Jobs, :sweep)
     assert {:error, {:unknown_job, ^queued}} = Server.job_events(queued)
