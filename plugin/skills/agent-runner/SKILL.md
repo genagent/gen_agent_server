@@ -43,6 +43,9 @@ job. Wait again on the same ID to avoid duplicating work. Check
 For several jobs, use `job_wait_many` with the saved IDs and `mode: "any"`
 to handle the first completion, or `mode: "all"` to wait for the whole set.
 Check the status in each returned snapshot after a timeout.
+Poll `job_events` for progress on jobs you started. Save its cursor to
+resume reading. When `gap` is true, continue from the oldest events on the
+returned page. Read the final result with `job_get`.
 Reading a job never consumes it. Job history survives a restart only if
 the operator enabled retention. A "lost" job was unsettled at restart and
 may have changed files. Inspect the checkout before resubmitting. With

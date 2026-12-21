@@ -87,6 +87,24 @@ defmodule GenAgentServer.JobStoreTest do
     :ok
   end
 
+  test "recovered jobs keep their result and report that the event journal was reset", %{
+    opts: opts
+  } do
+    boot(opts)
+    assert {:ok, id} = Server.submit(@agent, "tool")
+    assert {:ok, %{"status" => "completed"} = job} = Server.await(id, 5_000)
+    assert {:ok, %{"events" => [_ | _], "cursor" => cursor}} = Server.job_events(id)
+
+    crash_jobs()
+
+    assert {:ok, %{"status" => "completed", "events" => [], "gap" => true} = reset} =
+             Server.job_events(id, cursor: cursor)
+
+    assert reset["cursor"] != cursor
+    assert {:ok, %{"gap" => false}} = Server.job_events(id, cursor: reset["cursor"])
+    assert {:ok, ^job} = Server.get_job(id)
+  end
+
   defp sweep do
     send(Server.Jobs, :sweep)
     drain()

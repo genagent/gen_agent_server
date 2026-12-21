@@ -948,6 +948,67 @@ defmodule GenAgentServer do
   end
 
   @doc """
+  Read a page from the in-memory event journal of a retained job.
+
+  Without `:cursor`, start at the oldest retained event. Pass the returned
+  `"cursor"` to resume exclusively after that page. Events are ordered by
+  receipt. `"has_more"` indicates another page is currently available.
+  `"gap"` means earlier events were evicted, the job was restored without
+  its journal, or the cursor belongs to a different journal. In that case
+  the page starts at the oldest available event.
+
+  The journal keeps the latest 64 events received from the best-effort
+  agent relay. Each has a normalized kind and a UTC receipt time. Text,
+  backend errors, tool names, arguments and results are excluded. A job's
+  status is returned even when the page is empty. Terminal jobs can be
+  read until they expire. The job result has its own retention and can be
+  read with `get_job/2`.
+
+  Options include `:server`, `:limit` (1–64, default 20), `:actor` (default
+  `:admin`), and `:scope`. Runners and scoped principals can read the
+  journal of their own visible jobs. Missing and inaccessible jobs return
+  `{:error, {:unknown_job, id}}`. Malformed or future cursors for this
+  journal return `{:error, :invalid_cursor}`.
+  """
+  def job_events(job_id, opts \\ [])
+
+  def job_events(job_id, server) when is_atom(server), do: job_events(job_id, server: server)
+
+  def job_events(job_id, opts) do
+    scope!(opts)
+    limit = Keyword.get(opts, :limit, 20)
+    actor = Keyword.get(opts, :actor, :admin)
+
+    cond do
+      actor not in [:admin, :runner] or Keyword.has_key?(opts, :role) ->
+        {:error, :invalid_actor}
+
+      not is_integer(limit) or limit not in 1..64 ->
+        {:error, :invalid_limit}
+
+      not is_binary(job_id) or job_id == "" ->
+        {:error, {:unknown_job, job_id}}
+
+      true ->
+        with pid when is_pid(pid) <- Process.whereis(jobs(opts)),
+             :ok <- scope_visible(job_id, opts) do
+          read_job_events(pid, job_id, opts[:cursor], limit, role(opts, :actor))
+        else
+          nil -> {:error, {:unknown_job, job_id}}
+          {:error, _} = error -> error
+        end
+    end
+  end
+
+  defp read_job_events(pid, id, cursor, limit, role) do
+    GenServer.call(pid, {:job_events, id, cursor, limit, role}, @call)
+  catch
+    :exit, {reason, {GenServer, :call, _}}
+    when reason in [:noproc, :normal, :shutdown, :killed] ->
+      {:error, {:unknown_job, id}}
+  end
+
+  @doc """
   List jobs, newest first. Filters: `:agent`, `:status`, `:labels`,
   `:limit` (50). Option `view: :summary` returns compact entries (raises
   `ArgumentError` for an unknown view).

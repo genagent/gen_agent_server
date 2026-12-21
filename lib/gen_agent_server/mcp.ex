@@ -153,6 +153,7 @@ if Code.ensure_loaded?(Snodo.Server) do
     resource(GenAgentServer.MCP.Schemas.MonitorV1)
     resource(GenAgentServer.MCP.Schemas.MonitorV2)
     resource(GenAgentServer.MCP.Schemas.JobWaitManyV1)
+    resource(GenAgentServer.MCP.Schemas.JobEventsV1)
 
     tool "backends_list",
       description:
@@ -712,6 +713,33 @@ if Code.ensure_loaded?(Snodo.Server) do
           {:error, reply} ->
             {:ok, reply}
         end
+      end
+    end
+
+    tool "job_events",
+      description:
+        "Read a retained job's recent event kinds and receipt times. Pass the last cursor to resume. Runners can read the journal of their own visible jobs." do
+      argument("job_id", :string, required: true)
+
+      argument("cursor", :string,
+        description: "Cursor from the previous page. Omit to start at the oldest retained event."
+      )
+
+      argument("limit", :integer, minimum: 1, maximum: 64)
+
+      @impl true
+      def call(%{"job_id" => id} = args, ctx) do
+        helpers = GenAgentServer.MCP.Helpers
+
+        opts = [
+          actor: helpers.actor(ctx),
+          scope: helpers.scope(ctx),
+          server: GenAgentServer.MCP.instance(),
+          cursor: args["cursor"],
+          limit: Map.get(args, "limit", 20)
+        ]
+
+        helpers.reply(GenAgentServer.job_events(id, opts), & &1, ctx)
       end
     end
 

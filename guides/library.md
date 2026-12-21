@@ -288,7 +288,7 @@ in one of three ways, and none runs as admin when given one:
 
 - **Applies it**, as the MCP adapter does for that principal: persona and
   agent reads, `notify/3`, `submit/3`, `ask/3`, `run/2`, `await/3`,
-  `get_job/2`, `list_jobs/1`, `list_job_summaries/2`,
+  `get_job/2`, `job_events/2`, `list_jobs/1`, `list_job_summaries/2`,
   `job_labels_visible?/2`, `cancel/2` and `task_update/2`.
 - **Refuses it** with `{:error, {:scope_unsupported, name}}`: admin writes
   (personas, agents), `message/3`, `hook_event/3`, `capacity/1`,
@@ -301,6 +301,24 @@ in one of three ways, and none runs as admin when given one:
 
 A `scope:` that is not a `GenAgentServer.Scope` (a decoded config map, for
 example) raises `ArgumentError` in every function, `RunnerView` included.
+
+## Polling a job's events
+
+Read progress with `GenAgentServer.job_events/2`. Save the returned cursor
+and pass it back to read the next page. A page reflects the current job
+status and the events received so far.
+
+```elixir
+{:ok, page} = GenAgentServer.job_events(job_id, actor: :runner)
+{:ok, next} = GenAgentServer.job_events(job_id, actor: :runner, cursor: page["cursor"])
+```
+
+The journal retains up to 64 events per job in memory. Each entry contains
+a normalized kind and its UTC receipt time from the best-effort stream.
+Runners and scoped principals can read journals for their own visible jobs.
+If `"gap"` is true, resume from the oldest events returned on that page.
+A terminal job keeps its final result available through `get_job/2`
+independently of how many events the journal can serve.
 
 ## Stores
 

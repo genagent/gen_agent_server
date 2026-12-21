@@ -323,6 +323,8 @@ defmodule GenAgentServer.RunnerView do
     :invalid_wait_ids,
     :invalid_wait_mode,
     :invalid_wait_timeout,
+    :invalid_cursor,
+    :invalid_limit,
     :tasks_disabled,
     :task_closed,
     :server_unavailable,

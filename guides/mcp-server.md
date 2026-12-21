@@ -498,6 +498,26 @@ The Elixir API is `GenAgentServer.await_many(ids, mode, timeout_ms, opts)`,
 where the mode is `:any` or `:all`. Use `GenAgentServer.RunnerView.await_many/4`
 when returning those snapshots to a runner.
 
+## Polling one job's event journal
+
+Call `job_events` with a job ID to read normalized event kinds and UTC
+receipt times. Runners and scoped principals can read the journal of their
+own visible jobs. The journal records the best-effort stream and omits
+tool names, inputs and outputs, generated text, and backend errors.
+
+```sh
+bin/gas job_events '{"job_id":"job_…","limit":20}'
+bin/gas job_events '{"job_id":"job_…","cursor":"…","limit":20}'
+```
+
+Save the returned `cursor` to resume after the page. A true `has_more`
+means another page is immediately available. A true `gap` means the page
+starts at the oldest retained event because the cursor fell behind, belonged
+to another journal, or referred to a journal lost at restart. The server
+keeps up to 64 events per retained job. The tool is an immediate observation
+and leaves the job's execution deadline alone. Use `job_get` for the full
+result after the job finishes.
+
 ## Watching known jobs from the shell
 
 ```sh
