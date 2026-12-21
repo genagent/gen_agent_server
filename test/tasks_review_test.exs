@@ -2121,7 +2121,9 @@ defmodule GenAgentServer.TasksCrashTest do
           receive do
             :read_closed_task -> :ok
           after
-            2_000 -> {:error, :test_timeout}
+            5_000 ->
+              send(test, :closed_read_timed_out)
+              {:error, :test_timeout}
           end
 
         ^open_id ->
@@ -2139,10 +2141,22 @@ defmodule GenAgentServer.TasksCrashTest do
     assert {:ok, _} = Server.start_agent(agent, persona: "worker")
     replacement = Server.agent_incarnation(agent)
     assert is_binary(replacement) and replacement != original
-    send(tasks, :read_closed_task)
-    :sys.get_state(Server.Tasks)
-    refute_received :checked_open_task
-    assert Server.agent_incarnation(agent) == replacement
+    manager = Process.whereis(Server.Manager)
+    :erlang.trace(manager, true, [:receive])
+
+    try do
+      send(tasks, :read_closed_task)
+
+      assert_receive {:trace, ^manager, :receive,
+                      {:"$gen_cast", {:retire_task_agent, ^agent, ^original}}},
+                     1_000
+
+      refute_received :closed_read_timed_out
+      refute_received :checked_open_task
+      assert Server.agent_incarnation(agent) == replacement
+    after
+      :erlang.trace(manager, false, [:receive])
+    end
   end
 
   test "agent retirement is persisted after a temporary file store failure", %{tmp_dir: dir} do
