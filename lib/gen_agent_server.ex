@@ -222,16 +222,39 @@ defmodule GenAgentServer do
         # A supervisor running an earlier version already owns its tables.
         owner = self()
 
-        table =
-          Enum.find(:ets.all(), fn table ->
+        tables =
+          Enum.filter(:ets.all(), fn table ->
             :ets.info(table, :owner) == owner and :ets.info(table, :name) == kind
-          end) || create.()
+          end)
 
-        Process.put(key, table)
-        table
+        case tables do
+          [_, _ | _] ->
+            active_task_table(server, kind, tables)
+
+          _ ->
+            table = List.first(tables) || create.()
+            Process.put(key, table)
+            table
+        end
 
       table ->
         table
+    end
+  end
+
+  defp active_task_table(server, kind, tables) do
+    {child, field} =
+      case kind do
+        :task_records -> {Module.concat(server, Tasks), :ref}
+        :task_close_holds -> {jobs(server), :task_close_table}
+      end
+
+    table = child |> :sys.get_state(1_000) |> Map.fetch!(field)
+
+    if table in tables do
+      table
+    else
+      raise ArgumentError, "cannot identify the active #{kind} table for #{inspect(server)}"
     end
   end
 

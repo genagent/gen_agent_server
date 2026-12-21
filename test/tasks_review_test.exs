@@ -2271,12 +2271,11 @@ defmodule GenAgentServer.TasksCrashTest do
 
     supervisor = Process.whereis(Server)
 
-    # An already running supervisor may own both tables before it caches them.
-    :sys.replace_state(supervisor, fn state ->
-      Process.delete({Server, Server, :task_records})
-      Process.delete({Server, Server, :task_close_holds})
-      state
-    end)
+    # Model an earlier reinitialization that left a stale table for each kind.
+    task_table = use_later_table(supervisor, :task_records, :ordered_set, task_table)
+    close_table = use_later_table(supervisor, :task_close_holds, :set, close_table)
+    :sys.replace_state(tasks, fn state -> %{state | ref: task_table} end)
+    :sys.replace_state(jobs, fn state -> %{state | task_close_table: close_table} end)
 
     assert :ok = :sys.suspend(supervisor)
 
@@ -2295,6 +2294,24 @@ defmodule GenAgentServer.TasksCrashTest do
     assert :sys.get_state(Server.Jobs).task_close_table == close_table
     assert :sys.get_state(Server.Tasks).ref == task_table
     wait_for(fn -> Server.get_agent(agent) == {:error, {:unknown_agent, agent}} end, 400)
+  end
+
+  defp use_later_table(supervisor, name, type, original) do
+    test = self()
+
+    :sys.replace_state(supervisor, fn state ->
+      duplicate = :ets.new(name, [type, :public])
+      [stale, active] = Enum.filter(:ets.all(), &(&1 in [original, duplicate]))
+
+      if active != original, do: :ets.insert(active, :ets.tab2list(original))
+      :ets.delete_all_objects(stale)
+      Process.delete({Server, Server, name})
+      send(test, {:active_table, name, active})
+      state
+    end)
+
+    assert_receive {:active_table, ^name, active}, 1_000
+    active
   end
 
   test "a close hold interrupts the running job before recovery retires the agent", %{
