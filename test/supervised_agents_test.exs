@@ -101,17 +101,35 @@ defmodule GenAgentServer.SupervisedAgentsTest do
     assert {:ok, %{"status" => "completed"}} = GenAgentServer.ask("a", "hi", @opts)
   end
 
-  @tag :tmp_dir
-  test "a manager crash mid-turn and run agents: the turn ends, the agent serves again",
-       %{tmp_dir: dir} do
-    start_supervised!(
-      {GenAgentServer, server_opts(dir) ++ [personas: %{"p" => %{}}]},
-      restart: :temporary
-    )
+  for store <- [:memory, :file] do
+    @tag :tmp_dir
+    test "a manager crash ends turns and relaunches the saved agent with #{store} jobs",
+         %{tmp_dir: dir} do
+      assert_crash_recovery(unquote(store), dir)
+    end
+  end
 
+  defp assert_crash_recovery(store, dir) do
+    opts = server_opts(dir) ++ [personas: %{"p" => %{}}]
+
+    opts =
+      if store == :file do
+        opts ++ [job_store: {GenAgentServer.JobStore.File, path: Path.join(dir, "jobs.jsonl")}]
+      else
+        opts
+      end
+
+    start_supervised!({GenAgentServer, opts}, restart: :temporary)
+
+    Process.register(self(), FakeBackend.TurnObserver)
     {:ok, _} = GenAgentServer.start_agent("a", @opts)
-    {:ok, busy} = GenAgentServer.submit("a", "slow:2500", @opts)
-    {:ok, sub} = GenAgentServer.run("slow:2500", [persona: "p"] ++ @opts)
+    {:ok, busy} = GenAgentServer.submit("a", "block:saved", @opts)
+    {:ok, sub} = GenAgentServer.run("block:run", [persona: "p"] ++ @opts)
+
+    assert_receive {:backend_turn_started, "saved", saved_turn}, 2_000
+    assert_receive {:backend_turn_started, "run", run_turn}, 2_000
+    saved_monitor = Process.monitor(saved_turn)
+    run_monitor = Process.monitor(run_turn)
 
     wait_until(fn ->
       Enum.all?([busy, sub], fn id ->
@@ -119,26 +137,45 @@ defmodule GenAgentServer.SupervisedAgentsTest do
       end)
     end)
 
+    started =
+      for id <- [busy, sub] do
+        assert {:ok, %{"started_at" => started_at}} = GenAgentServer.get_job(id, @opts)
+        assert is_binary(started_at)
+        {id, started_at}
+      end
+
     {:ok, %{"agent" => run_agent}} = GenAgentServer.get_job(sub, @opts)
     assert GenAgent.whereis(run_agent)
     agents = Module.concat(@name, Agents)
     assert length(DynamicSupervisor.which_children(agents)) == 2
 
     manager = Process.whereis(Module.concat(@name, Manager))
+    jobs = Module.concat(@name, Jobs)
+    old_jobs = Process.whereis(jobs)
     Process.exit(manager, :kill)
 
     wait_until(fn ->
-      pid = Process.whereis(Module.concat(@name, Manager))
-      is_pid(pid) and pid != manager and healthy?("a")
+      pid = Process.whereis(jobs)
+      is_pid(pid) and pid != old_jobs
     end)
 
-    # The run agent is stopped and not relaunched; the persistent agent is.
+    assert_receive {:DOWN, ^saved_monitor, :process, ^saved_turn, _}, 2_000
+    assert_receive {:DOWN, ^run_monitor, :process, ^run_turn, _}, 2_000
+
+    if store == :file do
+      for {id, started_at} <- started do
+        assert {:ok, %{"status" => "lost", "error" => "lost", "started_at" => ^started_at}} =
+                 GenAgentServer.await(id, 1_000, @opts)
+      end
+    end
+
+    # The run agent is stopped and the saved agent can serve work again.
+    assert healthy?("a")
     assert GenAgent.whereis(run_agent) == nil
     assert length(DynamicSupervisor.which_children(agents)) == 1
     refute run_agent in Enum.map(GenAgent.list(), &elem(&1, 0))
     assert {:ok, %{"status" => "completed"}} = GenAgentServer.ask("a", "hi", @opts)
 
-    # The in-VM restart stops every agent of the server.
     stop_supervised!(@name)
     assert GenAgent.whereis("a") == nil
   end
