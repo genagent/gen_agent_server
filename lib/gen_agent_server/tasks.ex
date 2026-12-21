@@ -158,6 +158,14 @@ defmodule GenAgentServer.Tasks do
     end
   end
 
+  def handle_info({:retry_previous_job, id, outcome}, s) do
+    case s.retry_outcomes[id] do
+      %{previous?: true} -> {:noreply, s}
+      nil -> {:noreply, store_retry_outcome(s, id, outcome)}
+      _retry_outcome -> {:noreply, s}
+    end
+  end
+
   def handle_info({:task_retry_decided, task_id, retry}, s),
     do: {:noreply, queue_retry_lookup(s, task_id, retry, 0)}
 
@@ -1401,8 +1409,10 @@ defmodule GenAgentServer.Tasks do
   defp reconcile_retry(s, task, id, lookup) do
     case Map.fetch(s.retry_outcomes, id) do
       {:ok, retry} ->
-        {job, code} = retry_result(retry, task)
-        link_finished_retry(s, task, job, code)
+        case apply_retry_outcome(s, task, %{retry | outcome: retry_result(retry, task)}) do
+          :stale -> resolve_retained_retry(s, task, id, lookup.())
+          result -> result
+        end
 
       :error ->
         resolve_retained_retry(s, task, id, lookup.())
@@ -1417,7 +1427,7 @@ defmodule GenAgentServer.Tasks do
       # Recovery can also load a durable admission whose refusal was not yet
       # deleted. A lost job with no start cannot prove the retry ran.
       {:ok, %{"status" => "lost", "started_at" => nil}, _code} when current_job != id ->
-        forget_retry(s, task)
+        retire_unsubmitted_retry(s, task)
 
       {:ok, %{"status" => status} = job, code} when status in @terminal ->
         link_observed_retry(s, task, job, code)
@@ -1463,18 +1473,20 @@ defmodule GenAgentServer.Tasks do
   # Startup and delayed recovery can then retry the whole transition.
   defp retire_unsubmitted_retry(s, task) do
     case finished(s, task["job_id"]) do
-      {%{"status" => "lost"} = job, _} ->
-        save(s, task, Map.delete(abandoned_task(task, job), "pending_retry_job"))
-
       {job, code} ->
-        new = task |> outcome(job, code) |> Map.delete("pending_retry_job")
+        previous = %{
+          label: task["id"],
+          agent: task["agent"],
+          previous?: true,
+          outcome: {retry_outcome_job(task, job), code}
+        }
 
-        case save(s, task, new) do
+        case apply_retry_outcome(s, task, previous) do
           {:ok, _} = saved ->
             saved
 
           {:error, _} = error ->
-            send(self(), {:task_job_finished, job, code})
+            send(self(), {:retry_previous_job, task["pending_retry_job"], previous})
             error
         end
 
@@ -1517,16 +1529,36 @@ defmodule GenAgentServer.Tasks do
 
   defp forget_retry(s, task), do: save(s, task, Map.delete(task, "pending_retry_job"))
 
+  defp apply_retry_outcome(s, %{"job_id" => id} = task, %{
+         previous?: true,
+         outcome: {%{"id" => id} = job, code}
+       }) do
+    new =
+      cond do
+        task["settled_job"] == id -> task
+        job["status"] == "lost" -> abandoned_task(task, job)
+        true -> outcome(task, job, code)
+      end
+
+    save(s, task, Map.delete(new, "pending_retry_job"))
+  end
+
+  defp apply_retry_outcome(_s, _task, %{previous?: true}), do: :stale
+
+  defp apply_retry_outcome(s, task, %{outcome: {job, code}}),
+    do: link_finished_retry(s, task, job, code)
+
   # Once an unlinked retry is evicted, its notification may be the only copy
   # of the outcome. Keep it until the task store can accept the transition.
   defp store_retry_outcome(s, id, %{label: label, agent: agent} = retry) do
     case s.mod.get(s.ref, label) do
       {:ok, %{"pending_retry_job" => ^id, "agent" => ^agent} = task} ->
-        {job, code} = retry_result(retry, task)
+        retry = %{retry | outcome: retry_result(retry, task)}
 
-        case link_finished_retry(s, task, job, code) do
+        case apply_retry_outcome(s, task, retry) do
           {:ok, _} -> %{s | retry_outcomes: Map.delete(s.retry_outcomes, id)}
-          {:error, _} -> keep_retry_outcome(s, id, %{retry | outcome: {job, code}})
+          {:error, _} -> keep_retry_outcome(s, id, retry)
+          :stale -> %{s | retry_outcomes: Map.delete(s.retry_outcomes, id)}
         end
 
       {:error, _} ->

@@ -828,6 +828,62 @@ defmodule GenAgentServer.TasksCrashTest do
     assert {:ok, %{"job_id" => ^retry, "state" => "ready_for_review"}} = Server.task_get(id)
   end
 
+  test "a published retry never starts while its cancellation is being written", %{tmp_dir: dir} do
+    test = self()
+
+    before_write = fn
+      %{"last_report" => "stop before admission"}, _ ->
+        send(test, {:stopping_retry, self()})
+
+        receive do
+          :save_stop -> :ok
+        after
+          5_000 -> raise "test did not release the stop write"
+        end
+
+      _, _ ->
+        :ok
+    end
+
+    boot(dir, {:before_write, before_write},
+      max_concurrent: 1,
+      job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")}
+    )
+
+    {task, busy} = stopped_before_first_turn()
+    writer = Process.whereis(Server.JobStore.Writer)
+    :ok = :sys.suspend(writer)
+
+    {retry, caller, tasks} =
+      try do
+        retry = restart_during_retry_admission(task["id"])
+
+        caller =
+          Task.async(fn -> Server.task_stop(task["id"], reason: "stop before admission") end)
+
+        assert_receive {:stopping_retry, tasks}, 1_000
+        {retry, caller, tasks}
+      after
+        :ok = :sys.resume(writer)
+      end
+
+    assert {:ok, _} = Server.cancel(busy)
+    assert {:ok, _} = Server.JobStore.Writer.load(Server.JobStore.Writer)
+    assert {:ok, %{"status" => "queued", "started_at" => nil}} = Server.get_job(retry)
+    :ok = :sys.suspend(writer)
+
+    try do
+      send(tasks, :save_stop)
+      assert {:ok, %{"state" => "stopped"}} = Task.await(caller)
+      Server.capacity()
+      assert {:ok, %{"started_at" => nil}} = Server.get_job(retry)
+    after
+      :ok = :sys.resume(writer)
+    end
+
+    assert {:ok, %{"status" => "cancelled", "started_at" => nil}} = Server.await(retry, 5_000)
+  end
+
   for {phase, operation, outcome} <- [
         {:before_write, :stop, "completed"},
         {:after_write, :stop, "cancelled"},
@@ -970,7 +1026,7 @@ defmodule GenAgentServer.TasksCrashTest do
           true
 
         {"stopped", 3} ->
-          :atomics.put(phase, 1, 4)
+          send(test, :rejected_retry_settlement)
           true
 
         _ ->
@@ -978,7 +1034,7 @@ defmodule GenAgentServer.TasksCrashTest do
       end
     end
 
-    boot(dir, {:reject_when, reject}, max_concurrent: 1)
+    boot(dir, {:reject_when, reject}, max_concurrent: 1, job_ttl_ms: 0)
     assert {:ok, _} = Server.start_agent("other", persona: "worker")
     assert {:ok, _} = Server.submit("other", "slow:30000")
     task = start!("first")
@@ -997,9 +1053,16 @@ defmodule GenAgentServer.TasksCrashTest do
     :atomics.put(phase, 1, 2)
     assert {:ok, _} = Supervisor.restart_child(Server, Server.Tasks)
     assert_receive :rejected_abandonment, 1_000
+    assert_receive :rejected_retry_settlement, 2_000
+
+    send(Server.Jobs, :sweep)
+    Server.capacity()
+    assert {:error, {:unknown_job, _}} = Server.get_job(task["job_id"])
+    :atomics.put(phase, 1, 4)
 
     wait_for(fn -> match?({:ok, [%{"state" => "stopped"}]}, Server.task_list()) end, 600)
     assert {:ok, %{"snapshot" => %{"tasks" => [%{"state" => "stopped"}]}}} = Server.task_changes()
+    assert {:ok, %{"last_report" => "job cancelled: cancelled"}} = Server.task_get(task["id"])
   end
 
   test "an evicted retry stays pending until its link and result are saved together", %{

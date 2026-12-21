@@ -1049,7 +1049,9 @@ defmodule GenAgentServer.Jobs do
   defp release_published_retry(s, id, entry, cancel?) do
     case row(s, id) do
       [{_, %{"status" => "queued"}, _}] when cancel? ->
-        s |> complete(id, "cancelled", nil, :cancelled) |> dispatch_pending()
+        %{s | pending: List.delete(s.pending, id)}
+        |> complete(id, "cancelled", nil, :cancelled)
+        |> dispatch_pending()
 
       _ ->
         notify_retry_decided(s, entry.priv, id)
