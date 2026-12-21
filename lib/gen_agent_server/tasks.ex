@@ -547,8 +547,11 @@ defmodule GenAgentServer.Tasks do
     with :ok <- same_question(task, expected),
          :ok <- job_finished(s, task),
          {:ok, settled} <- settle_saved(s, task),
-         :ok <- same_question(settled, expected),
-         do: resume(s, settled, text)
+         :ok <- same_question(settled, expected) do
+      if is_nil(settled["job_id"]) or settled["settled_job"] == settled["job_id"],
+        do: resume(s, settled, text),
+        else: {:error, :task_job_outcome_unknown}
+    end
   end
 
   defp job_finished(s, task) do
@@ -1125,14 +1128,17 @@ defmodule GenAgentServer.Tasks do
     end
   end
 
-  defp recover(s, task, nil), do: abandon(s, task)
-  defp recover(s, task, %{"status" => "lost"}), do: abandon(s, task)
+  defp recover(s, task, nil), do: abandon(s, task, nil)
+  defp recover(s, task, %{"status" => "lost"} = job), do: abandon(s, task, job)
   defp recover(s, task, _job), do: settle(s, task)
 
   # The job did not survive the restart. A task waiting on someone else keeps
-  # its state and question, whether or not the job store remembers the job.
-  defp abandon(s, task) do
-    new = key_delivery(%{task | "settled_job" => task["job_id"]}, job(s, task["job_id"]))
+  # its state and question. A missing record cannot confirm that it settled.
+  defp abandon(s, task, job) do
+    new =
+      if job,
+        do: key_delivery(%{task | "settled_job" => job["id"]}, job),
+        else: task
 
     new =
       if task["state"] == "working",

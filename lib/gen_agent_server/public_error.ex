@@ -138,6 +138,10 @@ defmodule GenAgentServer.PublicError do
   def describe(:question_changed),
     do: "the task's question is no longer the expected one; nothing was sent (question_changed)"
 
+  def describe(:task_job_outcome_unknown),
+    do:
+      "the task's job outcome could not be confirmed; nothing was sent (task_job_outcome_unknown)"
+
   def describe({:invalid_task, message}) when is_binary(message), do: message
 
   def describe(:idempotency_conflict),

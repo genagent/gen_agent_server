@@ -515,19 +515,19 @@ defmodule GenAgentServer.TasksIdentityTest do
 
   defp boot(extra), do: start_supervised!({Server, opts(extra)})
 
-  defp flaky(dir, at) do
+  defp flaky(dir, at, extra \\ []) do
     store =
       {GenAgentServer.CrashingTaskStore,
        path: Path.join(dir, "tasks.db"), trip: :atomics.new(1, []), at: at}
 
-    boot(task_store: store)
+    boot([task_store: store] ++ extra)
   end
 
   # Finding 2 of #241
   test "a checked answer is refused when the finished job's outcome cannot be saved",
        %{tmp_dir: dir} do
     # Saving the task as stopped (a cancelled or interrupted job's outcome) fails.
-    flaky(dir, {:fail_when, &(&1["state"] == "stopped")})
+    flaky(dir, {:fail_when, &(&1["state"] == "stopped")}, job_ttl_ms: 0)
     {:ok, task} = Server.task_start("t", "first", persona: "worker")
     {:ok, _} = Server.await(task["job_id"], 5_000)
     {:ok, %{"job_id" => job}} = Server.task_message(task["id"], "slow:5000")
@@ -544,6 +544,22 @@ defmodule GenAgentServer.TasksIdentityTest do
              Server.task_message(task["id"], "a", expected_question: "q?")
 
     assert length(Server.list_jobs()) == jobs
+
+    send(Module.concat(Server, Jobs), :sweep)
+    Server.capacity()
+    assert {:error, {:unknown_job, ^job}} = Server.get_job(job)
+    assert {:ok, %{"question" => "q?"}} = Server.task_get(task["id"])
+
+    assert {:error, :task_job_outcome_unknown} =
+             Server.task_message(task["id"], "a", expected_question: "q?")
+
+    assert :ok = Supervisor.terminate_child(Server, Server.Tasks)
+    assert {:ok, _pid} = Supervisor.restart_child(Server, Server.Tasks)
+
+    assert {:error, :task_job_outcome_unknown} =
+             Server.task_message(task["id"], "a", expected_question: "q?")
+
+    assert Server.list_jobs() == []
   end
 
   # Fresh review of #242, finding 1: a job already settled is not settled

@@ -1466,7 +1466,9 @@ defmodule GenAgentServer do
   task's job has finished; while it has not,
   `{:error, {:delivery_failed, agent, :not_live}}` and nothing is sent. If
   the finished job's outcome cannot be saved, `{:error, {:task_store_failed,
-  reason}}` and nothing is sent. `nil` means no check.
+  reason}}` and nothing is sent. If the outcome is unavailable and the task
+  has no record of settling that job, `{:error, :task_job_outcome_unknown}`
+  and nothing is sent. `nil` means no check.
   """
   def task_message(task_id, text, opts \\ []) do
     with :ok <- unsupported(opts, "task_message") do

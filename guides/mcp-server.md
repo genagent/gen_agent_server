@@ -671,9 +671,10 @@ queued behind the concurrency limit, or finished but not yet recorded, the
 error is `delivery_failed` with kind `not_live` (the MCP error text ends in
 `(delivery_failed: not_live)`) and nothing is sent; try again once the job
 has finished. A worker that asks a question and ends its turn can be
-answered as soon as its finished job is recorded. If the finished job's outcome cannot be saved, the answer is refused
-with `task_store_failed` instead of being checked against the record that
-was not updated.
+answered as soon as its finished job is recorded. If the finished job's
+outcome cannot be saved, the answer is refused with `task_store_failed`.
+If the outcome is unavailable and the task has no record of settling that
+job, the answer is refused with `task_job_outcome_unknown`.
 
 Without `expected_question` (or with it `null`), `task_message` sends
 whatever the question is, by any route.
