@@ -37,8 +37,24 @@ defmodule GenAgentServer.Manager do
     seeds = Keyword.get(opts, :agents, %{})
     deleted_seeds = saved["deleted_agent_seeds"] || []
     definitions = Map.merge(Map.drop(seeds, deleted_seeds), saved["agents"] || %{})
+    incarnations = Map.take(saved["agent_incarnations"] || %{}, Map.keys(definitions))
 
     backends = Backends.registry(Keyword.get(opts, :backends, %{}))
+    tasks = opts[:tasks]
+
+    # Tasks verifies the recorded incarnation before these agents are launched.
+    {pending_task_agents, definitions} =
+      if tasks do
+        Map.split_with(definitions, fn
+          {<<"task-", _::binary>> = name, %{"task" => true}} ->
+            is_binary(incarnations[name])
+
+          _ ->
+            false
+        end)
+      else
+        {%{}, definitions}
+      end
 
     for {name, spec} <- backends, not Backends.scrubs_env?(spec) do
       Logger.warning(
@@ -60,6 +76,8 @@ defmodule GenAgentServer.Manager do
       max_ephemeral: Keyword.get(opts, :max_ephemeral, 256),
       personas: Map.merge(Keyword.get(opts, :personas, %{}), saved["personas"] || %{}),
       agents: %{},
+      tasks: tasks,
+      pending_task_agents: pending_task_agents,
       quarantined: %{},
       seed_names: MapSet.new(Map.keys(seeds)),
       deleted_seeds: deleted_seeds,
@@ -73,7 +91,7 @@ defmodule GenAgentServer.Manager do
       crashed: MapSet.new(),
       # A fresh id per agent definition: kept across crash restarts and
       # updates, new when a name is stopped and created again.
-      incarnations: Map.take(saved["agent_incarnations"] || %{}, Map.keys(definitions)),
+      incarnations: incarnations,
       incarnation_table:
         :ets.new(incarnation_table_name(Keyword.fetch!(opts, :name)), [
           :named_table,
@@ -117,42 +135,37 @@ defmodule GenAgentServer.Manager do
   @impl true
   def handle_continue({:boot, definitions}, s) do
     s = migrate_personas(s)
-
-    s =
-      Enum.reduce(definitions, s, fn {name, attrs}, acc ->
-        # Only a run sets these, and run agents are never saved: a seed or
-        # stored definition cannot claim a principal's reach or a run marker.
-        attrs = if is_map(attrs), do: Map.drop(attrs, ["principal", "run"]), else: attrs
-
-        with {:ok, spec} <- normalize_spec(name, attrs),
-             :ok <- valid_labels(spec),
-             spec = migrate_agent(acc, name, spec),
-             {:ok, running, spec} <-
-               launch(
-                 name,
-                 spec,
-                 put_in(acc.incarnations[name], acc.incarnations[name] || random_id(6))
-               ) do
-          Logger.info(
-            "gen_agent_server: started #{name} (session #{GenAgentServer.PublicError.log_label(spec["session_id"] || "new")})"
-          )
-
-          store_spec(running, name, spec)
-        else
-          {:error, reason} ->
-            reason = GenAgentServer.PublicError.describe(reason)
-
-            Logger.error(
-              "gen_agent_server: invalid agent seed #{GenAgentServer.PublicError.log_label(name)}: #{reason}"
-            )
-
-            put_in(acc.quarantined[name], %{definition: attrs, reason: reason})
-        end
-      end)
-
+    s = Enum.reduce(definitions, s, fn {name, attrs}, acc -> boot_agent(acc, name, attrs) end)
     save(s)
-    :ets.insert(s.incarnation_table, Map.to_list(s.incarnations))
+    active_incarnations = Map.drop(s.incarnations, Map.keys(s.pending_task_agents))
+    :ets.insert(s.incarnation_table, Map.to_list(active_incarnations))
     {:noreply, s}
+  end
+
+  defp boot_agent(s, name, attrs) do
+    # A saved definition cannot claim a run marker or a principal's reach.
+    attrs = if is_map(attrs), do: Map.drop(attrs, ["principal", "run"]), else: attrs
+
+    with {:ok, spec} <- normalize_spec(name, attrs),
+         :ok <- valid_labels(spec),
+         spec = migrate_agent(s, name, spec),
+         {:ok, running, spec} <-
+           launch(name, spec, put_in(s.incarnations[name], s.incarnations[name] || random_id(6))) do
+      Logger.info(
+        "gen_agent_server: started #{name} (session #{GenAgentServer.PublicError.log_label(spec["session_id"] || "new")})"
+      )
+
+      store_spec(running, name, spec)
+    else
+      {:error, reason} ->
+        reason = GenAgentServer.PublicError.describe(reason)
+
+        Logger.error(
+          "gen_agent_server: invalid agent seed #{GenAgentServer.PublicError.log_label(name)}: #{reason}"
+        )
+
+        put_in(s.quarantined[name], %{definition: attrs, reason: reason})
+    end
   end
 
   # ---------------------------------------------------------------- personas
@@ -450,7 +463,7 @@ defmodule GenAgentServer.Manager do
 
   def handle_call({:agent_stop, n}, _f, s) do
     if known?(s, n) do
-      persistent? = Map.has_key?(s.agents, n)
+      persistent? = Map.has_key?(s.agents, n) or Map.has_key?(s.pending_task_agents, n)
       :ets.delete(s.incarnation_table, n)
       s = halt(n, s)
       disable_hooks(s, n)
@@ -458,6 +471,7 @@ defmodule GenAgentServer.Manager do
       s = %{
         s
         | agents: Map.delete(s.agents, n),
+          pending_task_agents: Map.delete(s.pending_task_agents, n),
           ephemeral: Map.delete(s.ephemeral, n),
           crashed: MapSet.delete(s.crashed, n),
           restarts: Map.delete(s.restarts, n),
@@ -671,8 +685,37 @@ defmodule GenAgentServer.Manager do
   end
 
   def handle_cast({:task_agent_incarnations, tasks, open_agents}, s) do
-    send(tasks, {:task_agent_incarnations, Map.drop(s.incarnations, open_agents)})
-    {:noreply, s}
+    if Process.whereis(s.tasks) == tasks do
+      verified =
+        for {name, _} <- s.pending_task_agents,
+            Map.get(open_agents, name) == s.incarnations[name],
+            do: name
+
+      s = Enum.reduce(verified, s, &restore_task_agent(&2, &1))
+      if verified != [], do: save(s)
+
+      unchecked =
+        for {name, incarnation} <- s.incarnations,
+            not is_map_key(open_agents, name) or is_map_key(s.pending_task_agents, name),
+            into: %{},
+            do: {name, incarnation}
+
+      send(tasks, {:task_agent_incarnations, unchecked})
+      {:noreply, s}
+    else
+      {:noreply, s}
+    end
+  end
+
+  def handle_cast({:restore_task_agent, tasks, agent, incarnation}, s) do
+    if Process.whereis(s.tasks) == tasks and s.incarnations[agent] == incarnation and
+         is_map_key(s.pending_task_agents, agent) do
+      s = restore_task_agent(s, agent)
+      save(s)
+      {:noreply, s}
+    else
+      {:noreply, s}
+    end
   end
 
   def handle_cast({:retire_task_agent, agent, incarnation}, s) do
@@ -927,7 +970,9 @@ defmodule GenAgentServer.Manager do
   end
 
   defp capacity(s, false) do
-    if map_size(s.agents) >= s.max_agents, do: {:error, {:max_agents, s.max_agents}}, else: :ok
+    if map_size(s.agents) + map_size(s.pending_task_agents) >= s.max_agents,
+      do: {:error, {:max_agents, s.max_agents}},
+      else: :ok
   end
 
   defp abnormal?(reason),
@@ -1474,10 +1519,19 @@ defmodule GenAgentServer.Manager do
 
   defp known?(s, n),
     do:
-      Map.has_key?(s.agents, n) or Map.has_key?(s.ephemeral, n) or Map.has_key?(s.quarantined, n)
+      Map.has_key?(s.agents, n) or Map.has_key?(s.ephemeral, n) or Map.has_key?(s.quarantined, n) or
+        Map.has_key?(s.pending_task_agents, n)
 
-  defp agents_using(s, p),
-    do: for({a, spec} <- Map.merge(s.agents, s.ephemeral), spec["persona"] == p, do: a)
+  defp agents_using(s, p) do
+    for {a, spec} <- Enum.concat([s.agents, s.ephemeral, s.pending_task_agents]),
+        spec["persona"] == p,
+        do: a
+  end
+
+  defp restore_task_agent(s, name) do
+    {attrs, pending} = Map.pop!(s.pending_task_agents, name)
+    %{s | pending_task_agents: pending} |> boot_agent(name, attrs) |> notify(name)
+  end
 
   defp personas_extending(s, p),
     do: Enum.sort(for({n, persona} <- s.personas, persona["extends"] == p, do: n))
@@ -1597,7 +1651,8 @@ defmodule GenAgentServer.Manager do
 
   defp save(%{store: {mod, ref}} = s) do
     agents =
-      Enum.reduce(s.quarantined, s.agents, fn {name, entry}, acc ->
+      Enum.reduce(s.quarantined, Map.merge(s.agents, s.pending_task_agents), fn {name, entry},
+                                                                                acc ->
         Map.put(acc, name, entry.definition)
       end)
 

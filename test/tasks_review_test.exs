@@ -2036,7 +2036,9 @@ defmodule GenAgentServer.TasksCrashTest do
     {task, busy}
   end
 
-  test "a server restart retires the agent of a committed close", %{tmp_dir: dir} do
+  test "a server restart keeps a closed task's agent unavailable while retirement is retried", %{
+    tmp_dir: dir
+  } do
     test = self()
 
     pause_close = fn
@@ -2051,10 +2053,12 @@ defmodule GenAgentServer.TasksCrashTest do
         :ok
     end
 
-    store = {Server.Store.File, path: Path.join(dir, "state.json")}
+    path = Path.join(dir, "state.json")
+    store = {Server.Store.File, path: path}
     boot(dir, {:after_write, pause_close}, store: store)
     task = finish!(start!("first"))
     agent = task["agent"]
+    open_agent = finish!(start!("still open", runner_access: true))["agent"]
     close = Task.async(fn -> catch_exit(Server.task_close(task["id"], "done")) end)
     assert_receive :close_committed, 1_000
     assert {:ok, _} = Server.get_agent(agent)
@@ -2069,8 +2073,13 @@ defmodule GenAgentServer.TasksCrashTest do
       before_read: fn
         ^id ->
           if :atomics.exchange(failed, 1, 1) == 0 do
-            send(test, :recovery_read_failed)
-            {:error, :disk}
+            send(test, {:reading_closed_task, self()})
+
+            receive do
+              :fail_closed_read -> {:error, :disk}
+            after
+              5_000 -> flunk("the closed task read was not released")
+            end
           else
             :ok
           end
@@ -2080,9 +2089,26 @@ defmodule GenAgentServer.TasksCrashTest do
       end
     )
 
-    assert_receive :recovery_read_failed, 1_000
+    assert_receive {:reading_closed_task, tasks}, 1_000
+
+    try do
+      assert {:error, {:unknown_agent, ^agent}} = Server.get_agent(agent)
+      assert {:error, {:unknown_agent, ^agent}} = Server.submit(agent, "after close")
+      assert {:ok, _} = Server.get_agent(open_agent, role: :runner)
+    after
+      send(tasks, :fail_closed_read)
+    end
+
     assert {:ok, %{"state" => "done"}} = Server.task_get(task["id"])
-    wait_for(fn -> Server.get_agent(agent) == {:error, {:unknown_agent, agent}} end, 400)
+
+    wait_for(
+      fn ->
+        {:ok, %{"agents" => agents}} = Server.Store.File.load(path)
+        not Map.has_key?(agents, agent)
+      end,
+      400
+    )
+
     assert {:error, :task_closed} = Server.task_close(task["id"], "done")
   end
 

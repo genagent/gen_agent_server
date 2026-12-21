@@ -145,6 +145,7 @@ defmodule GenAgentServer do
       {GenAgentServer.Manager,
        opts
        |> Keyword.put(:name, manager)
+       |> Keyword.put(:tasks, tasks)
        |> Keyword.put(:hooks_server, hooks_server(name))
        |> Keyword.put(:agent_supervisor, Module.concat(name, Agents))
        |> Keyword.put(:agent_task_supervisor, Module.concat(name, AgentTasks))},

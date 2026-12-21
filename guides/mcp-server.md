@@ -712,8 +712,9 @@ The prompt is not kept: `task_message` it if the agent exists (that first
 prompt gets the closing line naming the task and the report tool, with a
 new report key), otherwise close the task and start another with a new
 `idempotency_key`. An accepted job may still run if the server stops before
-answering. `task_close` stops the agent. If the server restarts after saving
-the close, it checks for the original agent and finishes stopping it.
+answering. `task_close` stops the agent. On startup, saved task agents wait
+for the task-store check before they launch. A committed close removes the
+matching agent definition before it can run again.
 
 A task belongs to the agent launch it created. A later agent with the same name
 gives no access to the task, takes no `task_message` and is not stopped by

@@ -282,7 +282,7 @@ defmodule GenAgentServer.Tasks do
         GenAgentServer.Jobs.retire_closed_task_agent(jobs, id, agent, incarnation)
 
       {:ok, _} ->
-        :ok
+        GenServer.cast(manager(s), {:restore_task_agent, self(), agent, incarnation})
 
       {:error, _} ->
         Process.send_after(self(), message, @retirement_retry_ms)
@@ -1605,7 +1605,7 @@ defmodule GenAgentServer.Tasks do
         recover(s, task, job(s, task["job_id"]))
     end)
 
-    Enum.map(tasks, & &1["agent"])
+    Map.new(tasks, &{&1["agent"], &1["incarnation"]})
   end
 
   defp resolve_retry(s, task) do
