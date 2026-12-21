@@ -117,19 +117,31 @@ defmodule GenAgentServer.MCP.HTTPPost do
     name = Atom.to_string(app)
     prefix = name <> "-"
 
-    versions =
+    bundles =
       for dir <- list_bundles(root),
           String.starts_with?(dir, prefix),
-          version = String.replace_prefix(dir, prefix, ""),
-          Regex.match?(~r/^\d+(?:\.\d+)*$/, version),
           path = ebin(root, dir),
           app_present?(path, name) do
+        {String.replace_prefix(dir, prefix, ""), path}
+      end
+
+    versions =
+      for {version, path} <- bundles, Regex.match?(~r/^\d+(?:\.\d+)*$/, version) do
         {Enum.map(String.split(version, "."), &String.to_integer/1), path}
       end
 
-    unversioned = ebin(root, name)
-    fallback = if app_present?(unversioned, name), do: unversioned
-    versions |> Enum.max(fn -> {[], fallback} end) |> elem(1)
+    case Enum.max(versions, fn -> nil end) do
+      {_version, path} -> path
+      nil -> fallback_ebin(ebin(root, name), name, bundles)
+    end
+  end
+
+  defp fallback_ebin(unversioned, name, bundles) do
+    case {app_present?(unversioned, name), bundles} do
+      {true, _} -> unversioned
+      {false, [{_version, path}]} -> path
+      {false, _} -> nil
+    end
   end
 
   defp list_bundles(root) do

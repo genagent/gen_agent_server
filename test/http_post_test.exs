@@ -66,4 +66,19 @@ defmodule GenAgentServer.HTTPPostTest do
     assert HTTPPost.bundled_ebin(dir, :ssl, {:ok, ~c"0.0"}) == path.("ssl")
     assert HTTPPost.bundled_ebin(dir, :public_key, :undefined) == nil
   end
+
+  @tag :tmp_dir
+  test "bundled TLS lookup can recover a single prerelease installation", %{tmp_dir: dir} do
+    path = Path.join([dir, "ssl-11.8-rc1", "ebin"])
+    other = Path.join([dir, "ssl-11.8-rc2", "ebin"])
+    File.mkdir_p!(path)
+    File.mkdir_p!(other)
+    File.write!(Path.join(path, "ssl.app"), "")
+
+    assert HTTPPost.bundled_ebin(dir, :ssl, :undefined) == path
+
+    File.write!(Path.join(other, "ssl.app"), "")
+
+    assert HTTPPost.bundled_ebin(dir, :ssl, :undefined) == nil
+  end
 end
