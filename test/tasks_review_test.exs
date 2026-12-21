@@ -2094,19 +2094,35 @@ defmodule GenAgentServer.TasksCrashTest do
     id = task["id"]
     agent = task["agent"]
     original = Server.agent_incarnation(agent)
-    assert {:ok, _} = Server.task_close(id, "dropped")
-    assert {:ok, _} = Server.start_agent(agent, persona: "worker")
-    replacement = Server.agent_incarnation(agent)
-    assert is_binary(replacement) and replacement != original
     open_id = finish!(start!("still open"))["id"]
     assert :ok = stop_supervised(Server)
+
+    # Leave a committed close on disk with its original agent still registered
+    # in the saved definitions so recovery captures the old incarnation.
+    {:ok, db} = Server.TaskStore.SQLite.init(path: Path.join(dir, "tasks.db"))
+    assert {:ok, record} = Server.TaskStore.SQLite.get(db, id)
+
+    closed =
+      Map.merge(record, %{
+        "state" => "dropped",
+        "outcome" => "dropped",
+        "closed_at" => DateTime.utc_now() |> DateTime.to_iso8601()
+      })
+
+    assert :ok = Server.TaskStore.SQLite.commit(db, closed, [])
+    assert :ok = Server.TaskStore.SQLite.close(db)
 
     boot(dir, nil,
       store: store,
       before_read: fn
         ^id ->
-          send(test, :checked_closed_task)
-          :ok
+          send(test, {:checking_closed_task, self()})
+
+          receive do
+            :read_closed_task -> :ok
+          after
+            2_000 -> {:error, :test_timeout}
+          end
 
         ^open_id ->
           send(test, :checked_open_task)
@@ -2117,11 +2133,16 @@ defmodule GenAgentServer.TasksCrashTest do
       end
     )
 
-    assert_receive :checked_closed_task, 1_000
+    assert_receive {:checking_closed_task, tasks}, 1_000
+    assert Server.agent_incarnation(agent) == original
+    assert :ok = Server.stop_agent(agent)
+    assert {:ok, _} = Server.start_agent(agent, persona: "worker")
+    replacement = Server.agent_incarnation(agent)
+    assert is_binary(replacement) and replacement != original
+    send(tasks, :read_closed_task)
     :sys.get_state(Server.Tasks)
     refute_received :checked_open_task
     assert Server.agent_incarnation(agent) == replacement
-    assert {:ok, %{"state" => "dropped"}} = Server.task_get(id)
   end
 
   test "agent retirement is persisted after a temporary file store failure", %{tmp_dir: dir} do
