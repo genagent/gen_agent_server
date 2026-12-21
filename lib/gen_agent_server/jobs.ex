@@ -1024,16 +1024,17 @@ defmodule GenAgentServer.Jobs do
   # The outcome travels with the notification: the job may be evicted before
   # the task process reads it. Like the job store, not told about the failures
   # a VM shutdown produces.
-  defp notify_tasks(%{tasks: nil}, _job, _priv), do: :ok
-
-  defp notify_tasks(s, %{"status" => status} = job, priv) do
-    pid = Process.whereis(s.tasks)
+  defp notify_tasks(%{tasks: tasks} = s, %{"status" => status} = job, %{task_id: id} = priv)
+       when not is_nil(tasks) and is_binary(id) do
+    pid = Process.whereis(tasks)
 
     if pid && (status == "completed" or not s.vm_stopping?.()),
-      do: send(pid, {:task_job_finished, job, priv.error_code})
+      do: send(pid, {:task_job_finished, id, job, priv.error_code})
 
     :ok
   end
+
+  defp notify_tasks(_s, _job, _priv), do: :ok
 
   defp replaced?(nil, _target), do: false
   defp replaced?(looked_up, target), do: looked_up.incarnation != target.incarnation

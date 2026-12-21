@@ -26,6 +26,8 @@ defmodule GenAgentServer.Tasks do
   @worker_states ~w(working needs_input ready_for_review stopped)
   @priorities ~w(normal important can_wait)
   @terminal ~w(completed failed cancelled interrupted lost)
+  @outcome_retry_ms 1_000
+  @max_pending_outcomes 1_000
 
   @title_bytes 200
   @label_bytes 64
@@ -98,7 +100,10 @@ defmodule GenAgentServer.Tasks do
           mod: mod,
           ref: ref,
           server: Keyword.fetch!(opts, :server),
-          report_tool: Keyword.fetch!(opts, :report_tool)
+          report_tool: Keyword.fetch!(opts, :report_tool),
+          pending_outcomes: :ets.new(:task_outcomes, [:ordered_set, :private]),
+          outcome_retry_scheduled?: false,
+          outcome_retry_cursor: nil
         }
 
         recover(s)
@@ -113,12 +118,41 @@ defmodule GenAgentServer.Tasks do
   def terminate(_reason, s), do: s.mod.close(s.ref)
 
   @impl true
-  def handle_info({:task_job_finished, job, code}, s) do
-    with {:ok, tasks} <- s.mod.list(s.ref, %{job_id: job["id"]}) do
-      Enum.each(tasks, &settle(s, &1, {job, code}))
-    end
-
+  def handle_info({:task_job_finished, task_id, job, code}, s) do
+    settle_notified(s, task_id, job, code)
     {:noreply, s}
+  end
+
+  def handle_info(:schedule_task_outcomes, s) do
+    if not s.outcome_retry_scheduled? and :ets.info(s.pending_outcomes, :size) > 0 do
+      Process.send_after(self(), :retry_task_outcome, @outcome_retry_ms)
+      {:noreply, %{s | outcome_retry_scheduled?: true}}
+    else
+      {:noreply, s}
+    end
+  end
+
+  def handle_info(:retry_task_outcome, s) do
+    pending = s.pending_outcomes
+
+    id =
+      case :ets.next(pending, s.outcome_retry_cursor) do
+        :"$end_of_table" -> :ets.first(pending)
+        id -> id
+      end
+
+    case :ets.lookup(pending, id) do
+      [{^id, task_id, job, code}] ->
+        settle_notified(s, task_id, job, code)
+        # One store attempt per turn. A failed retry backs off before touching
+        # the next row so calls already waiting in the mailbox can run.
+        delay = if :ets.member(pending, id), do: @outcome_retry_ms, else: 0
+        Process.send_after(self(), :retry_task_outcome, delay)
+        {:noreply, %{s | outcome_retry_cursor: id}}
+
+      [] ->
+        {:noreply, %{s | outcome_retry_scheduled?: false, outcome_retry_cursor: nil}}
+    end
   end
 
   def handle_info(_message, s), do: {:noreply, s}
@@ -525,7 +559,8 @@ defmodule GenAgentServer.Tasks do
   defp message(s, id, text, from, expected) do
     with {:ok, text} <- prompt(text),
          {:ok, expected} <- expected_question(expected),
-         {:ok, task} <- fetch(s, id, :admin),
+         {:ok, task} <- visible_task(s, id, :admin),
+         {:ok, task} <- settle_saved(s, task),
          :ok <- open(task),
          :ok <- own_agent(s, task) do
       # The job can end at any time: settle again before "job_id" is replaced.
@@ -542,8 +577,9 @@ defmodule GenAgentServer.Tasks do
   end
 
   defp answer_next(s, task, text, expected) do
-    settled = settle(s, task)
-    with :ok <- same_question(settled, expected), do: resume(s, settled, text)
+    with {:ok, settled} <- settle_saved(s, task),
+         :ok <- same_question(settled, expected),
+         do: resume(s, settled, text)
   end
 
   # An answer is read now or not at all: it joins the running turn, or, if
@@ -650,7 +686,7 @@ defmodule GenAgentServer.Tasks do
 
       new = %{task | "state" => "stopped", "last_report" => report}
       new = clear_question(%{new | "settled_job" => task["job_id"]})
-      new = key_delivery(new, job(s, task["job_id"]))
+      new = key_delivery(new, key_delivery_job(s, task["job_id"]))
 
       with {:ok, new} <- save(s, task, new) do
         if running?(s, task), do: cancel(s, task["job_id"])
@@ -836,12 +872,16 @@ defmodule GenAgentServer.Tasks do
 
   # ------------------------------------------------------------- job state
 
-  # A runner cannot tell a task whose agent it may not reach from no task.
   defp fetch(s, id, role) do
+    with {:ok, task} <- visible_task(s, id, role), do: {:ok, settle(s, task)}
+  end
+
+  # A runner cannot tell a task whose agent it may not reach from no task.
+  defp visible_task(s, id, role) do
     with true <- is_binary(id),
          {:ok, %{} = task} <- s.mod.get(s.ref, id),
          :ok <- reachable(s, task, role) do
-      {:ok, settle(s, task)}
+      {:ok, task}
     else
       {:error, :unreachable} -> {:error, {:unknown_task, id}}
       {:error, :server_unavailable} = error -> error
@@ -1006,42 +1046,121 @@ defmodule GenAgentServer.Tasks do
   defp cancel(s, job_id),
     do: call(fn -> GenAgentServer.cancel(job_id, server: s.server) end)
 
-  # Applies the outcome of the task's latest job, once.
-  defp settle(_s, %{"state" => state} = task) when state in @closed, do: task
-  # A start runs within one call, so one seen afterwards was cut short.
-  defp settle(s, %{"state" => "not_started"} = task), do: interrupt_start(s, task)
-  defp settle(_s, %{"job_id" => id, "settled_job" => id} = task), do: task
+  defp settle_notified(s, task_id, %{"id" => id} = job, code) do
+    case s.mod.get(s.ref, task_id) do
+      {:ok, %{"job_id" => ^id} = task} -> settle(s, task, {job, code})
+      {:ok, _} -> :ets.delete(s.pending_outcomes, id)
+      {:error, _} -> defer_outcome(s, task_id, job, code, nil)
+    end
+  end
 
+  # Applies the outcome of the task's latest job, once.
   defp settle(s, task) do
+    case settle_saved(s, task) do
+      {:ok, new} -> new
+      {:error, _} -> task
+    end
+  end
+
+  defp settle_saved(_s, %{"state" => state} = task) when state in @closed, do: {:ok, task}
+  # A start runs within one call, so one seen afterwards was cut short.
+  defp settle_saved(s, %{"state" => "not_started"} = task), do: {:ok, interrupt_start(s, task)}
+  defp settle_saved(_s, %{"job_id" => id, "settled_job" => id} = task), do: {:ok, task}
+
+  defp settle_saved(s, task) do
     case finished(s, task["job_id"]) do
-      nil -> task
+      nil -> {:ok, task}
       outcome -> apply_outcome(s, task, outcome)
     end
   end
 
   # With the outcome a notification carried.
-  defp settle(_s, %{"state" => state} = task, _outcome) when state in @closed, do: task
-  defp settle(_s, %{"job_id" => id, "settled_job" => id} = task, _outcome), do: task
+  defp settle(s, %{"state" => state, "job_id" => id}, _outcome) when state in @closed,
+    do: :ets.delete(s.pending_outcomes, id)
+
+  defp settle(s, %{"job_id" => id, "settled_job" => id}, _outcome),
+    do: :ets.delete(s.pending_outcomes, id)
+
   defp settle(s, task, outcome), do: apply_outcome(s, task, outcome)
 
-  # A notification still queued holds the outcome of a job evicted meanwhile.
   defp finished(s, id) do
+    pending_outcome(s, id) || finished_job(s, id)
+  end
+
+  defp pending_outcome(s, id) do
+    case :ets.lookup(s.pending_outcomes, id) do
+      [{^id, _task_id, job, code}] -> {job, code}
+      [] -> nil
+    end
+  end
+
+  defp key_delivery_job(s, id) do
+    case pending_outcome(s, id) do
+      {job, _code} -> job
+      nil -> job(s, id)
+    end
+  end
+
+  # Jobs sends the notification before eviction. Check the mailbox after
+  # reading Jobs so a sweep between the two checks cannot hide the result.
+  defp finished_job(s, id) do
+    case GenAgentServer.job_record(id, server: s.server) do
+      {%{"status" => status}, _code} = outcome when status in @terminal -> outcome
+      _ -> queued_outcome(id)
+    end
+  end
+
+  defp queued_outcome(id) do
     receive do
-      {:task_job_finished, %{"id" => ^id} = job, code} -> {job, code}
+      {:task_job_finished, _task_id, %{"id" => ^id} = job, code} -> {job, code}
     after
-      0 ->
-        case GenAgentServer.job_record(id, server: s.server) do
-          {%{"status" => status}, _code} = outcome when status in @terminal -> outcome
-          _ -> nil
-        end
+      0 -> nil
     end
   end
 
   defp apply_outcome(s, task, {job, code}) do
     case save(s, task, outcome(task, job, code)) do
-      {:ok, new} -> new
-      {:error, _} -> task
+      {:ok, _} = saved ->
+        :ets.delete(s.pending_outcomes, job["id"])
+        saved
+
+      {:error, _} = error ->
+        defer_outcome(s, task["id"], job, code, task)
+        error
     end
+  end
+
+  # Keep one result per job even if task reads also try to settle it. Only keep
+  # the fields settlement uses, and share one retry timer across pending jobs.
+  defp defer_outcome(s, task_id, %{"id" => id} = job, code, task) do
+    pending = s.pending_outcomes
+
+    cond do
+      :ets.member(pending, id) ->
+        :ets.insert(pending, {id, task_id, compact_outcome(job, task), code})
+
+      :ets.info(pending, :size) < @max_pending_outcomes ->
+        :ets.insert(pending, {id, task_id, compact_outcome(job, task), code})
+        send(self(), :schedule_task_outcomes)
+
+      true ->
+        Logger.warning("gen_agent_server: task settlement retry limit reached for #{id}")
+    end
+  end
+
+  defp compact_outcome(job, nil) do
+    text = job |> get_in(["result", "text"]) |> bounded(@report_scan_bytes)
+    compact_outcome_job(job, text)
+  end
+
+  defp compact_outcome(job, task), do: compact_outcome_job(job, outcome_report(job, task))
+
+  defp compact_outcome_job(job, text) do
+    summary = Map.take(job, ~w(id status started_at))
+
+    if is_binary(text),
+      do: Map.put(summary, "result", %{"text" => :binary.copy(text)}),
+      else: summary
   end
 
   defp outcome(task, job, code), do: task |> key_delivery(job) |> settled_outcome(job, code)
@@ -1059,15 +1178,7 @@ defmodule GenAgentServer.Tasks do
     new =
       if task["report_job"] == job["id"],
         do: new,
-        else: %{
-          new
-          | "last_report" =>
-              job
-              |> get_in(["result", "text"])
-              |> bounded(@report_scan_bytes)
-              |> redact(task)
-              |> bounded(@report_bytes)
-        }
+        else: %{new | "last_report" => outcome_report(job, task)}
 
     if task["state"] == "working", do: %{new | "state" => "ready_for_review"}, else: new
   end
@@ -1079,6 +1190,14 @@ defmodule GenAgentServer.Tasks do
         "last_report" => "job #{status}: #{code || status}",
         "settled_job" => job["id"]
     })
+  end
+
+  defp outcome_report(job, task) do
+    job
+    |> get_in(["result", "text"])
+    |> bounded(@report_scan_bytes)
+    |> redact(task)
+    |> bounded(@report_bytes)
   end
 
   # A worker that repeats its prompt, or writes its key into a report, would

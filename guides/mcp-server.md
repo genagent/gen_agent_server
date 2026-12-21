@@ -648,6 +648,14 @@ new agent receives the text.
 | `task_close` | admin | `done` or `dropped`, with an optional `note`; stops the job and the agent. |
 | `task_changes` | admin | Events after a `cursor`; without one, a snapshot of open tasks and a cursor. |
 
+When the task store temporarily fails to record a job's outcome, the server
+retries the task update in the background, even if the job record has expired.
+It holds up to 1,000 pending outcomes in memory until they are saved or their
+tasks move on. A restart clears these pending retries.
+When a terminal outcome is available but its write still fails, `task_message`
+returns a task-store error before it submits the next prompt or rotates the
+report key.
+
 To answer a `needs_input` question, pass the question with the answer as
 `expected_question`, exactly as `task_get` returned it. The task must still be
 in `needs_input` with that question. If its question is different, it has
