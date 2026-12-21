@@ -23,6 +23,19 @@ defmodule GenAgentServerTest do
 
   defp text(job), do: job["result"]["text"]
 
+  defp waiter_pending?(job), do: Map.has_key?(:sys.get_state(GenAgentServer.Jobs).waiters, job)
+
+  defp await_waiter_count(job, expected, attempts \\ 100) do
+    count = :sys.get_state(GenAgentServer.Jobs).waiters |> Map.get(job, %{}) |> Enum.count()
+
+    if count != expected and attempts > 0 do
+      Process.sleep(5)
+      await_waiter_count(job, expected, attempts - 1)
+    else
+      assert count == expected
+    end
+  end
+
   @tag :tmp_dir
   test "queued turns check the launched working directory and recover in the same session", %{
     path: path,
@@ -993,6 +1006,40 @@ defmodule GenAgentServerTest do
       assert {:ok, %{"status" => st}} = GenAgentServer.await(id, 50)
       assert st in ["queued", "running"]
       assert {:ok, %{"status" => "completed"}} = GenAgentServer.await(id, 5_000)
+    end
+
+    test "an await timeout removes the last waiter for a running job", %{path: path} do
+      boot(path)
+      Process.register(self(), GenAgentServer.FakeBackend.TurnObserver)
+      assert {:ok, _} = GenAgentServer.start_agent("a")
+      assert {:ok, job} = GenAgentServer.submit("a", "block:wait")
+      assert_receive {:backend_turn_started, "wait", _}, 1_000
+
+      assert {:ok, %{"status" => "running"}} = GenAgentServer.await(job, 0)
+      refute waiter_pending?(job)
+    end
+
+    test "an exited caller releases only its own waiter while the job keeps running", %{
+      path: path
+    } do
+      boot(path)
+      Process.register(self(), GenAgentServer.FakeBackend.TurnObserver)
+      assert {:ok, _} = GenAgentServer.start_agent("a")
+      assert {:ok, job} = GenAgentServer.submit("a", "block:wait")
+      assert_receive {:backend_turn_started, "wait", _}, 1_000
+
+      {caller, monitor} = spawn_monitor(fn -> GenAgentServer.await(job, 60_000) end)
+      remaining = Task.async(fn -> GenAgentServer.await(job, 60_000) end)
+      await_waiter_count(job, 2)
+      Process.exit(caller, :kill)
+      assert_receive {:DOWN, ^monitor, :process, ^caller, :killed}, 1_000
+
+      await_waiter_count(job, 1)
+      assert {:ok, %{"status" => "running"}} = GenAgentServer.get_job(job)
+
+      assert {:ok, _} = GenAgentServer.cancel(job)
+      assert {:ok, %{"status" => "interrupted"}} = Task.await(remaining)
+      refute waiter_pending?(job)
     end
 
     test "cancel a queued job and interrupt a running one", %{path: path} do

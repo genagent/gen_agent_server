@@ -91,7 +91,9 @@ defmodule GenAgentServer.Jobs do
       changes: JobChanges.new(),
       # Our monitor ref => {pid, subscription ref} for job change subscribers.
       subscribers: %{},
+      # Job id => %{caller monitor => {from, timer}}, with a reverse lookup for DOWN.
       waiters: %{},
+      waiter_jobs: %{},
       # Submits whose acceptance the writer is deciding: id => %{job, priv,
       # lineage}. The writer or the deadline answers the caller; we hear which
       # and only then queue the job (or release its delegation slot).
@@ -390,7 +392,7 @@ defmodule GenAgentServer.Jobs do
   def handle_call({:unsubscribe_changes, pid, ref}, _from, s),
     do: {:reply, :ok, unsubscribe(s, pid, ref)}
 
-  def handle_call({:await, id, timeout}, from, s) do
+  def handle_call({:await, id, timeout}, {pid, _tag} = from, s) do
     case lookup(s, id) do
       nil ->
         {:reply, {:error, {:unknown_job, id}}, s}
@@ -399,10 +401,12 @@ defmodule GenAgentServer.Jobs do
         {:reply, {:ok, job}, s}
 
       _job ->
-        timer = Process.send_after(self(), {:await_timeout, id, from}, timeout)
+        monitor = Process.monitor(pid)
+        timer = Process.send_after(self(), {:await_timeout, id, monitor}, timeout)
+        waiter = {from, timer}
+        waiters = Map.update(s.waiters, id, %{monitor => waiter}, &Map.put(&1, monitor, waiter))
 
-        {:noreply,
-         %{s | waiters: Map.update(s.waiters, id, [{from, timer}], &[{from, timer} | &1])}}
+        {:noreply, %{s | waiters: waiters, waiter_jobs: Map.put(s.waiter_jobs, monitor, id)}}
     end
   end
 
@@ -706,6 +710,11 @@ defmodule GenAgentServer.Jobs do
   def handle_info({:DOWN, mon, :process, _pid, _reason}, s) when is_map_key(s.subscribers, mon),
     do: {:noreply, %{s | subscribers: Map.delete(s.subscribers, mon)}}
 
+  def handle_info({:DOWN, mon, :process, _pid, _reason}, s) when is_map_key(s.waiter_jobs, mon) do
+    {_from, s} = remove_waiter(s, mon)
+    {:noreply, s}
+  end
+
   def handle_info({:DOWN, mon, :process, pid, _reason}, s) when is_map_key(s.target_mons, mon) do
     {n, mons} = Map.pop(s.target_mons, mon)
     s = %{s | target_mons: mons}
@@ -739,10 +748,10 @@ defmodule GenAgentServer.Jobs do
     end
   end
 
-  def handle_info({:await_timeout, id, from}, s) do
-    {mine, rest} = Enum.split_with(Map.get(s.waiters, id, []), fn {f, _} -> f == from end)
-    if mine != [], do: GenServer.reply(from, {:ok, lookup(s, id)})
-    {:noreply, %{s | waiters: Map.put(s.waiters, id, rest)}}
+  def handle_info({:await_timeout, id, monitor}, s) do
+    {from, s} = remove_waiter(s, monitor)
+    if from, do: GenServer.reply(from, {:ok, lookup(s, id)})
+    {:noreply, s}
   end
 
   def handle_info(:sweep, s) do
@@ -967,20 +976,42 @@ defmodule GenAgentServer.Jobs do
         s = record_change(s, id, job["status"])
         # Before the waiters, so a caller that saw the job end finds its task moved.
         notify_tasks(s, job, priv)
-        {waiters, rest} = Map.pop(s.waiters, id, [])
-
-        Enum.each(waiters, fn {from, timer} ->
-          Process.cancel_timer(timer)
-          GenServer.reply(from, {:ok, job})
-        end)
+        s = reply_waiters(s, id, job)
 
         {cancellers, cancelling} = Map.pop(s.cancelling, id, [])
         Enum.each(cancellers, &GenServer.reply(&1, {:ok, job}))
-        %{s | waiters: rest, cancelling: cancelling}
+        %{s | cancelling: cancelling}
 
       # Evicted before its write came back: nothing left to announce.
       [] ->
         s
+    end
+  end
+
+  defp reply_waiters(s, id, job) do
+    Enum.reduce(Map.get(s.waiters, id, %{}), s, fn {monitor, _waiter}, s ->
+      {from, s} = remove_waiter(s, monitor)
+      GenServer.reply(from, {:ok, job})
+      s
+    end)
+  end
+
+  defp remove_waiter(s, monitor) do
+    case Map.pop(s.waiter_jobs, monitor) do
+      {nil, _} ->
+        {nil, s}
+
+      {id, waiter_jobs} ->
+        {{from, timer}, remaining} = Map.pop(Map.fetch!(s.waiters, id), monitor)
+        Process.cancel_timer(timer)
+        Process.demonitor(monitor, [:flush])
+
+        waiters =
+          if map_size(remaining) == 0,
+            do: Map.delete(s.waiters, id),
+            else: Map.put(s.waiters, id, remaining)
+
+        {from, %{s | waiters: waiters, waiter_jobs: waiter_jobs}}
     end
   end
 

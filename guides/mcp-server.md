@@ -346,6 +346,8 @@ snapshots. A null age means no stream event has arrived. A quiet interval
 alone cannot tell you whether the provider is stuck. `elapsed_ms` starts at
 submission. `queue_ms` stops increasing at dispatch. Use the job ID with
 `job_get` for details or `job_wait` to wait for a particular result.
+If `job_wait` reaches its timeout, it returns the latest job snapshot.
+Ending the wait leaves the job running or queued. Use `job_cancel` to stop it.
 
 Admins also see global limits, backend load and limits, the backend for
 each sampled job and why a job is queued. An agent can be busy even when
