@@ -201,6 +201,15 @@ defmodule GenAgentServer.Tasks do
       {:ok, %{"pending_retry_job" => ^retry}} ->
         GenAgentServer.Jobs.finish_retry_stop(jobs, retry, token, false)
 
+      {:ok, %{"state" => state} = task} when state in @closed ->
+        case stop_agent(s, task) do
+          {:error, :server_unavailable} ->
+            Process.send_after(self(), message, @retry_outcome_delay_ms)
+
+          _ ->
+            GenAgentServer.Jobs.finish_retry_stop(jobs, retry, token, true)
+        end
+
       {:ok, _} ->
         GenAgentServer.Jobs.finish_retry_stop(jobs, retry, token, true)
 
@@ -1443,7 +1452,38 @@ defmodule GenAgentServer.Tasks do
       {:task_retry_finished, %{"id" => ^id} = job, code} ->
         link_observed_retry(s, task, job, code)
     after
-      0 -> if task["job_id"] == id, do: abandon(s, task), else: forget_retry(s, task)
+      0 -> if task["job_id"] == id, do: abandon(s, task), else: retire_unsubmitted_retry(s, task)
+    end
+  end
+
+  defp retire_unsubmitted_retry(s, %{"job_id" => id, "settled_job" => id} = task),
+    do: forget_retry(s, task)
+
+  # Keep the retry marker until the same write records the previous job.
+  # Startup and delayed recovery can then retry the whole transition.
+  defp retire_unsubmitted_retry(s, task) do
+    case finished(s, task["job_id"]) do
+      {%{"status" => "lost"} = job, _} ->
+        save(s, task, Map.delete(abandoned_task(task, job), "pending_retry_job"))
+
+      {job, code} ->
+        new = task |> outcome(job, code) |> Map.delete("pending_retry_job")
+
+        case save(s, task, new) do
+          {:ok, _} = saved ->
+            saved
+
+          {:error, _} = error ->
+            send(self(), {:task_job_finished, job, code})
+            error
+        end
+
+      nil ->
+        if is_nil(job(s, task["job_id"])) do
+          save(s, task, Map.delete(abandoned_task(task, nil), "pending_retry_job"))
+        else
+          forget_retry(s, task)
+        end
     end
   end
 
@@ -1555,16 +1595,15 @@ defmodule GenAgentServer.Tasks do
   # its state and question, whether or not the job store remembers the job.
   defp abandon(s, task), do: abandon(s, task, job(s, task["job_id"]))
 
-  defp abandon(s, task, job) do
+  defp abandon(s, task, job), do: save(s, task, abandoned_task(task, job))
+
+  defp abandoned_task(task, job) do
     id = task["job_id"]
     new = task |> Map.put("settled_job", id) |> clear_retry(id) |> key_delivery(job)
 
-    new =
-      if task["state"] == "working",
-        do: %{new | "state" => "stopped", "last_report" => "server restarted"},
-        else: new
-
-    save(s, task, new)
+    if task["state"] == "working",
+      do: %{new | "state" => "stopped", "last_report" => "server restarted"},
+      else: new
   end
 
   # ---------------------------------------------------------------- saving

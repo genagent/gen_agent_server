@@ -805,24 +805,40 @@ defmodule GenAgentServer.TasksCrashTest do
         :ok = :sys.resume(writer)
       end
 
-    try do
-      assert {:ok, _} = Server.cancel(busy)
-      assert {:ok, _} = Server.JobStore.Writer.load(Server.JobStore.Writer)
-      Server.capacity()
-      assert {:ok, %{"status" => "queued", "started_at" => nil}} = Server.get_job(retry)
-    after
-      send(tasks, :fail_stop)
-    end
+    later =
+      try do
+        assert {:ok, _} = Server.cancel(busy)
+        assert {:ok, later} = Server.submit(task["agent"], "after retry")
+        assert {:ok, _} = Server.JobStore.Writer.load(Server.JobStore.Writer)
+        Server.capacity()
+        assert {:ok, %{"status" => "queued", "started_at" => nil}} = Server.get_job(retry)
+        assert {:ok, %{"status" => "queued", "started_at" => nil}} = Server.get_job(later)
+        later
+      after
+        send(tasks, :fail_stop)
+      end
 
     assert {:error, {:task_store_failed, :disk}} = Task.await(caller)
     assert {:ok, %{"status" => "completed"}} = Server.await(retry, 5_000)
+
+    assert {:ok, %{"status" => "completed", "result" => %{"text" => text}}} =
+             Server.await(later, 5_000)
+
+    assert text =~ "first=retry"
     assert {:ok, %{"job_id" => ^retry, "state" => "ready_for_review"}} = Server.task_get(id)
   end
 
-  for {phase, outcome} <- [before_write: "completed", after_write: "cancelled"] do
-    test "a Tasks crash #{phase} resolves the retry hold from the saved stop", %{tmp_dir: dir} do
+  for {phase, operation, outcome} <- [
+        {:before_write, :stop, "completed"},
+        {:after_write, :stop, "cancelled"},
+        {:after_write, :close, "cancelled"}
+      ] do
+    test "a Tasks crash #{phase} resolves the retry hold from the saved #{operation}", %{
+      tmp_dir: dir
+    } do
       crash_at_stop = fn
         %{"last_report" => "stop before admission"}, _ -> raise "crash at stop"
+        %{"state" => "done"}, _ -> raise "crash at close"
         _, _ -> :ok
       end
 
@@ -838,7 +854,12 @@ defmodule GenAgentServer.TasksCrashTest do
       retry =
         try do
           retry = restart_during_retry_admission(task["id"])
-          catch_exit(Server.task_stop(task["id"], reason: "stop before admission"))
+
+          case unquote(operation) do
+            :stop -> catch_exit(Server.task_stop(task["id"], reason: "stop before admission"))
+            :close -> catch_exit(Server.task_close(task["id"], "done"))
+          end
+
           restarted()
           retry
         after
@@ -847,6 +868,11 @@ defmodule GenAgentServer.TasksCrashTest do
 
       assert {:ok, _} = Server.cancel(busy)
       assert {:ok, %{"status" => unquote(outcome)}} = Server.await(retry, 5_000)
+
+      if unquote(operation) == :close do
+        agent = task["agent"]
+        assert {:error, {:unknown_agent, ^agent}} = Server.get_agent(agent)
+      end
     end
   end
 
@@ -938,9 +964,13 @@ defmodule GenAgentServer.TasksCrashTest do
           send(test, :rejected_settlement)
           true
 
-        {"working", 2} ->
+        {state, 2} when state in ["working", "stopped"] ->
           :atomics.put(phase, 1, 3)
           send(test, :rejected_abandonment)
+          true
+
+        {"stopped", 3} ->
+          :atomics.put(phase, 1, 4)
           true
 
         _ ->
@@ -968,7 +998,7 @@ defmodule GenAgentServer.TasksCrashTest do
     assert {:ok, _} = Supervisor.restart_child(Server, Server.Tasks)
     assert_receive :rejected_abandonment, 1_000
 
-    wait_for(fn -> match?({:ok, [%{"state" => "stopped"}]}, Server.task_list()) end, 400)
+    wait_for(fn -> match?({:ok, [%{"state" => "stopped"}]}, Server.task_list()) end, 600)
     assert {:ok, %{"snapshot" => %{"tasks" => [%{"state" => "stopped"}]}}} = Server.task_changes()
   end
 
@@ -1073,8 +1103,6 @@ defmodule GenAgentServer.TasksCrashTest do
     end
 
     assert_receive :initial_retry_read_failed, 1_000
-    assert %{outcome: prepare} = :sys.get_state(tasks).retry_outcomes[retry]
-    assert is_function(prepare, 1)
 
     assert {:ok, %{"job_id" => ^retry, "state" => "ready_for_review", "last_report" => report}} =
              Server.task_get(task["id"])
