@@ -1091,8 +1091,8 @@ defmodule GenAgentServer.JobStoreTest do
     submitter = Task.async(fn -> Server.submit(@agent, "slow:200") end)
     assert_receive {:saving, writer}, 2000
     [id] = Map.keys(:sys.get_state(Server.Jobs).accepting)
-    assert {:error, {:unknown_job, ^id}} = Server.cancel(id, actor: :runner)
     jobs = Process.whereis(Server.Jobs)
+    assert_runner_cancel_stops_at_missing_row(jobs, id)
     :sys.suspend(jobs)
 
     canceller =
@@ -1111,11 +1111,13 @@ defmodule GenAgentServer.JobStoreTest do
     assert {:ok, %{"status" => "cancelled", "started_at" => nil}} = Task.await(canceller)
     assert {:ok, %{"status" => "cancelled", "started_at" => nil}} = Server.await(id, 2000)
     assert {:ok, %{"status" => "cancelled", "started_at" => nil}} = Server.get_job(id)
-    assert_receive {:job_change, ^subscription, %{"id" => ^id, "status" => "queued"}}
-    assert_receive {:job_change, ^subscription, %{"id" => ^id, "status" => "cancelled"}}
-    refute_received {:job_change, ^subscription, %{"id" => ^id, "status" => "running"}}
-    refute_received {:started, ^id}
+    assert_receive {:job_change, ^subscription, %{"id" => ^id, "status" => first}}
+    assert first == "queued"
+    assert_receive {:job_change, ^subscription, %{"id" => ^id, "status" => next}}
+    assert next == "cancelled"
     drain()
+    refute_received {:job_change, ^subscription, %{"id" => ^id}}
+    refute_received {:started, ^id}
 
     assert Enum.map(File.stream!(path), &JSON.decode!(&1)["put"]["job"]["status"]) ==
              ~w(queued cancelled)
@@ -1123,6 +1125,24 @@ defmodule GenAgentServer.JobStoreTest do
     assert Process.whereis(Server.Jobs) == jobs
     assert :sys.get_state(jobs).accepting == %{}
     assert :ets.info(GenAgentServer.JobStore.Writer.claims(writer_name()), :size) == 0
+  end
+
+  defp assert_runner_cancel_stops_at_missing_row(jobs, id) do
+    handler = {Server.Jobs, :handle_call, 3}
+    pattern = [{[{:cancel, id}, :_, :_], [], []}]
+
+    assert 1 = :erlang.trace_pattern(handler, pattern, [:local])
+
+    try do
+      assert 1 = :erlang.trace(jobs, true, [:call])
+      assert {:error, {:unknown_job, ^id}} = Server.cancel(id, actor: :runner)
+      trace = :erlang.trace_delivered(jobs)
+      assert_receive {:trace_delivered, ^jobs, ^trace}, 1_000
+      refute_received {:trace, ^jobs, :call, {Server.Jobs, :handle_call, [{:cancel, ^id}, _, _]}}
+    after
+      :erlang.trace(jobs, false, [:call])
+      :erlang.trace_pattern(handler, false, [:local])
+    end
   end
 
   test "a cancel waiting on an outcome write answers by its deadline with the job as it stands",
