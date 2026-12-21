@@ -767,6 +767,36 @@ defmodule GenAgentServer.TasksCrashTest do
     end
   end
 
+  test "recovery interrupts a closed task's running job while Manager is unavailable", %{
+    tmp_dir: dir
+  } do
+    crash_after_close = fn
+      %{"state" => "done"}, _events -> exit(:kill)
+      _, _events -> :ok
+    end
+
+    boot(dir, {:after_write, crash_after_close})
+    task = start!("slow:30000")
+    job = task["job_id"]
+    wait_for(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(job)) end)
+
+    manager = Process.whereis(Server.Manager)
+    :ok = :sys.suspend(manager)
+
+    try do
+      catch_exit(Server.task_close(task["id"], "done"))
+      assert {:ok, result} = Server.await(job, 1_000)
+      assert result["status"] == "interrupted"
+    after
+      :ok = :sys.resume(manager)
+    end
+
+    restarted()
+    assert {:ok, %{"state" => "done"}} = Server.task_get(task["id"])
+    agent = task["agent"]
+    assert {:error, {:unknown_agent, ^agent}} = Server.get_agent(agent)
+  end
+
   for admission <- [:accepted, :refused, :refused_before_close] do
     test "a close holds the agent when retry admission is #{admission}", %{
       tmp_dir: dir

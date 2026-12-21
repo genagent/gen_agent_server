@@ -223,6 +223,8 @@ defmodule GenAgentServer.Tasks do
   def handle_info({:recover_task_close, id, token} = message, s) do
     case s.mod.get(s.ref, id) do
       {:ok, %{"state" => state} = task} when state in @closed ->
+        job = task["job_id"]
+        if match?({:ok, %{"status" => "running"}, _}, published_job(s, job)), do: cancel(s, job)
         retire_closed_task(s, task, token)
 
       {:ok, _} ->
