@@ -38,8 +38,19 @@ defmodule GenAgentServer.Manager do
   defp incarnation_table_name(name), do: Module.concat(name, Incarnations)
 
   @impl true
-  def init(opts) do
-    store_writer = Keyword.get_lazy(opts, :store_writer, fn -> standalone_store_writer(opts) end)
+  def init(opts), do: {:ok, nil, {:continue, {:load, opts}}}
+
+  @impl true
+  def code_change(_old, %{store: _} = s, _extra) do
+    # A live Manager keeps its existing store handle until it restarts.
+    {:ok, Map.merge(s, %{store_writer: nil, session_writes: %{}})}
+  end
+
+  def code_change(_old, s, _extra), do: {:ok, s}
+
+  @impl true
+  def handle_continue({:load, opts}, nil) do
+    store_writer = store_writer(opts)
     {:ok, saved} = Writer.load(store_writer)
 
     seeds = Keyword.get(opts, :agents, %{})
@@ -143,21 +154,9 @@ defmodule GenAgentServer.Manager do
     # sessions instead of finding the names taken.
     stop_previous_agents(state)
 
-    {:ok, state, {:continue, {:boot, definitions}}}
+    {:noreply, state, {:continue, {:boot, definitions}}}
   end
 
-  defp standalone_store_writer(opts) do
-    case opts[:store] do
-      {mod, _} = store when mod != GenAgentServer.Store.Memory ->
-        {:ok, writer} = Writer.start_link(store: store)
-        writer
-
-      _ ->
-        nil
-    end
-  end
-
-  @impl true
   def handle_continue({:boot, definitions}, s) do
     s = migrate_personas(s)
     s = Enum.reduce(definitions, s, fn {name, attrs}, acc -> boot_agent(acc, name, attrs) end)
@@ -165,6 +164,24 @@ defmodule GenAgentServer.Manager do
     active_incarnations = Map.drop(s.incarnations, Map.keys(s.pending_task_agents))
     :ets.insert(s.incarnation_table, Map.to_list(active_incarnations))
     {:noreply, s}
+  end
+
+  # A live upgrade updates the child spec before an earlier supervisor has a
+  # writer child. A later Manager restart can start one under its own link.
+  defp store_writer(opts) do
+    case {opts[:store_writer], opts[:store]} do
+      {name, {mod, _} = store} when mod != GenAgentServer.Store.Memory ->
+        if name && Process.whereis(name) do
+          name
+        else
+          writer_opts = if name, do: [name: name, store: store], else: [store: store]
+          {:ok, writer} = Writer.start_link(writer_opts)
+          writer
+        end
+
+      _ ->
+        nil
+    end
   end
 
   defp boot_agent(s, name, attrs) do
@@ -369,6 +386,7 @@ defmodule GenAgentServer.Manager do
     before = session_of(s, n)
     s = drain_sessions(s, n)
     {s, session_saved?} = persist_session_change(s, n, before)
+    session_saved? = session_saved? or is_map_key(s.session_writes, n)
 
     with {:ok, spec} <- fetch_spec(s, n),
          :ok <- object(changes["options"] || %{}),
@@ -726,6 +744,11 @@ defmodule GenAgentServer.Manager do
   def handle_info({:session_missing, n, backend, launch, sid}, s),
     do: {:noreply, apply_session_missing(s, n, backend, launch, sid, true)}
 
+  def handle_info(:persist_agent_retirements, %{store: _} = s) do
+    s = %{s | retirement_save_pending: false}
+    if save(s) == :ok, do: {:noreply, s}, else: {:noreply, queue_retirement_save(s)}
+  end
+
   def handle_info(:persist_agent_retirements, s) do
     Writer.save(s.store_writer, snapshot(s), {self(), :retirement_retry})
     {:noreply, s}
@@ -745,18 +768,8 @@ defmodule GenAgentServer.Manager do
     {:noreply, s}
   end
 
-  def handle_info({:agent_store_saved, {from, reply, kind}, result}, s) do
-    if from, do: GenServer.reply(from, persistence_reply(result, reply))
-
-    s =
-      if kind == :retirement and result != :ok do
-        queue_retirement_save(s)
-      else
-        s
-      end
-
-    {:noreply, s}
-  end
+  def handle_info({:agent_store_saved, :retirement_failed, _result}, s),
+    do: {:noreply, queue_retirement_save(s)}
 
   def handle_info({:DOWN, mon, :process, _pid, reason}, s) do
     {n, monitors} = Map.pop(s.monitors, mon)
@@ -1691,18 +1704,24 @@ defmodule GenAgentServer.Manager do
 
   defp reply_after_save(s, from, reply, kind \\ :regular)
 
+  defp reply_after_save(%{store: _} = s, from, reply, kind) do
+    result = save(s)
+    s = if kind == :retirement and result != :ok, do: queue_retirement_save(s), else: s
+    reply_now(s, from, Writer.persistence_reply(result, reply))
+  end
+
   defp reply_after_save(%{store_writer: nil} = s, from, reply, _kind),
     do: reply_now(s, from, reply)
 
   defp reply_after_save(s, from, reply, kind) do
-    Writer.save(s.store_writer, snapshot(s), {self(), {from, reply, kind}})
+    Writer.save(s.store_writer, snapshot(s), {self(), {:reply, from, reply, kind}})
     {:noreply, s}
   end
 
   # A failed update can still have queued a confirmed session change.
   defp reply_after_writes(%{store_writer: writer} = s, from, reply, true)
        when not is_nil(writer) do
-    Writer.reply_after_saves(writer, {self(), {from, reply, :regular}})
+    Writer.reply_after_saves(writer, {self(), {:reply, from, reply, :regular}})
     {:noreply, s}
   end
 
@@ -1715,21 +1734,14 @@ defmodule GenAgentServer.Manager do
     %{s | retirement_save_pending: true}
   end
 
-  defp persistence_reply(:ok, reply), do: reply
-
-  defp persistence_reply({:error, reason}, reply) do
-    result =
-      case reply do
-        :ok -> :ok
-        {:ok, value} -> value
-      end
-
-    warning = "change applied but not persisted: #{GenAgentServer.PublicError.describe(reason)}"
-    {:ok, result, [persisted: false, warning: warning]}
-  end
-
+  defp save(%{store: store} = s), do: Writer.persist(store, snapshot(s))
   defp save(%{store_writer: nil}), do: :ok
   defp save(s), do: Writer.save(s.store_writer, snapshot(s))
+
+  defp save_session(%{store: _} = s, n) do
+    if is_map_key(s.agents, n), do: save(s)
+    s
+  end
 
   defp save_session(s, n) do
     if s.store_writer && is_map_key(s.agents, n) do

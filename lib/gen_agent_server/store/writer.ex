@@ -57,9 +57,30 @@ defmodule GenAgentServer.Store.Writer do
   def handle_info({:EXIT, _pid, :normal}, store), do: {:noreply, store}
   def handle_info({:EXIT, _pid, reason}, store), do: {:stop, reason, store}
 
+  defp send_result({pid, {:reply, from, reply, kind}}, result) do
+    if from, do: GenServer.reply(from, persistence_reply(result, reply))
+
+    if kind == :retirement and result != :ok do
+      send(pid, {:agent_store_saved, :retirement_failed, result})
+    end
+  end
+
   defp send_result({pid, tag}, result), do: send(pid, {:agent_store_saved, tag, result})
 
-  defp persist({mod, ref}, snapshot) do
+  def persistence_reply(:ok, reply), do: reply
+
+  def persistence_reply({:error, reason}, reply) do
+    result =
+      case reply do
+        :ok -> :ok
+        {:ok, value} -> value
+      end
+
+    warning = "change applied but not persisted: #{GenAgentServer.PublicError.describe(reason)}"
+    {:ok, result, [persisted: false, warning: warning]}
+  end
+
+  def persist({mod, ref}, snapshot) do
     case mod.save(ref, snapshot) do
       :ok ->
         :ok
