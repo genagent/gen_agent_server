@@ -991,6 +991,92 @@ defmodule GenAgentServer.TasksCrashTest do
     end
   end
 
+  test "a resumed task never dispatches its older held job after another settlement", %{
+    tmp_dir: dir
+  } do
+    test = self()
+    phase = :atomics.new(1, [])
+
+    crash_after_stop = fn
+      %{"last_report" => "original stop"}, _events ->
+        if :atomics.compare_exchange(phase, 1, 0, 1) == :ok, do: exit(:kill), else: :ok
+
+      _, _events ->
+        :ok
+    end
+
+    boot(dir, {:after_write, crash_after_stop},
+      max_concurrent: 1,
+      before_read: fn _id ->
+        if :atomics.compare_exchange(phase, 1, 1, 2) == :ok do
+          send(test, :failed_hold_recovery_read)
+          {:error, :disk}
+        else
+          :ok
+        end
+      end
+    )
+
+    assert {:ok, _} = Server.start_agent("other", persona: "worker")
+    assert {:ok, busy} = Server.submit("other", "slow:30000")
+    task = start!("first")
+    id = task["id"]
+    original = task["job_id"]
+    catch_exit(Server.task_stop(id, reason: "original stop"))
+    restarted()
+    assert_receive :failed_hold_recovery_read, 1_000
+
+    assert {:ok, %{"route" => "prompt", "job_id" => later}} = Server.task_message(id, "again")
+    assert {:ok, _} = Server.cancel(later)
+    assert {:ok, %{"job_id" => ^later, "state" => "stopped"}} = Server.task_get(id)
+    assert {:ok, %{"status" => "queued"}} = Server.get_job(original)
+
+    assert {:ok, _} = Server.cancel(busy)
+    assert {:ok, completed} = Server.await(original, 5_000)
+    assert completed["status"] == "cancelled"
+    assert is_nil(completed["started_at"])
+  end
+
+  test "a close holds later jobs until the agent retires even if its current job is cancelled",
+       %{tmp_dir: dir} do
+    boot(dir, nil, max_concurrent: 2)
+    assert {:ok, _} = Server.start_agent("first-slot", persona: "worker")
+    assert {:ok, _} = Server.start_agent("second-slot", persona: "worker")
+    assert {:ok, first} = Server.submit("first-slot", "slow:30000")
+    assert {:ok, second} = Server.submit("second-slot", "slow:30000")
+    task = start!("queued")
+    agent = task["agent"]
+    assert {:ok, later} = Server.submit(agent, "later")
+    assert {:ok, %{"status" => "queued"}} = Server.get_job(task["job_id"])
+    manager = Process.whereis(Server.Manager)
+    :ok = :sys.suspend(manager)
+
+    close = Task.async(fn -> Server.task_close(task["id"], "done") end)
+
+    try do
+      wait_for(fn ->
+        {:messages, messages} = Process.info(manager, :messages)
+        Enum.any?(messages, &match?({:"$gen_call", _, {:agent_stop, ^agent, _}}, &1))
+      end)
+
+      assert {:ok, _} = Server.cancel(first)
+      Server.capacity()
+      assert {:ok, %{"status" => "queued"}} = Server.get_job(later)
+
+      assert {:ok, _} = Server.cancel(task["job_id"])
+      assert {:ok, _} = Server.cancel(second)
+      Server.capacity()
+      assert {:ok, %{"status" => "queued", "started_at" => nil}} = Server.get_job(later)
+    after
+      :ok = :sys.resume(manager)
+    end
+
+    assert {:ok, %{"state" => "done"}} = Task.await(close)
+    assert {:ok, result} = Server.await(later, 5_000)
+    assert result["status"] == "failed"
+    assert is_nil(result["started_at"])
+  end
+
   test "a failed close leaves an ordinary job in front of later jobs for its agent", %{
     tmp_dir: dir
   } do

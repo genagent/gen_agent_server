@@ -544,9 +544,8 @@ defmodule GenAgentServer.Jobs do
         {:reply, {:ok, job}, s}
 
       [{_, job, %{ref: nil}}] ->
-        # Not dispatched yet: drop it from our queue.
         {admission, accepting} = Map.pop(s.accepting, id)
-        s = %{s | accepting: accepting, pending: List.delete(s.pending, id)}
+        s = remove_cancelled_pending(%{s | accepting: accepting}, id, admission)
         # The writer's row can be readable before the queue notification.
         s = if admission, do: record_submission(s, id, job), else: s
 
@@ -877,6 +876,16 @@ defmodule GenAgentServer.Jobs do
   def handle_info(_msg, s), do: {:noreply, s}
 
   # ----------------------------------------------------------------- helpers
+  defp remove_cancelled_pending(s, id, %{task_stop: _} = admission) do
+    # The writer accepted it, but Jobs has not handled the queue notification yet.
+    %{s | task_stop_holds: Map.put(s.task_stop_holds, id, admission), pending: s.pending ++ [id]}
+  end
+
+  defp remove_cancelled_pending(s, id, _admission) when is_map_key(s.task_stop_holds, id), do: s
+
+  defp remove_cancelled_pending(s, id, _admission),
+    do: %{s | pending: List.delete(s.pending, id)}
+
   defp hold_task_stop(s, id, task_id, {_, _, kind} = hold) do
     case {s.task_stop_holds[id], s.accepting[id], row(s, id)} do
       {%{}, _, _} ->
@@ -889,10 +898,10 @@ defmodule GenAgentServer.Jobs do
       when kind == :current_job or priv.task_retry? == true ->
         {:reply, :ok, put_in(s.accepting[id], Map.put(entry, :task_stop, hold))}
 
-      {nil, nil, [{_, %{"status" => "queued"}, %{task_id: ^task_id} = priv}]}
+      {nil, nil, [{_, %{"status" => "queued"} = job, %{task_id: ^task_id} = priv}]}
       when kind == :current_job ->
         # The job is already in pending. Leave it in place until the task write ends.
-        {:reply, :ok, put_in(s.task_stop_holds[id], %{priv: priv, task_stop: hold})}
+        {:reply, :ok, put_in(s.task_stop_holds[id], %{job: job, priv: priv, task_stop: hold})}
 
       _ ->
         {:reply, :not_pending, s}
@@ -1451,14 +1460,14 @@ defmodule GenAgentServer.Jobs do
     # of the same agent keep their place behind it.
     {s, keep, _held} =
       Enum.reduce(s.pending, {s, [], MapSet.new()}, fn id, {s, keep, held} ->
-        case :ets.lookup(s.table, id) do
-          [{_, %{"status" => "queued", "agent" => agent}, priv}] ->
+        case {s.task_stop_holds[id], :ets.lookup(s.table, id)} do
+          {%{job: %{"agent" => agent}, priv: %{incarnation: incarnation}}, _} ->
+            {s, [id | keep], hold_job_agent(held, agent, s.targets[agent], incarnation)}
+
+          {nil, [{_, %{"status" => "queued", "agent" => agent}, priv}]} ->
             t = s.targets[agent]
 
             cond do
-              is_map_key(s.task_stop_holds, id) ->
-                {s, [id | keep], hold_job_agent(held, agent, t, priv.incarnation)}
-
               is_nil(t) or t.incarnation != priv.incarnation ->
                 {complete(s, id, "failed", nil, {:agent_gone, agent}), keep, held}
 
