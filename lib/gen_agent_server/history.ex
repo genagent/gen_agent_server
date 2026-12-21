@@ -87,7 +87,7 @@ defmodule GenAgentServer.History do
          {:ok, files} <- native_files(provider, root) do
       {:ok,
        for {id, path, rollout, archived?} <- files,
-           {:ok, path, %File.Stat{mtime: mtime}} <- [regular_file(root, path)] do
+           {:ok, path, stat} <- [regular_file(root, path)] do
          %{
            id: id,
            path: path,
@@ -95,7 +95,9 @@ defmodule GenAgentServer.History do
            archived?: archived?,
            provider: provider,
            projects: projects,
-           mtime: mtime
+           root: root,
+           identity: identity(stat),
+           mtime: stat.mtime
          }
        end}
     else
@@ -110,7 +112,10 @@ defmodule GenAgentServer.History do
   end
 
   defp native_files("codex", root) do
-    with {:ok, sessions} <- Codex.list_sessions(Codex.at(root), archived: :all) do
+    # The released reader builds a wildcard from its root.
+    literal_root = Regex.replace(~r/[\\*?\[\]{}]/, root, &("\\" <> &1))
+
+    with {:ok, sessions} <- Codex.list_sessions(Codex.at(literal_root), archived: :all) do
       {:ok,
        for(
          %{compressed?: false} = session <- sessions,
@@ -131,11 +136,11 @@ defmodule GenAgentServer.History do
     do: {-entry.mtime, entry.provider, entry.id, entry.rollout || "", entry.archived?, entry.path}
 
   defp row(entry) do
-    with {:ok, bytes} when is_binary(bytes) <-
-           File.open(entry.path, [:read, :binary], &IO.binread(&1, @sample_bytes)),
-         project when is_binary(project) <- project_from_sample(entry.provider, bytes),
+    with {:ok, {:ok, bytes, stat}} <-
+           File.open(entry.path, [:read, :raw, :binary], &read_sample(&1, entry)),
+         project when is_binary(project) <- project_from_sample(entry.provider, bytes, stat.size),
          true <- MapSet.member?(entry.projects, project),
-         {:ok, modified} <- DateTime.from_unix(entry.mtime) do
+         {:ok, modified} <- DateTime.from_unix(stat.mtime) do
       [
         %{
           "provider" => entry.provider,
@@ -151,13 +156,24 @@ defmodule GenAgentServer.History do
     end
   end
 
-  # The sample can end mid-record. Use only complete lines and let the
-  # provider readers interpret their own data formats.
-  defp project_from_sample(provider, bytes) do
-    bytes
-    |> :binary.split("\n", [:global])
-    |> Enum.drop(-1)
-    |> Enum.find_value(&record_project(provider, &1))
+  defp read_sample(io, entry) do
+    with {:ok, info} <- :file.read_file_info(io, time: :posix),
+         %File.Stat{type: :regular} = stat <- File.Stat.from_record(info),
+         true <- identity(stat) == entry.identity,
+         {:ok, _, current} <- regular_file(entry.root, entry.path),
+         true <- identity(current) == entry.identity,
+         {:ok, bytes} <- :file.read(io, @sample_bytes) do
+      {:ok, bytes, stat}
+    end
+  end
+
+  defp identity(stat), do: {stat.major_device, stat.minor_device, stat.inode}
+
+  # A sample cut short must discard the trailing record fragment.
+  defp project_from_sample(provider, bytes, size) do
+    lines = :binary.split(bytes, "\n", [:global])
+    lines = if byte_size(bytes) < size, do: Enum.drop(lines, -1), else: lines
+    Enum.find_value(lines, &record_project(provider, &1))
   end
 
   defp record_project("claude", line) do
@@ -165,6 +181,8 @@ defmodule GenAgentServer.History do
       {:ok, entry} -> absolute(Claude.Entry.cwd(entry))
       :error -> nil
     end
+  rescue
+    Protocol.UndefinedError -> nil
   end
 
   defp record_project("codex", line) do

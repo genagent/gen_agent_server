@@ -337,7 +337,10 @@ history_sources = %{
 {:ok, sessions} = GenAgentServer.history_list(project: "/work/app", limit: 10)
 ```
 
-Configure either provider independently. The catalog matches a working
+Configure either provider independently. Library hosts that install the
+catalog without the live backends can add `{:claude_wrapper, "~> 0.24.0"}`
+for Claude or `{:codex_wrapper, "~> 0.13.0"}` for Codex to their dependencies.
+The catalog matches a working
 directory reported in the first 64 KiB of each transcript against the
 project's configured path. Results contain the provider, project, session ID, archived
 flag, modification time, and rollout ID when available. Codex rollouts

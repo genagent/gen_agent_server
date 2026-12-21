@@ -12,7 +12,7 @@ defmodule GenAgentServer.HistoryTest do
   defp write_session(root, relative, records, minute) do
     path = Path.join(root, relative)
     File.mkdir_p!(Path.dirname(path))
-    File.write!(path, Enum.map(records, &[JSON.encode!(&1), "\n"]))
+    File.write!(path, Enum.map_join(records, "\n", &JSON.encode!/1))
     File.touch!(path, {{2026, 12, 21}, {1, minute, 0}})
   end
 
@@ -32,9 +32,15 @@ defmodule GenAgentServer.HistoryTest do
     allowed = Path.join(dir, "my-project")
     excluded = Path.join(dir, "my_project")
     claude = Path.join(dir, "projects")
-    codex = Path.join(dir, "codex-home")
+    codex = Path.join(dir, "codex[work]")
 
-    write_session(claude, "same-slug/claude-allowed.jsonl", [claude_record(allowed)], 10)
+    write_session(
+      claude,
+      "same-slug/claude-allowed.jsonl",
+      [%{"type" => %{}}, claude_record(allowed)],
+      10
+    )
+
     write_session(claude, "same-slug/claude-excluded.jsonl", [claude_record(excluded)], 40)
     write_session(claude, "same-slug/no-cwd.jsonl", [%{"type" => "assistant"}], 55)
 
