@@ -847,7 +847,17 @@ defmodule GenAgentServer.TasksCrashTest do
         end)
 
         [{worker, _}] = :sys.get_state(Server.Jobs).cancelling[job]
-        Process.exit(worker, :kill)
+        tasks = Process.whereis(Server.Tasks)
+        :ok = :sys.suspend(tasks)
+
+        try do
+          monitor = Process.monitor(worker)
+          Process.exit(worker, :kill)
+          assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}, 1_000
+          assert Task.yield(close, 100) == nil
+        after
+          :ok = :sys.resume(tasks)
+        end
       after
         :ok = :sys.resume(writer)
       end
@@ -967,7 +977,7 @@ defmodule GenAgentServer.TasksCrashTest do
 
         wait_for(fn ->
           {:messages, messages} = Process.info(recovered, :messages)
-          Enum.any?(messages, &match?({:"$gen_call", _, {:close, ^fresh_id, "done", nil}}, &1))
+          Enum.any?(messages, &match?({:"$gen_call", _, {:close, ^fresh_id, "done", nil, _}}, &1))
         end)
 
         send(recovered, :continue_recovery)
