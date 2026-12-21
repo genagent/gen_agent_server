@@ -38,7 +38,18 @@ defmodule GenAgentServer.Manager do
   defp incarnation_table_name(name), do: Module.concat(name, Incarnations)
 
   @impl true
-  def init(opts), do: {:ok, nil, {:continue, {:load, opts}}}
+  def init(opts) do
+    backends = Backends.registry(Keyword.get(opts, :backends, %{}))
+
+    for {name, spec} <- backends, not Backends.scrubs_env?(spec) do
+      Logger.warning(
+        "gen_agent_server: backend #{inspect(name)} has no env option, so the server cannot " <>
+          "scrub its credentials from agents of that backend: they inherit the server environment"
+      )
+    end
+
+    {:ok, nil, {:continue, {:load, opts, backends}}}
+  end
 
   @impl true
   def code_change(_old, %{store: _} = s, _extra) do
@@ -49,7 +60,7 @@ defmodule GenAgentServer.Manager do
   def code_change(_old, s, _extra), do: {:ok, s}
 
   @impl true
-  def handle_continue({:load, opts}, nil) do
+  def handle_continue({:load, opts, backends}, nil) do
     store_writer = store_writer(opts)
     {:ok, saved} = Writer.load(store_writer)
 
@@ -58,7 +69,6 @@ defmodule GenAgentServer.Manager do
     definitions = Map.merge(Map.drop(seeds, deleted_seeds), saved["agents"] || %{})
     incarnations = Map.take(saved["agent_incarnations"] || %{}, Map.keys(definitions))
 
-    backends = Backends.registry(Keyword.get(opts, :backends, %{}))
     tasks = opts[:tasks]
 
     # Tasks verifies the recorded incarnation before these agents are launched.
@@ -74,13 +84,6 @@ defmodule GenAgentServer.Manager do
       else
         {%{}, definitions}
       end
-
-    for {name, spec} <- backends, not Backends.scrubs_env?(spec) do
-      Logger.warning(
-        "gen_agent_server: backend #{inspect(name)} has no env option, so the server cannot " <>
-          "scrub its credentials from agents of that backend: they inherit the server environment"
-      )
-    end
 
     state = %{
       store_writer: store_writer,
