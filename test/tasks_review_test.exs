@@ -2522,16 +2522,49 @@ defmodule GenAgentServer.TasksCrashTest do
     try do
       assert {:ok, :ok} = Task.yield(read, 1_000)
       assert Task.yield(update, 0) == nil
+
+      manager = Process.whereis(Server.Manager)
+      assert :ok = :sys.suspend(manager)
+
+      try do
+        send(saver, :finish_retry)
+        assert {:ok, {:ok, %{"labels" => ^labels}}} = Task.yield(update, 1_000)
+      after
+        :ok = :sys.resume(manager)
+      end
     after
       send(saver, :finish_retry)
     end
-
-    assert {:ok, %{"labels" => ^labels}} = Task.await(update)
 
     assert {:ok, %{"agents" => %{"unrelated" => %{"labels" => ^labels}} = agents}} =
              Server.Store.File.load(path)
 
     refute Map.has_key?(agents, task["agent"])
+  end
+
+  test "a live upgrade retains Manager's existing store handle", %{tmp_dir: dir} do
+    path = Path.join(dir, "state.json")
+    boot(dir, nil, store: {Server.Store.File, path: path})
+    assert {:ok, _} = Server.start_agent("unrelated", persona: "worker")
+    manager = Process.whereis(Server.Manager)
+
+    :sys.replace_state(manager, fn s ->
+      s
+      |> Map.drop([:store_writer, :session_writes])
+      |> Map.put(:store, {Server.Store.File, path})
+    end)
+
+    assert :ok = :sys.suspend(manager)
+
+    try do
+      assert :ok = :sys.change_code(manager, Server.Manager, :previous, [])
+    after
+      :ok = :sys.resume(manager)
+    end
+
+    assert {:ok, _} = Server.put_persona("added", %{})
+    assert {:ok, %{"personas" => %{"added" => _}}} = Server.Store.File.load(path)
+    assert Process.whereis(Server.Manager) == manager
   end
 
   # Finding 2: the binding outlives a restart when the agents are saved.
