@@ -103,6 +103,14 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
        do: Application.put_env(:claude_wrapper, :runner, ClaudeWrapper.Runner.Forcola)
   end
 
+  defp require_mcp!(:bridge), do: :ok
+
+  defp require_mcp!(_mode) do
+    unless Code.ensure_loaded?(GenAgentServer.MCP) do
+      Mix.raise("serving MCP over stdio or HTTP requires the optional :snodo dependency")
+    end
+  end
+
   @impl true
   def run(argv) do
     {opts, _rest} = OptionParser.parse!(argv, strict: @switches)
@@ -147,14 +155,6 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
 
   # One branch per command-line option.
   # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
-  defp require_mcp!(:bridge), do: :ok
-
-  defp require_mcp!(_mode) do
-    unless Code.ensure_loaded?(GenAgentServer.MCP) do
-      Mix.raise("serving MCP over stdio or HTTP requires the optional :snodo dependency")
-    end
-  end
-
   defp serve_http(opts) do
     config = server_config(opts)
     runtime = GenAgentServer.MCP.runtime_for_tools(tool_policy(config))
