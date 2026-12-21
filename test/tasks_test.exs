@@ -332,6 +332,23 @@ defmodule GenAgentServer.TasksCase do
           assert String.valid?(task["last_report"])
         end
 
+        test "a long result with invalid bytes still fills the report with whole code points" do
+          task = finish!(start!("x"))
+          report_key = key(task)
+          invalid = :binary.copy(<<255>>, 6000)
+          prefix = String.duplicate("é", 2042)
+          tail = String.duplicate("x", 64_000)
+          reply = <<invalid::binary, prefix::binary, report_key::binary, "€", tail::binary>>
+
+          assert {:ok, %{"job_id" => retry}} =
+                   Server.task_message(task["id"], "reply-bytes:" <> Base.encode64(reply))
+
+          assert {:ok, _job} = Server.await(retry, 5_000)
+          report = get!(task["id"])["last_report"]
+          expected? = report == prefix <> "[redacted]"
+          assert expected?, "the report should retain only the valid, redacted prefix"
+        end
+
         test "a failed job stops the task with the error kind" do
           task = finish!(start!("x", options: %{"persona_tag" => "t"}))
           {:ok, %{"route" => "prompt"}} = Server.task_message(task["id"], "fail")
