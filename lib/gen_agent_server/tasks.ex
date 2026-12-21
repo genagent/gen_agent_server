@@ -1295,14 +1295,14 @@ defmodule GenAgentServer.Tasks do
         recover_start(s, task)
 
       %{"id" => id, "pending_retry_job" => retry} = task ->
-        case resolve_retry(s, task) do
+        case reconcile_retry(s, task) do
           {:ok, task} ->
             recover(s, task, job(s, task["job_id"]))
 
-          {:error, {:task_store_failed, _}} ->
+          {:error, _} ->
             Process.send_after(self(), {:task_retry_decided, id, retry}, @retry_outcome_delay_ms)
 
-          {:error, _} ->
+          :accepting ->
             :ok
         end
 
@@ -1311,7 +1311,14 @@ defmodule GenAgentServer.Tasks do
     end)
   end
 
-  defp resolve_retry(s, %{"pending_retry_job" => id} = task) do
+  defp resolve_retry(s, task) do
+    case reconcile_retry(s, task) do
+      :accepting -> {:error, :server_unavailable}
+      result -> result
+    end
+  end
+
+  defp reconcile_retry(s, %{"pending_retry_job" => id} = task) do
     case Map.fetch(s.retry_outcomes, id) do
       {:ok, retry} ->
         {job, code} = retry_result(retry, task)
@@ -1322,12 +1329,15 @@ defmodule GenAgentServer.Tasks do
     end
   end
 
-  defp resolve_retry(_s, task), do: {:ok, task}
+  defp reconcile_retry(_s, task), do: {:ok, task}
 
   defp resolve_retained_retry(s, %{"job_id" => current_job} = task, id) do
     jobs = Module.concat(s.server, Jobs)
 
     case call(fn -> GenAgentServer.Jobs.task_retry(jobs, id, task["id"]) end) do
+      {:ok, %{"status" => "lost"} = job, _code} when current_job == id ->
+        abandon(s, task, job)
+
       # Recovery can also load a durable admission whose refusal was not yet
       # deleted. A lost job with no start cannot prove the retry ran.
       {:ok, %{"status" => "lost", "started_at" => nil}, _code} when current_job != id ->
@@ -1345,11 +1355,8 @@ defmodule GenAgentServer.Tasks do
       :missing ->
         resolve_missing_retry(s, task, id)
 
-      :accepting ->
-        {:error, :server_unavailable}
-
-      {:error, _} = error ->
-        error
+      result ->
+        result
     end
   end
 
@@ -1468,9 +1475,11 @@ defmodule GenAgentServer.Tasks do
 
   # The job did not survive the restart. A task waiting on someone else keeps
   # its state and question, whether or not the job store remembers the job.
-  defp abandon(s, task) do
+  defp abandon(s, task), do: abandon(s, task, job(s, task["job_id"]))
+
+  defp abandon(s, task, job) do
     id = task["job_id"]
-    new = task |> Map.put("settled_job", id) |> clear_retry(id) |> key_delivery(job(s, id))
+    new = task |> Map.put("settled_job", id) |> clear_retry(id) |> key_delivery(job)
 
     new =
       if task["state"] == "working",

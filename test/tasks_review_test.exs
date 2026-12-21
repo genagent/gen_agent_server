@@ -736,6 +736,49 @@ defmodule GenAgentServer.TasksCrashTest do
     end
   end
 
+  test "recovery preserves worker input when a linked retry becomes lost", %{tmp_dir: dir} do
+    boot(dir, nil,
+      max_concurrent: 1,
+      job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")}
+    )
+
+    {task, busy} = stopped_before_first_turn()
+    id = task["id"]
+    assert {:ok, %{"job_id" => retry}} = Server.task_message(id, "slow:30000")
+    assert {:ok, _} = Server.cancel(busy)
+
+    wait_for(fn ->
+      match?({:ok, %{"started_at" => at}} when is_binary(at), Server.get_job(retry))
+    end)
+
+    assert {:ok, _} =
+             Server.task_update(id,
+               state: "needs_input",
+               question: "Which route?",
+               options: ["left", "right"],
+               report: "reached the fork"
+             )
+
+    Server.capacity()
+    assert {:ok, _} = Server.JobStore.Writer.load(Server.JobStore.Writer)
+    tasks = Process.whereis(Server.Tasks)
+    monitor = Process.monitor(tasks)
+    Process.exit(Process.whereis(Server.Jobs), :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^tasks, _}, 1_000
+    restarted()
+
+    assert {:ok, %{"status" => "lost", "started_at" => at}} = Server.get_job(retry)
+    assert is_binary(at)
+
+    assert {:ok,
+            %{
+              "state" => "needs_input",
+              "question" => "Which route?",
+              "options" => ["left", "right"],
+              "last_report" => "reached the fork"
+            }} = Server.task_get(id)
+  end
+
   test "startup retries a failed abandonment before any individual task read", %{tmp_dir: dir} do
     test = self()
     fail_write = :atomics.new(1, [])
