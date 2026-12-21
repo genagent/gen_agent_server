@@ -221,13 +221,14 @@ defmodule GenAgentServer.Tasks do
     {:noreply, s}
   end
 
-  def handle_info({:recover_task_close, id, _token}, s) when is_map_key(s.close_workers, id),
-    do: {:noreply, s}
+  def handle_info({:recover_task_close, id, _token, _ack}, s)
+      when is_map_key(s.close_workers, id),
+      do: {:noreply, s}
 
-  def handle_info({:recover_task_close, id, token} = message, s) do
+  def handle_info({:recover_task_close, id, token, ack} = message, s) do
     case s.mod.get(s.ref, id) do
       {:ok, %{"state" => state} = task} when state in @closed ->
-        {:noreply, start_close_worker(s, task, token, :running_only, nil)}
+        {:noreply, start_close_worker(s, task, token, :running_only, ack)}
 
       {:ok, _} ->
         finish_task_close(s, id, token)
@@ -883,7 +884,14 @@ defmodule GenAgentServer.Tasks do
     token = make_ref()
 
     hold = fn ->
-      GenAgentServer.Jobs.hold_task_close(jobs, id, task["agent"], task["incarnation"], token)
+      GenAgentServer.Jobs.hold_task_close(
+        jobs,
+        id,
+        task["agent"],
+        task["incarnation"],
+        token,
+        ack
+      )
     end
 
     with :ok <- call(hold),
@@ -939,7 +947,8 @@ defmodule GenAgentServer.Tasks do
 
   defp finish_close_worker(s, id, worker, result) do
     if result in [:worker_exit, {:error, :server_unavailable}] do
-      Process.send_after(self(), {:recover_task_close, id, worker.token}, @retry_outcome_delay_ms)
+      message = {:recover_task_close, id, worker.token, worker.ack}
+      Process.send_after(self(), message, @retry_outcome_delay_ms)
       acknowledge_close(worker.ack)
     end
 

@@ -54,8 +54,8 @@ defmodule GenAgentServer.Jobs do
   def finish_task_stop(name, id, token, cancel?),
     do: GenServer.cast(name, {:finish_task_stop, id, token, cancel?})
 
-  def hold_task_close(name, task_id, agent, incarnation, token),
-    do: GenServer.call(name, {:hold_task_close, task_id, agent, incarnation, token})
+  def hold_task_close(name, task_id, agent, incarnation, token, ack \\ nil),
+    do: GenServer.call(name, {:hold_task_close, task_id, agent, incarnation, token, ack})
 
   def finish_task_close(name, task_id, token),
     do: GenServer.cast(name, {:finish_task_close, task_id, token})
@@ -380,9 +380,9 @@ defmodule GenAgentServer.Jobs do
     end
   end
 
-  def handle_call({:hold_task_close, task_id, agent, incarnation, token}, {owner, _}, s) do
+  def handle_call({:hold_task_close, task_id, agent, incarnation, token, ack}, {owner, _}, s) do
     if Process.whereis(s.tasks) == owner and not is_map_key(s.closing_agents, task_id) do
-      hold = %{owner: owner, token: token, agent: agent, incarnation: incarnation}
+      hold = %{owner: owner, token: token, agent: agent, incarnation: incarnation, ack: ack}
       {:reply, :ok, put_in(s.closing_agents[task_id], hold)}
     else
       {:reply, {:error, :server_unavailable}, s}
@@ -622,8 +622,9 @@ defmodule GenAgentServer.Jobs do
 
   def handle_cast({:recover_task_stops, tasks}, s) do
     if Process.whereis(s.tasks) == tasks do
-      for {task_id, %{owner: owner, token: token}} <- s.closing_agents, owner != tasks do
-        send(tasks, {:recover_task_close, task_id, token})
+      for {task_id, %{owner: owner, token: token, ack: ack}} <- s.closing_agents,
+          owner != tasks do
+        send(tasks, {:recover_task_close, task_id, token, ack})
       end
 
       for {id, %{task_stop: {owner, token, kind}, priv: %{task_id: task_id}}} <-
