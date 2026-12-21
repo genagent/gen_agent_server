@@ -562,17 +562,53 @@ defmodule GenAgentServer.TasksIdentityTest do
     assert Server.list_jobs() == []
 
     # Older recovery code marked a missing job as settled while keeping the question.
-    assert :ok = Supervisor.terminate_child(Server, Server.Tasks)
-    {:ok, db} = SQLite.init(path: Path.join(dir, "tasks.db"))
-    assert {:ok, record} = SQLite.get(db, task["id"])
-    assert :ok = SQLite.commit(db, Map.put(record, "settled_job", job), [])
-    SQLite.close(db)
-    assert {:ok, _pid} = Supervisor.restart_child(Server, Server.Tasks)
+    reload_persisted_task(dir, task["id"], &Map.put(&1, "settled_job", job))
 
     assert {:error, :task_job_outcome_unknown} =
              Server.task_message(task["id"], "a", expected_question: "q?")
 
     assert Server.list_jobs() == []
+  end
+
+  test "a restored cancellation cannot confirm an older settlement marker", %{tmp_dir: dir} do
+    flaky(dir, {:fail_when, &(&1["state"] == "stopped")})
+    task = start!("slow:30000")
+    assert {:ok, _} = Server.task_update(task["id"], state: "needs_input", question: "q?")
+    assert {:ok, _} = Server.cancel(task["job_id"])
+    assert {:ok, %{"status" => status}} = Server.await(task["job_id"], 5_000)
+    assert status in ["cancelled", "interrupted"]
+
+    reload_persisted_task(dir, task["id"], &Map.put(&1, "settled_job", task["job_id"]))
+
+    assert {:error, :task_job_outcome_unknown} =
+             Server.task_message(task["id"], "a", expected_question: "q?")
+
+    assert [%{"id" => job}] = Server.list_jobs()
+    assert job == task["job_id"]
+  end
+
+  test "a retained completion confirms an older marker before eviction", %{tmp_dir: dir} do
+    boot(task_store: {SQLite, path: Path.join(dir, "tasks.db")}, job_ttl_ms: 0)
+    task = finish!(start!("first"))
+    assert {:ok, _} = Server.task_update(task["id"], state: "needs_input", question: "q?")
+
+    reload_persisted_task(dir, task["id"], &Map.delete(&1, "confirmed_settled_job"))
+
+    send(Module.concat(Server, Jobs), :sweep)
+    Server.capacity()
+    assert Server.list_jobs() == []
+
+    assert {:ok, %{"route" => "prompt"}} =
+             Server.task_message(task["id"], "a", expected_question: "q?")
+  end
+
+  defp reload_persisted_task(dir, id, update) do
+    assert :ok = Supervisor.terminate_child(Server, Server.Tasks)
+    {:ok, db} = SQLite.init(path: Path.join(dir, "tasks.db"))
+    assert {:ok, record} = SQLite.get(db, id)
+    assert :ok = SQLite.commit(db, update.(record), [])
+    SQLite.close(db)
+    assert {:ok, _pid} = Supervisor.restart_child(Server, Server.Tasks)
   end
 
   # Fresh review of #242, finding 1: a job already settled is not settled

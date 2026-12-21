@@ -543,31 +543,20 @@ defmodule GenAgentServer.Tasks do
   # the answer rather than checking the record it failed to update.
   defp answer(s, task, text, expected) do
     with :ok <- same_question(task, expected),
-         {:ok, finished_job} <- job_finished(s, task),
+         :ok <- job_finished(s, task),
          {:ok, settled} <- settle_saved(s, task),
          :ok <- same_question(settled, expected) do
-      if confirmed_settlement?(settled, finished_job),
+      if is_nil(settled["job_id"]) or settled["confirmed_settled_job"] == settled["job_id"],
         do: resume(s, settled, text),
         else: {:error, :task_job_outcome_unknown}
     end
   end
 
   defp job_finished(s, task) do
-    case job(s, task["job_id"]) do
-      nil -> {:ok, nil}
-      %{"status" => status} = job when status in @terminal -> {:ok, job}
-      _ -> {:error, {:delivery_failed, task["agent"], :not_live}}
-    end
+    if running?(s, task),
+      do: {:error, {:delivery_failed, task["agent"], :not_live}},
+      else: :ok
   end
-
-  defp confirmed_settlement?(%{"job_id" => nil}, _job), do: true
-
-  defp confirmed_settlement?(%{"job_id" => id, "confirmed_settled_job" => id}, _job), do: true
-
-  # Older records used settled_job for both observed outcomes and missing jobs.
-  # An older marker needs a retained terminal job to confirm it.
-  defp confirmed_settlement?(%{"job_id" => id, "settled_job" => id}, %{"id" => id}), do: true
-  defp confirmed_settlement?(_task, _job), do: false
 
   defp expected_question(value), do: optional(value, "expected_question", @question_bytes)
 
@@ -1015,7 +1004,22 @@ defmodule GenAgentServer.Tasks do
   defp settle_saved(_s, %{"state" => state} = task) when state in @closed, do: {:ok, task}
   # A start runs within one call, so one seen afterwards was cut short.
   defp settle_saved(s, %{"state" => "not_started"} = task), do: {:ok, interrupt_start(s, task)}
-  defp settle_saved(_s, %{"job_id" => id, "settled_job" => id} = task), do: {:ok, task}
+  defp settle_saved(_s, %{"job_id" => nil} = task), do: {:ok, task}
+
+  defp settle_saved(_s, %{"job_id" => id, "confirmed_settled_job" => id} = task), do: {:ok, task}
+
+  # Older recovery marked even missing jobs as settled. A retained successful
+  # completion can confirm an older marker because it keeps the question.
+  # A restored failure might have cleared the question if it had been saved.
+  defp settle_saved(s, %{"job_id" => id, "settled_job" => id} = task) do
+    case job(s, id) do
+      %{"status" => "completed"} = job ->
+        save(s, task, task |> record_settlement(id) |> key_delivery(job))
+
+      _ ->
+        {:ok, task}
+    end
+  end
 
   defp settle_saved(s, task) do
     case finished(s, task["job_id"]) do
