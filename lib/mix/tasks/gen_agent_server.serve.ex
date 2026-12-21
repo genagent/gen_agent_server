@@ -261,6 +261,7 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
             base: base,
             personas: config["personas"] || %{},
             agents: config["agents"] || %{},
+            history_sources: Map.get(config, "history_sources", %{}),
             scrub_env: scrub_env(opts),
             hooks: hooks
           ] ++
@@ -335,8 +336,10 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
   defp config_value({:object, pairs}, path) do
     policy_fields =
       case path do
-        [] -> ["mcp"]
+        [] -> ["mcp", "history_sources"]
         ["mcp"] -> ["tools"]
+        ["history_sources"] -> ["claude", "codex"]
+        [provider, "history_sources"] when provider in ["claude", "codex"] -> ["root", "projects"]
         ["tools", "mcp"] -> ["allow", "deny"]
         _ -> []
       end

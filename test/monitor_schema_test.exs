@@ -9,6 +9,7 @@ defmodule GenAgentServer.MonitorSchemaTest do
   @monitor "gen-agent-server://schemas/monitor/v2"
   @wait_many "gen-agent-server://schemas/job_wait_many/v1"
   @job_events "gen-agent-server://schemas/job_events/v1"
+  @history_list "gen-agent-server://schemas/history_list/v1"
 
   setup do
     previous = Server.MCP.instance()
@@ -35,7 +36,7 @@ defmodule GenAgentServer.MonitorSchemaTest do
         assert {:ok, resources} = Snodo.Client.list_resources(client)
         listed = Map.new(resources, &{&1["uri"], &1})
 
-        for uri <- [@index, @monitor, @wait_many, @job_events] do
+        for uri <- [@index, @monitor, @wait_many, @job_events, @history_list] do
           assert %{"mimeType" => "application/json", "name" => _, "description" => _} =
                    listed[uri]
         end
@@ -69,6 +70,12 @@ defmodule GenAgentServer.MonitorSchemaTest do
                  "tool" => "job_events",
                  "version" => 1,
                  "uri" => @job_events,
+                 "mimeType" => "application/json"
+               },
+               %{
+                 "tool" => "history_list",
+                 "version" => 1,
+                 "uri" => @history_list,
                  "mimeType" => "application/json"
                }
              ]

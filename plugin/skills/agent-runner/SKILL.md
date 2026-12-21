@@ -56,6 +56,8 @@ or been evicted. If saves failed, verify the checkout even for unknown IDs.
 
 ## Shared runner access
 
+The local session catalog (`history_list`) is available to administrators when configured.
+
 Use the restricted runner token for shared client sessions. If a call
 requires admin access, ask the operator for help. Never read or switch to
 the admin token.

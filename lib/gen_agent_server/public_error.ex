@@ -25,6 +25,14 @@ defmodule GenAgentServer.PublicError do
   def describe(:invalid_cursor), do: "invalid cursor"
   def describe(:invalid_limit), do: "invalid limit"
 
+  def describe(:history_disabled), do: "local session history is disabled"
+  def describe(:invalid_history_provider), do: "history provider must be claude or codex"
+  def describe(:invalid_history_project), do: "history project must be an absolute directory"
+  def describe(:invalid_history_limit), do: "history limit must be an integer from 1 to 100"
+
+  def describe({:history_unavailable, provider}) when provider in ["claude", "codex"],
+    do: "history source unavailable: " <> provider
+
   def describe(%GenAgent.Backend.Error{kind: :session_not_found}),
     do: "the stored session no longer exists; the next turn starts a fresh session"
 

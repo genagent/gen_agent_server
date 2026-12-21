@@ -243,6 +243,19 @@ Tools: `backends_list`, `options_reference`, `persona_list/get/put/delete`,
 `agent_list/get/start/update/stop/delete/notify`, `run`, `submit`, `job_wait`,
 `job_get`, `job_list`, `job_cancel`, `job_changes`, `job_events`, `monitor`, `usage`.
 
+## Local session history
+
+Set `"history_sources"` in the server's JSON config to a provider map using
+the same roots and project lists as the
+[library configuration](library.md#local-session-history).
+
+An administrator can call `history_list` with an optional provider
+(`"claude"` or `"codex"`), allowed absolute project directory, and limit
+between 1 and 100. The response is a catalog of metadata. Project
+attribution comes from the reported working directory in the local file.
+Administrator calls are allowed. HTTP listeners with token authentication
+require the administrator bearer token.
+
 ## Scoped principals
 
 The runner token is one principal shared by everyone who holds it. Scoped

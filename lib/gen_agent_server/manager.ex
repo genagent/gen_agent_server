@@ -8,7 +8,7 @@ defmodule GenAgentServer.Manager do
   use GenServer
   require Logger
 
-  alias GenAgentServer.{Backends, Labels, Persona, Scope}
+  alias GenAgentServer.{Backends, History, Labels, Persona, Scope}
 
   @name_re ~r/^[a-z][a-z0-9_-]{0,47}$/
   @restart_window_ms 60_000
@@ -39,6 +39,7 @@ defmodule GenAgentServer.Manager do
     state = %{
       store: {store_mod, store},
       backends: backends,
+      history_sources: History.configure!(Keyword.get(opts, :history_sources, %{})),
       base: Keyword.get(opts, :base, %{}),
       scrub_env: Keyword.get(opts, :scrub_env, []),
       # Provider hook wiring (url, token_file, command) and the process that
@@ -139,6 +140,8 @@ defmodule GenAgentServer.Manager do
   # ---------------------------------------------------------------- personas
   @impl true
   def handle_call(:backends, _f, s), do: {:reply, Map.keys(s.backends), s}
+
+  def handle_call(:history_sources, _f, s), do: {:reply, s.history_sources, s}
 
   def handle_call({:backend_spec, name}, _f, s), do: {:reply, Map.fetch(s.backends, name), s}
 

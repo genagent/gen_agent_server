@@ -154,6 +154,30 @@ if Code.ensure_loaded?(Snodo.Server) do
     resource(GenAgentServer.MCP.Schemas.MonitorV2)
     resource(GenAgentServer.MCP.Schemas.JobWaitManyV1)
     resource(GenAgentServer.MCP.Schemas.JobEventsV1)
+    resource(GenAgentServer.MCP.Schemas.HistoryListV1)
+
+    tool "history_list",
+      description:
+        "Administrator only. List metadata for configured local Claude and Codex projects." do
+      argument("provider", :string, enum: ["claude", "codex"])
+      argument("project", :string, description: "An allowed absolute working directory.")
+      argument("limit", :integer, minimum: 1, maximum: 100)
+
+      @impl true
+      def call(args, ctx) do
+        GenAgentServer.MCP.Helpers.admin(ctx, "history_list", fn ->
+          GenAgentServer.MCP.Helpers.reply(
+            GenAgentServer.history_list(
+              server: GenAgentServer.MCP.instance(),
+              provider: args["provider"],
+              project: args["project"],
+              limit: Map.get(args, "limit", 30)
+            ),
+            &%{"sessions" => &1}
+          )
+        end)
+      end
+    end
 
     tool "backends_list",
       description:

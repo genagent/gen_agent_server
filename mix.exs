@@ -99,6 +99,9 @@ defmodule GenAgentServer.MixProject do
       # Backends are optional: install the ones you use.
       gen_agent_dep(:gen_agent_claude, "~> 0.9.0", "integrations/claude", optional: true),
       gen_agent_dep(:gen_agent_codex, "~> 0.11.1", "integrations/codex", optional: true),
+      # Each history reader can be used independently of the live backend.
+      {:claude_wrapper, "~> 0.24.0", optional: true},
+      {:codex_wrapper, "~> 0.13.0", optional: true},
       # MCP interface (stdio + HTTP) is optional.
       {:snodo, "~> 0.5.0", optional: true},
       # Process-group kill for Claude CLI turns (interrupt, watchdog, stop).
