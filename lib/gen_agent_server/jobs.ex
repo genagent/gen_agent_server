@@ -45,8 +45,13 @@ defmodule GenAgentServer.Jobs do
 
   def task_retry(name, id, task_id), do: GenServer.call(name, {:task_retry, id, task_id})
 
-  def cancel_pending_retry(name, id, task_id),
-    do: GenServer.call(name, {:cancel_pending_retry, id, task_id})
+  def hold_retry_stop(name, id, task_id, token),
+    do: GenServer.call(name, {:hold_retry_stop, id, task_id, token})
+
+  def finish_retry_stop(name, id, token, cancel?),
+    do: GenServer.cast(name, {:finish_retry_stop, id, token, cancel?})
+
+  def recover_retry_stops(name), do: GenServer.cast(name, {:recover_retry_stops, self()})
 
   @impl true
   def init(opts) do
@@ -354,19 +359,21 @@ defmodule GenAgentServer.Jobs do
 
   def handle_call({:task_retry, id, task_id}, _from, s) do
     result =
-      case :ets.lookup(s.table, id) do
-        [{^id, job, %{task_id: ^task_id} = priv}] -> {:ok, job, priv[:error_code]}
-        [] when is_map_key(s.accepting, id) -> :accepting
+      case {row(s, id), s.accepting[id]} do
+        {_, %{retry_stop: _, priv: %{task_id: ^task_id}}} -> :accepting
+        {[{^id, job, %{task_id: ^task_id} = priv}], _} -> {:ok, job, priv[:error_code]}
+        {[], %{priv: %{task_id: ^task_id}}} -> :accepting
         _ -> :missing
       end
 
     {:reply, result, s}
   end
 
-  def handle_call({:cancel_pending_retry, id, task_id}, _from, s) do
-    case s.accepting[id] do
-      %{priv: %{task_retry?: true, task_id: ^task_id}} = entry ->
-        entry = Map.put(entry, :cancel_before_dispatch, true)
+  def handle_call({:hold_retry_stop, id, task_id, token}, {owner, _}, s) do
+    case {s.accepting[id], Process.whereis(s.tasks)} do
+      {%{priv: %{task_retry?: true, task_id: ^task_id}} = entry, ^owner}
+      when not is_map_key(entry, :retry_stop) ->
+        entry = Map.put(entry, :retry_stop, {owner, token})
         {:reply, :ok, put_in(s.accepting[id], entry)}
 
       _ ->
@@ -574,6 +581,30 @@ defmodule GenAgentServer.Jobs do
   # From a subscribe call that exited in the caller (a timeout, say).
   @impl true
   def handle_cast({:unsubscribe_changes, pid, ref}, s), do: {:noreply, unsubscribe(s, pid, ref)}
+
+  def handle_cast({:finish_retry_stop, id, token, cancel?}, s) do
+    case s.accepting[id] do
+      %{retry_stop: {_owner, ^token}} = entry ->
+        released = entry |> Map.delete(:retry_stop) |> Map.put(:cancel_before_dispatch, cancel?)
+        s = put_in(s.accepting[id], released)
+        s = if released[:writer_accepted], do: promote(s, id), else: s
+        {:noreply, s}
+
+      _ ->
+        {:noreply, s}
+    end
+  end
+
+  def handle_cast({:recover_retry_stops, tasks}, s) do
+    if Process.whereis(s.tasks) == tasks do
+      for {id, %{retry_stop: {owner, token}, priv: %{task_id: task_id}}} <- s.accepting,
+          owner != tasks do
+        send(tasks, {:recover_retry_stop, task_id, id, token})
+      end
+    end
+
+    {:noreply, s}
+  end
 
   defp unsubscribe(s, pid, ref) do
     case Enum.find(s.subscribers, fn {_, sub} -> sub == {pid, ref} end) do
@@ -987,6 +1018,13 @@ defmodule GenAgentServer.Jobs do
   # Only the writer's notification can release a job to dispatch. A cancel
   # can settle an already readable row while its outcome write is still out.
   defp promote(s, id) do
+    case s.accepting[id] do
+      %{retry_stop: _} = entry -> put_in(s.accepting[id], Map.put(entry, :writer_accepted, true))
+      _ -> dispatch_accepted(s, id)
+    end
+  end
+
+  defp dispatch_accepted(s, id) do
     {entry, accepting} = Map.pop(s.accepting, id)
     s = %{s | accepting: accepting}
 

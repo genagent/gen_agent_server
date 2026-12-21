@@ -323,6 +323,7 @@ defmodule GenAgentServer.CrashingTaskStore do
   # {:crash_when, fun} - the first matching write crashes before committing.
   # {:reject_when, fun} - matching writes return a store error.
   # {:before_write, fun} - waits or returns an error before a selected write.
+  # {:after_write, fun} - runs after a successful write.
   @impl true
 
   # One clause per trip mode.
@@ -341,6 +342,9 @@ defmodule GenAgentServer.CrashingTaskStore do
 
       match?({:before_write, _}, at) ->
         with :ok <- elem(at, 1).(record, events), do: SQLite.commit(db, record, events)
+
+      match?({:after_write, _}, at) ->
+        with :ok <- SQLite.commit(db, record, events), do: elem(at, 1).(record, events)
 
       at == :fail_events and events != [] and once?(trip) ->
         {:error, :disk}
@@ -733,6 +737,90 @@ defmodule GenAgentServer.TasksCrashTest do
       assert {:ok, _} = Server.cancel(busy)
       assert {:ok, %{"status" => "cancelled", "started_at" => nil}} = Server.await(retry, 5_000)
       assert {:ok, %{"state" => unquote(state)}} = Server.task_get(id)
+    end
+  end
+
+  test "an accepted retry waits for a pending stop write and runs if the write fails", %{
+    tmp_dir: dir
+  } do
+    test = self()
+
+    before_write = fn
+      %{"last_report" => "stop before admission"}, _ ->
+        send(test, {:stopping_retry, self()})
+
+        receive do
+          :fail_stop -> {:error, :disk}
+        after
+          5_000 -> raise "test did not release the stop write"
+        end
+
+      _, _ ->
+        :ok
+    end
+
+    boot(dir, {:before_write, before_write},
+      max_concurrent: 1,
+      job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")}
+    )
+
+    {task, busy} = stopped_before_first_turn()
+    id = task["id"]
+    writer = Process.whereis(Server.JobStore.Writer)
+    :ok = :sys.suspend(writer)
+
+    {retry, caller, tasks} =
+      try do
+        retry = restart_during_retry_admission(id)
+        caller = Task.async(fn -> Server.task_stop(id, reason: "stop before admission") end)
+        assert_receive {:stopping_retry, tasks}, 1_000
+        {retry, caller, tasks}
+      after
+        :ok = :sys.resume(writer)
+      end
+
+    try do
+      assert {:ok, _} = Server.cancel(busy)
+      assert {:ok, _} = Server.JobStore.Writer.load(Server.JobStore.Writer)
+      Server.capacity()
+      assert {:ok, %{"status" => "queued", "started_at" => nil}} = Server.get_job(retry)
+    after
+      send(tasks, :fail_stop)
+    end
+
+    assert {:error, {:task_store_failed, :disk}} = Task.await(caller)
+    assert {:ok, %{"status" => "completed"}} = Server.await(retry, 5_000)
+    assert {:ok, %{"job_id" => ^retry, "state" => "ready_for_review"}} = Server.task_get(id)
+  end
+
+  for {phase, outcome} <- [before_write: "completed", after_write: "cancelled"] do
+    test "a Tasks crash #{phase} resolves the retry hold from the saved stop", %{tmp_dir: dir} do
+      crash_at_stop = fn
+        %{"last_report" => "stop before admission"}, _ -> raise "crash at stop"
+        _, _ -> :ok
+      end
+
+      boot(dir, {unquote(phase), crash_at_stop},
+        max_concurrent: 1,
+        job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")}
+      )
+
+      {task, busy} = stopped_before_first_turn()
+      writer = Process.whereis(Server.JobStore.Writer)
+      :ok = :sys.suspend(writer)
+
+      retry =
+        try do
+          retry = restart_during_retry_admission(task["id"])
+          catch_exit(Server.task_stop(task["id"], reason: "stop before admission"))
+          restarted()
+          retry
+        after
+          :ok = :sys.resume(writer)
+        end
+
+      assert {:ok, _} = Server.cancel(busy)
+      assert {:ok, %{"status" => unquote(outcome)}} = Server.await(retry, 5_000)
     end
   end
 

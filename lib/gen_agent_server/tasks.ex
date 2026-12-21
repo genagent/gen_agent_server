@@ -107,6 +107,7 @@ defmodule GenAgentServer.Tasks do
         }
 
         recover(s)
+        GenAgentServer.Jobs.recover_retry_stops(Module.concat(s.server, Jobs))
         {:ok, s}
 
       {:error, reason} ->
@@ -164,6 +165,24 @@ defmodule GenAgentServer.Tasks do
 
     if match?({:error, _}, result) do
       Process.send_after(self(), notification, @retry_outcome_delay_ms)
+    end
+
+    {:noreply, s}
+  end
+
+  def handle_info({:recover_retry_stop, task_id, retry, token} = message, s) do
+    jobs = Module.concat(s.server, Jobs)
+
+    # A committed stop or close clears the marker in the same task-store write.
+    case s.mod.get(s.ref, task_id) do
+      {:ok, %{"pending_retry_job" => ^retry}} ->
+        GenAgentServer.Jobs.finish_retry_stop(jobs, retry, token, false)
+
+      {:ok, _} ->
+        GenAgentServer.Jobs.finish_retry_stop(jobs, retry, token, true)
+
+      {:error, _} ->
+        Process.send_after(self(), message, @retry_outcome_delay_ms)
     end
 
     {:noreply, s}
@@ -733,62 +752,76 @@ defmodule GenAgentServer.Tasks do
 
   defp stop(s, id, reason) do
     with {:ok, reason} <- optional(reason, "reason", @question_bytes),
-         {:ok, task} <- fetch(s, id, :admin, &stop_pending_retry/2),
-         :ok <- open(task) do
-      report =
-        reason ||
-          if(task["state"] == "stopped", do: task["last_report"], else: "stopped by request")
-
-      new = %{task | "state" => "stopped", "last_report" => report}
-      new = clear_question(%{new | "settled_job" => task["job_id"]})
-      new = new |> key_delivery(job(s, task["job_id"])) |> Map.delete("pending_retry_job")
-
-      with {:ok, new} <- save(s, task, new) do
-        if running?(s, task), do: cancel(s, task["job_id"])
-        {:ok, public(s, new, :admin)}
-      end
+         {:ok, task, new} <- write_terminal_task(s, id, &stopped_task(s, &1, reason)) do
+      if running?(s, task), do: cancel(s, task["job_id"])
+      {:ok, public(s, new, :admin)}
     end
+  end
+
+  defp stopped_task(s, task, reason) do
+    report =
+      reason ||
+        if(task["state"] == "stopped", do: task["last_report"], else: "stopped by request")
+
+    new = %{task | "state" => "stopped", "last_report" => report}
+
+    clear_question(%{new | "settled_job" => task["job_id"]})
+    |> key_delivery(job(s, task["job_id"]))
   end
 
   defp close(s, id, outcome, note) do
     with {:ok, outcome} <- one_of(outcome, "outcome", @closed),
          {:ok, note} <- optional(note, "note", @question_bytes),
-         {:ok, task} <- fetch(s, id, :admin, &stop_pending_retry/2),
-         :ok <- open(task) do
-      new =
-        clear_question(%{
-          task
-          | "state" => outcome,
-            "outcome" => outcome,
-            "close_note" => note,
-            "closed_at" => now(),
-            "settled_job" => task["job_id"]
-        })
-        |> Map.delete("pending_retry_job")
-
-      with {:ok, new} <- save(s, task, new) do
-        if running?(s, task), do: cancel(s, task["job_id"])
-        stop_agent(s, task)
-        {:ok, public(s, new, :admin)}
-      end
+         {:ok, task, new} <- write_terminal_task(s, id, &closed_task(&1, outcome, note)) do
+      if running?(s, task), do: cancel(s, task["job_id"])
+      stop_agent(s, task)
+      {:ok, public(s, new, :admin)}
     end
   end
 
-  defp stop_pending_retry(_s, %{"state" => state} = task) when state in @closed, do: {:ok, task}
+  defp closed_task(task, outcome, note) do
+    clear_question(%{
+      task
+      | "state" => outcome,
+        "outcome" => outcome,
+        "close_note" => note,
+        "closed_at" => now(),
+        "settled_job" => task["job_id"]
+    })
+  end
 
-  defp stop_pending_retry(s, %{"pending_retry_job" => retry} = task) do
+  defp write_terminal_task(s, id, change) do
+    with {:ok, task} <- fetch_record(s, id, :admin),
+         :ok <- open(task),
+         do: write_terminal(s, task, change)
+  end
+
+  defp write_terminal(s, %{"pending_retry_job" => retry} = task, change) do
     jobs = Module.concat(s.server, Jobs)
+    token = make_ref()
 
-    # Jobs owns admission and dispatch. It can cancel before dispatch even
-    # while the durable writer is still working on the acceptance record.
-    case call(fn -> GenAgentServer.Jobs.cancel_pending_retry(jobs, retry, task["id"]) end) do
-      :ok -> {:ok, task}
-      :not_pending -> resolve_retry(s, task)
-      {:error, _} = error -> error
+    case call(fn -> GenAgentServer.Jobs.hold_retry_stop(jobs, retry, task["id"], token) end) do
+      :ok ->
+        result = save_terminal(s, settle(s, task), change)
+        GenAgentServer.Jobs.finish_retry_stop(jobs, retry, token, match?({:ok, _, _}, result))
+        result
+
+      :not_pending ->
+        with {:ok, task} <- resolve_retry(s, task), do: save_terminal(s, settle(s, task), change)
+
+      {:error, _} = error ->
+        # A timed-out hold request can still reach Jobs.
+        GenAgentServer.Jobs.finish_retry_stop(jobs, retry, token, false)
+        error
     end
   end
 
-  defp stop_pending_retry(_s, task), do: {:ok, task}
+  defp write_terminal(s, task, change), do: save_terminal(s, settle(s, task), change)
+
+  defp save_terminal(s, task, change) do
+    new = task |> change.() |> Map.delete("pending_retry_job")
+    with {:ok, new} <- save(s, task, new), do: {:ok, task, new}
+  end
 
   # ----------------------------------------------------------------- reads
 
@@ -945,12 +978,17 @@ defmodule GenAgentServer.Tasks do
   # ------------------------------------------------------------- job state
 
   # A runner cannot tell a task whose agent it may not reach from no task.
-  defp fetch(s, id, role, prepare \\ &resolve_retry/2) do
+  defp fetch(s, id, role) do
+    with {:ok, task} <- fetch_record(s, id, role),
+         {:ok, task} <- resolve_retry(s, task),
+         do: {:ok, settle(s, task)}
+  end
+
+  defp fetch_record(s, id, role) do
     with true <- is_binary(id),
          {:ok, %{} = task} <- s.mod.get(s.ref, id),
-         :ok <- reachable(s, task, role),
-         {:ok, task} <- prepare.(s, task) do
-      {:ok, settle(s, task)}
+         :ok <- reachable(s, task, role) do
+      {:ok, task}
     else
       {:error, :unreachable} -> {:error, {:unknown_task, id}}
       {:error, :server_unavailable} = error -> error
