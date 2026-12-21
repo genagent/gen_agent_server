@@ -219,7 +219,14 @@ defmodule GenAgentServer do
 
     case Process.get(key) do
       nil ->
-        table = create.()
+        # A supervisor running an earlier version already owns its tables.
+        owner = self()
+
+        table =
+          Enum.find(:ets.all(), fn table ->
+            :ets.info(table, :owner) == owner and :ets.info(table, :name) == kind
+          end) || create.()
+
         Process.put(key, table)
         table
 

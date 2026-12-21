@@ -2270,9 +2270,18 @@ defmodule GenAgentServer.TasksCrashTest do
     end)
 
     supervisor = Process.whereis(Server)
+
+    # An already running supervisor may own both tables before it caches them.
+    :sys.replace_state(supervisor, fn state ->
+      Process.delete({Server, Server, :task_records})
+      Process.delete({Server, Server, :task_close_holds})
+      state
+    end)
+
     assert :ok = :sys.suspend(supervisor)
 
     try do
+      assert :ok = :sys.change_code(supervisor, :supervisor, :previous, [])
       assert :ok = :sys.change_code(supervisor, :supervisor, :previous, [])
     after
       :ok = :sys.resume(supervisor)
