@@ -99,6 +99,7 @@ defmodule GenAgentServer.TaskReportToolTest do
     {:ok, %{"started_at" => nil}} = Server.await(never, 5_000)
     {:ok, _} = Server.await(busy, 5_000)
 
+    assert {:ok, %{"state" => "ready_for_review"}} = Server.task_get(task["id"])
     {:ok, stored} = mod.get(ref, task["id"])
     # The task's own first job ran, and that was recorded when it settled.
     assert stored["key_delivered"] == true
@@ -122,9 +123,11 @@ defmodule GenAgentServer.TaskReportToolTest do
     {:ok, job} = Server.await(again, 5_000)
     [_, newer] = Regex.run(~r/report_key "([^"]+)"/, job["result"]["text"])
     assert newer != key
-    {:ok, stored} = mod.get(ref, task["id"])
-    assert stored["key_job"] == again
-    refute Map.has_key?(stored, "key_delivered")
+
+    assert {:ok, %{"state" => "ready_for_review"}} = Server.task_get(task["id"])
+
+    assert {:ok, %{"key_job" => ^again, "settled_job" => ^again, "key_delivered" => true}} =
+             mod.get(ref, task["id"])
   end
 
   test "a task stopped before its first job started gets a new key, even once the job is swept" do
