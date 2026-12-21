@@ -45,6 +45,31 @@ defmodule GenAgentServer.MCPTest do
                        task_get task_list task_message task_start task_stop task_update usage)
   end
 
+  test "an empty allow list omits the tools capability" do
+    runtime = GenAgentServer.MCP.runtime_for_tools(%{"allow" => []})
+    refute Map.has_key?(runtime.capabilities, "tools")
+    assert Map.has_key?(runtime.capabilities, "resources")
+
+    for version <- ~w(2026-07-28 2025-11-25 2025-06-18) do
+      assert {:ok, client} = Snodo.Client.direct(runtime, protocol: version)
+      assert {:error, %Snodo.Error{code: -32_601}} = Snodo.Client.list_tools(client)
+    end
+  end
+
+  test "tool policy rejects invalid fields, values and names" do
+    for {policy, error} <- [
+          {nil, ~r/mcp.tools must be an object/},
+          {%{"alow" => []}, ~r/unknown fields.*alow/},
+          {%{"allow" => "run"}, ~r/allow must be a list/},
+          {%{"deny" => [42]}, ~r/deny must be a list/},
+          {%{"deny" => ["run" | "submit"]}, ~r/deny must be a list/},
+          {%{"allow" => ["unknown"]}, ~r/allow has unknown tool names.*unknown/},
+          {%{"allow" => [], "deny" => ["unknown"]}, ~r/deny has unknown tool names.*unknown/}
+        ] do
+      assert_raise ArgumentError, error, fn -> GenAgentServer.MCP.runtime_for_tools(policy) end
+    end
+  end
+
   test "options_reference is built from the backend schema", %{c: c} do
     assert {false, %{"options" => opts}} = call(c, "options_reference", %{"backend" => "fake"})
     assert opts["mode"] =~ "normal | loud"
