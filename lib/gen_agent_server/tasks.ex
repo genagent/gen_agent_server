@@ -933,8 +933,8 @@ defmodule GenAgentServer.Tasks do
           result = stop_agent(server, task)
 
           if result != {:error, :server_unavailable} do
-            finish_task_close(server, id, token)
             acknowledge_close(ack)
+            finish_task_close(server, id, token)
           end
 
           send(owner, {:task_close_finished, id, self(), result})

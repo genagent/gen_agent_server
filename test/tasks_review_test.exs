@@ -891,6 +891,52 @@ defmodule GenAgentServer.TasksCrashTest do
     end
   end
 
+  test "close sends its acknowledgement before Jobs drops the gate", %{tmp_dir: dir} do
+    boot(dir, nil, job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")})
+    task = start!("slow:30000")
+    id = task["id"]
+    job = task["job_id"]
+    agent = task["agent"]
+    wait_for(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(job)) end)
+
+    writer = Process.whereis(Server.JobStore.Writer)
+    :ok = :sys.suspend(writer)
+    close = Task.async(fn -> Server.task_close(id, "done") end)
+
+    {worker, ack} =
+      try do
+        wait_for(fn ->
+          jobs = :sys.get_state(Server.Jobs)
+          Map.has_key?(jobs.settling, job) and Map.has_key?(jobs.cancelling, job)
+        end)
+
+        jobs = :sys.get_state(Server.Jobs)
+        [{worker, _}] = jobs.cancelling[job]
+        assert 1 = :erlang.trace(worker, true, [:send])
+        {worker, jobs.closing_agents[id].ack}
+      after
+        :ok = :sys.resume(writer)
+      end
+
+    assert_receive {:trace, ^worker, :send, {:"$gen_call", _, {:agent_stop, ^agent, _}}, _},
+                   1_000
+
+    receive do
+      {:trace, ^worker, :send, {:task_close_ack, ^ack}, _} ->
+        :ok
+
+      {:trace, ^worker, :send, {:"$gen_cast", {:finish_task_close, ^id, _}}, _} ->
+        flunk("the worker released the gate before acknowledging the close")
+    after
+      1_000 -> flunk("the worker did not acknowledge the close")
+    end
+
+    assert_receive {:trace, ^worker, :send, {:"$gen_cast", {:finish_task_close, ^id, _}}, _},
+                   1_000
+
+    assert {:ok, %{"state" => "done"}} = Task.await(close, 1_000)
+  end
+
   test "a close can return after retirement while Tasks is stalled", %{tmp_dir: dir} do
     boot(dir, nil)
     task = finish!(start!("first"))
