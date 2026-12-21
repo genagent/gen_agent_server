@@ -809,7 +809,7 @@ defmodule GenAgentServer.Tasks do
 
   defp stop(s, id, reason) do
     with {:ok, reason} <- optional(reason, "reason", @question_bytes),
-         {:ok, task, new, hold} <- write_terminal_task(s, id, &stopped_task(s, &1, reason)) do
+         {:ok, task, new, hold} <- write_terminal_task(s, id, :stop, &stopped_task(s, &1, reason)) do
       finish_task_hold(s, hold, true)
       if running?(s, task), do: cancel(s, task["job_id"])
       {:ok, public(s, new, :admin)}
@@ -830,7 +830,8 @@ defmodule GenAgentServer.Tasks do
   defp close(s, id, outcome, note) do
     with {:ok, outcome} <- one_of(outcome, "outcome", @closed),
          {:ok, note} <- optional(note, "note", @question_bytes),
-         {:ok, task, new, hold} <- write_terminal_task(s, id, &closed_task(&1, outcome, note)) do
+         {:ok, task, new, hold} <-
+           write_terminal_task(s, id, :close, &closed_task(&1, outcome, note)) do
       finish_close(s, task, hold)
       {:ok, public(s, new, :admin)}
     end
@@ -878,10 +879,10 @@ defmodule GenAgentServer.Tasks do
     })
   end
 
-  defp write_terminal_task(s, id, change) do
+  defp write_terminal_task(s, id, operation, change) do
     with {:ok, task} <- fetch_record(s, id, :admin),
          :ok <- open(task),
-         do: write_terminal(s, task, change)
+         do: write_terminal(s, task, operation, change)
   end
 
   # A later prompt can change the linked job and its settlement before the
@@ -890,21 +891,22 @@ defmodule GenAgentServer.Tasks do
   defp obsolete_task_job?(%{"job_id" => current}, id), do: current != id
   defp obsolete_task_job?(_task, _id), do: false
 
-  defp write_terminal(s, %{"pending_retry_job" => retry} = task, change) do
-    with :not_pending <- hold_terminal(s, task, retry, :retry, change),
+  defp write_terminal(s, %{"pending_retry_job" => retry} = task, operation, change) do
+    with :not_pending <- hold_terminal(s, task, retry, {:retry, operation}, change),
          {:ok, task} <- resolve_retry(s, task) do
-      write_current_terminal(s, task, change)
+      write_current_terminal(s, task, operation, change)
     end
   end
 
-  defp write_terminal(s, task, change), do: write_current_terminal(s, task, change)
+  defp write_terminal(s, task, operation, change),
+    do: write_current_terminal(s, task, operation, change)
 
-  defp write_current_terminal(s, task, change) do
+  defp write_current_terminal(s, task, operation, change) do
     id = task["job_id"]
 
     case published_job(s, id) do
       {:ok, %{"status" => "queued"}, _code} ->
-        case hold_terminal(s, task, id, :current_job, change) do
+        case hold_terminal(s, task, id, {:current_job, operation}, change) do
           :not_pending -> save_terminal(s, settle(s, task), change)
           result -> result
         end
@@ -917,12 +919,12 @@ defmodule GenAgentServer.Tasks do
     end
   end
 
-  defp hold_terminal(s, task, id, kind, change) do
+  defp hold_terminal(s, task, id, {kind, _operation} = stop, change) do
     jobs = Module.concat(s.server, Jobs)
     token = make_ref()
     hold = {id, kind, token}
 
-    case call(fn -> GenAgentServer.Jobs.hold_task_stop(jobs, id, task["id"], kind, token) end) do
+    case call(fn -> GenAgentServer.Jobs.hold_task_stop(jobs, id, task["id"], stop, token) end) do
       :ok ->
         case save_terminal(s, settle(s, task), change) do
           {:ok, old, new, nil} ->
