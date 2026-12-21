@@ -117,6 +117,60 @@ defmodule GenAgentServer.JobLineageTest do
     assert {:ok, _} = GenAgentServer.submit("e", "hi")
   end
 
+  @tag :tmp_dir
+  test "concurrent scoped runs share a durable parent's fan-out limit", %{tmp_dir: dir} do
+    store = {GenAgentServer.JobStore.File, path: Path.join(dir, "jobs.jsonl")}
+    boot(job_store: store, max_concurrent: 1, max_delegation_children: 2)
+    {:ok, _} = GenAgentServer.start_agent("lead")
+
+    {:ok, scope} =
+      GenAgentServer.Scope.new("lead-runner", %{"personas" => ["p"], "session_agent" => "lead"})
+
+    Process.register(self(), GenAgentServer.FakeBackend.TurnObserver)
+    {:ok, parent} = GenAgentServer.submit("lead", "block:fanout")
+    assert_receive {:backend_turn_started, "fanout", _}, 2_000
+
+    replies =
+      1..8
+      |> Task.async_stream(
+        fn _ -> GenAgentServer.run("child", persona: "p", scope: scope) end,
+        max_concurrency: 8,
+        timeout: 15_000
+      )
+      |> Enum.map(fn {:ok, reply} -> reply end)
+
+    {accepted, refused} = Enum.split_with(replies, &match?({:ok, _}, &1))
+    assert length(accepted) == 2
+    assert refused == List.duplicate({:error, {:delegation_limit, :children, 2}}, 6)
+
+    child_agents =
+      for {:ok, child} <- accepted do
+        assert {:ok,
+                %{
+                  "agent" => name,
+                  "status" => "queued",
+                  "parent_job" => ^parent,
+                  "root_job" => ^parent,
+                  "depth" => 1
+                }} = GenAgentServer.get_job(child)
+
+        name
+      end
+
+    assert Enum.sort(GenAgentServer.list_agents() |> Enum.map(& &1["name"])) ==
+             Enum.sort(["lead" | child_agents])
+
+    assert {:ok, _} = GenAgentServer.cancel(parent)
+    assert {:ok, %{"status" => "interrupted"}} = GenAgentServer.await(parent, 5_000)
+
+    for {:ok, child} <- accepted do
+      assert {:ok, %{"status" => "completed", "parent_job" => ^parent}} =
+               GenAgentServer.await(child, 5_000)
+    end
+
+    wait_until(fn -> Enum.map(GenAgentServer.list_agents(), & &1["name"]) == ["lead"] end)
+  end
+
   test "limits must be non-negative integers" do
     for bad <- ["2", -1, 1.5] do
       assert {:error, _} =

@@ -484,13 +484,18 @@ the job when a job store is configured.
   attempt's message ends in `(delegation_limit)` and the attempt does not
   count. `run` checks `parent_job` and the limits before it starts its
   throwaway agent.
-- The server does not know which job an MCP call comes from, so `parent_job`
-  is stated by the caller. The delegation limits bind only callers that
-  state it; a caller that leaves it out creates a top-level job. How an agent
-  learns its own job id (for example from its prompt) is up to the host.
-  Scoped principals (#153, planned) close this gap by letting the server
-  know a scoped caller's job, so the limits cannot be skipped by leaving
-  `parent_job` out.
+- For server-assigned lineage, configure a scoped principal with
+  [a session agent](mcp-server.md#scoped-principals) and give that token to
+  that agent. While its job runs, `run` and `submit` derive the parent
+  from that job. The caller can omit `parent_job`, or pass the same job
+  ID. Without a running session job, callers can name an eligible parent or
+  omit `parent_job` to submit at the top level.
+- Admission reserves a fan-out slot while a durable write is pending. A
+  refused admission releases the reservation. Each accepted child counts for
+  the life of the parent job and settles independently, including after
+  parent cancellation. Stored lineage remains part of the child record across
+  restarts and after the parent expires, subject to the caller's job visibility.
+  Jobs that were unsettled at restart become `lost` and cannot accept children.
 
 ## Usage and telemetry
 

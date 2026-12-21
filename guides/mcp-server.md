@@ -302,8 +302,9 @@ with this token in its MCP configuration). While that agent runs a job, every
 `submit` or `run` from the principal is a child of that job: the server sets
 `parent_job` itself, so the delegation limits (see [Delegation lineage](library.md#delegation-lineage))
 apply and cannot be skipped by leaving `parent_job` out. Stating a different
-`parent_job` is refused. When the session agent runs no job, calls are
-top-level. The session agent's own jobs are visible to the principal as
+`parent_job` is refused. When the session agent runs no job, calls without
+`parent_job` are top-level and calls with one use the ordinary parent checks.
+The session agent's own jobs are visible to the principal as
 metadata (they are the parents of its jobs); the agent itself is reachable
 only if the scope also selects it.
 
@@ -311,7 +312,7 @@ The server decides by whether the session agent is busy, not by which
 process called. Keep the token in the session agent's configuration only: a
 `run` agent or worker that also holds it would attach its calls to the
 session agent's job (depth 1, so only the fan-out limit binds), and once that
-job ends its calls are top-level with no limits. Under this inference,
+job ends its calls without a parent are top-level. Under this inference,
 delegation depth is effectively 1. A `session_agent` that is not an agent
 name is refused; one that names no existing agent never runs a job, so every
 call is top-level.
