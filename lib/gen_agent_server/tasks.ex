@@ -905,7 +905,8 @@ defmodule GenAgentServer.Tasks do
     with {:ok, outcome} <- one_of(outcome, "outcome", @closed),
          {:ok, note} <- optional(note, "note", @question_bytes),
          {:ok, task} <- fetch_record(s, id, :admin),
-         :ok <- open(task) do
+         :ok <- open(task),
+         :ok <- Manager.task_agent_ready(manager(s), task["agent"], task["incarnation"]) do
       close_while_held(s, task, &closed_task(&1, outcome, note), ack)
     end
   end

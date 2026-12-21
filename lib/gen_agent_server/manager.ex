@@ -26,6 +26,14 @@ defmodule GenAgentServer.Manager do
     ArgumentError -> {:error, :server_unavailable}
   end
 
+  def task_agent_ready(manager, name, incarnation) do
+    case current_incarnation(incarnation_table(manager), {:pending_task_agent, name}) do
+      {:ok, ^incarnation} when is_binary(incarnation) -> {:error, :server_unavailable}
+      {:ok, _} -> :ok
+      {:error, _} = error -> error
+    end
+  end
+
   defp incarnation_table_name(name), do: Module.concat(name, Incarnations)
 
   @impl true
@@ -118,6 +126,11 @@ defmodule GenAgentServer.Manager do
       agent_supervisor: Keyword.get(opts, :agent_supervisor),
       agent_task_supervisor: Keyword.get(opts, :agent_task_supervisor)
     }
+
+    :ets.insert(
+      state.incarnation_table,
+      for({name, _} <- pending_task_agents, do: {{:pending_task_agent, name}, incarnations[name]})
+    )
 
     # Hooks outlives a manager crash (rest_for_one): forget the previous
     # manager's agents before any launch registers new ones, so no inbox
@@ -465,6 +478,7 @@ defmodule GenAgentServer.Manager do
     if known?(s, n) do
       persistent? = Map.has_key?(s.agents, n) or Map.has_key?(s.pending_task_agents, n)
       :ets.delete(s.incarnation_table, n)
+      :ets.delete(s.incarnation_table, {:pending_task_agent, n})
       s = halt(n, s)
       disable_hooks(s, n)
 
@@ -1530,7 +1544,9 @@ defmodule GenAgentServer.Manager do
 
   defp restore_task_agent(s, name) do
     {attrs, pending} = Map.pop!(s.pending_task_agents, name)
-    %{s | pending_task_agents: pending} |> boot_agent(name, attrs) |> notify(name)
+    s = %{s | pending_task_agents: pending} |> boot_agent(name, attrs) |> notify(name)
+    :ets.delete(s.incarnation_table, {:pending_task_agent, name})
+    s
   end
 
   defp personas_extending(s, p),

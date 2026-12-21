@@ -2112,6 +2112,36 @@ defmodule GenAgentServer.TasksCrashTest do
     assert {:error, :task_closed} = Server.task_close(task["id"], "done")
   end
 
+  test "a close cannot commit while its saved agent is awaiting startup", %{
+    tmp_dir: dir
+  } do
+    store = {Server.Store.File, path: Path.join(dir, "state.json")}
+    boot(dir, nil, store: store)
+    %{"id" => id, "agent" => agent} = finish!(start!("first"))
+    assert :ok = stop_supervised(Server)
+
+    pause_before_snapshot = fn %{open: true} ->
+      :sys.suspend(Process.whereis(Server.Manager))
+    end
+
+    boot(dir, nil, store: store, before_list: pause_before_snapshot)
+    manager = Process.whereis(Server.Manager)
+    close = Task.async(fn -> Server.task_close(id, "done") end)
+
+    try do
+      reply = Task.yield(close, 500)
+      assert {:ok, %{"state" => "ready_for_review"}} = Server.task_get(id)
+      assert {:ok, {:error, :server_unavailable}} = reply
+      refute GenAgent.whereis(agent)
+    after
+      :ok = :sys.resume(manager)
+    end
+
+    assert {:ok, _} = Server.get_agent(agent)
+    assert {:ok, %{"state" => "done"}} = Server.task_close(id, "done")
+    assert {:error, {:unknown_agent, ^agent}} = Server.get_agent(agent)
+  end
+
   defp boot_close_with_failed_recovery_read(dir, before_failure \\ fn -> :ok end) do
     test = self()
     fail_read = :atomics.new(1, [])
