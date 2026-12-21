@@ -836,7 +836,8 @@ defmodule GenAgentServer.JobStoreTest do
       try do
         assert Task.await(task, 2000) == {:error, :job_store_unavailable}
         assert System.monotonic_time(:millisecond) - sent < 900
-        assert [{claim_ref, :deadline}] = :ets.tab2list(Writer.claims(writer_name()))
+        table = :ets.whereis(Server.Jobs.table(Server.Jobs))
+        assert [{{^table, claim_ref}, :deadline}] = :ets.tab2list(Writer.claims(writer_name()))
         assert is_reference(claim_ref)
         # The write lands after the refusal; the writer deletes it at once.
         release(writer)
@@ -851,6 +852,46 @@ defmodule GenAgentServer.JobStoreTest do
     assert Server.list_jobs() == []
     assert :ets.info(GenAgentServer.JobStore.Writer.claims(writer_name()), :size) == 0
     assert :sys.get_state(Server.Jobs).accepting == %{}
+  end
+
+  test "a scheduler restart retires abandoned deadline claims on either side of reload", %{
+    opts: opts
+  } do
+    boot(opts)
+    writer = Process.whereis(writer_name())
+    claims = :ets.whereis(Writer.claims(writer_name()))
+    jobs = Process.whereis(Server.Jobs)
+    table = :ets.whereis(Server.Jobs.table(Server.Jobs))
+    early_reply = make_ref()
+    late_reply = make_ref()
+
+    # Start the arbiters without handing either submission to the writer.
+    {_, early_claim} =
+      Writer.start_arbiter(claims, "job_early", {self(), early_reply}, {jobs, table}, 0)
+
+    assert_receive {^early_reply, {:error, :job_store_unavailable}}, 2_000
+    assert {:ok, []} = Writer.load(writer_name())
+    assert :ets.member(claims, early_claim)
+
+    {late_arbiter, _late_claim} =
+      Writer.start_arbiter(claims, "job_late", {self(), late_reply}, {jobs, table}, 1_000)
+
+    late_monitor = Process.monitor(late_arbiter)
+    :erlang.suspend_process(late_arbiter)
+
+    try do
+      capture_log(fn -> crash_jobs() end)
+      assert Process.whereis(writer_name()) == writer
+      assert :ets.info(table) == :undefined
+      refute :ets.member(claims, early_claim)
+    after
+      :erlang.resume_process(late_arbiter)
+    end
+
+    assert_receive {^late_reply, {:error, :job_store_unavailable}}, 2_000
+    assert_receive {:DOWN, ^late_monitor, :process, ^late_arbiter, :normal}, 2_000
+    assert :ets.tab2list(claims) == []
+    assert Server.list_jobs() == []
   end
 
   test "the record of a refused acceptance is deleted with a synced delete", %{

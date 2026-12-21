@@ -368,6 +368,8 @@ writer does anything else). Once the scheduler takes the submit, the job
 store's writer decides the acceptance and answers the caller itself, or a
 deadline process of its own refuses it, so the answer no longer waits on
 the scheduler and a submit is never accepted after its caller's deadline.
+On a scheduler restart, admission claims tied to its discarded job table
+are cleared.
 The accepted job is readable as soon as `submit` returns; the scheduler
 queues it when it catches up. The delete of a refused record is synced too
 (with `delete_durable/2`, where a custom store has it; otherwise `delete/2`),

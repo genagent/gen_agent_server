@@ -318,7 +318,9 @@ defmodule GenAgentServer.Jobs do
             # The delegation slot is reserved now, so concurrent submits
             # cannot overrun the limit; released if the write is refused.
             s = count_child(s, lineage)
-            {arbiter, claim} = Writer.start_arbiter(s.claims_id, id, from, self(), wait)
+
+            {arbiter, claim} =
+              Writer.start_arbiter(s.claims_id, id, from, {self(), s.table_id}, wait)
 
             Writer.accept(s.writer, %{
               id: id,
