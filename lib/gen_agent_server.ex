@@ -128,10 +128,38 @@ defmodule GenAgentServer do
     end
 
     manager = manager(name)
+
+    {agent_store_module, _} =
+      agent_store = Keyword.get(opts, :store, {GenAgentServer.Store.Memory, []})
+
+    agent_writer =
+      if agent_store_module != GenAgentServer.Store.Memory, do: agent_store_writer(name)
+
     {module, _} = store = Keyword.get(opts, :job_store, {GenAgentServer.JobStore.Memory, []})
     writer = if module != GenAgentServer.JobStore.Memory, do: Module.concat(name, JobStore.Writer)
     task_store = opts[:task_store]
     tasks = if task_store, do: Module.concat(name, Tasks)
+
+    # The built-in memory store belongs to the supervisor rather than a child.
+    memory_tasks =
+      case task_store do
+        {GenAgentServer.TaskStore.Memory, args} ->
+          supervisor_table(name, :task_records, fn ->
+            {:ok, ref} = GenAgentServer.TaskStore.Memory.init(args)
+            ref
+          end)
+
+        _ ->
+          nil
+      end
+
+    # The supervisor owns this table so close holds survive a Jobs restart.
+    task_close_table =
+      if tasks do
+        supervisor_table(name, :task_close_holds, fn ->
+          :ets.new(:task_close_holds, [:set, :public])
+        end)
+      end
 
     children = [
       {GenAgentServer.Usage, name: usage_server(name)},
@@ -142,9 +170,12 @@ defmodule GenAgentServer do
       # names free. The task supervisor comes first so agents stop before it.
       {Task.Supervisor, name: Module.concat(name, AgentTasks)},
       {DynamicSupervisor, name: Module.concat(name, Agents), strategy: :one_for_one},
+      {GenAgentServer.Store.Writer, name: agent_writer, store: agent_store},
       {GenAgentServer.Manager,
        opts
        |> Keyword.put(:name, manager)
+       |> Keyword.put(:store_writer, agent_writer)
+       |> Keyword.put(:tasks, tasks)
        |> Keyword.put(:hooks_server, hooks_server(name))
        |> Keyword.put(:agent_supervisor, Module.concat(name, Agents))
        |> Keyword.put(:agent_task_supervisor, Module.concat(name, AgentTasks))},
@@ -166,6 +197,7 @@ defmodule GenAgentServer do
          name: jobs(name),
          writer: writer,
          tasks: tasks,
+         task_close_table: task_close_table,
          manager: manager,
          usage: usage_server(name)
        )}
@@ -178,11 +210,65 @@ defmodule GenAgentServer do
           children ++
             [
               {GenAgentServer.Tasks,
-               name: tasks, store: task_store, server: name, report_tool: report_tool}
+               name: tasks,
+               store: task_store,
+               store_ref: memory_tasks,
+               server: name,
+               report_tool: report_tool}
             ],
         else: children
 
     Supervisor.init(children, strategy: :rest_for_one)
+  end
+
+  defp agent_store_writer(server) do
+    name = Module.concat(server, Store.Writer)
+
+    # A live supervisor upgrade cannot start a newly added child.
+    if Process.whereis(Module.concat(server, AgentTasks)) do
+      with pid when is_pid(pid) <- Process.whereis(name),
+           {:links, links} <- Process.info(pid, :links),
+           true <- self() in links do
+        name
+      else
+        _ -> nil
+      end
+    else
+      name
+    end
+  end
+
+  # OTP calls init/1 again during a live supervisor code change. Keep the
+  # original table in the child specs so an eventual child restart reuses it.
+  defp supervisor_table(server, kind, create) do
+    owner = self()
+
+    tables =
+      Enum.filter(:ets.all(), fn table ->
+        :ets.info(table, :owner) == owner and :ets.info(table, :name) == kind
+      end)
+
+    case tables do
+      [] -> create.()
+      [table] -> table
+      tables -> active_task_table(server, kind, tables)
+    end
+  end
+
+  defp active_task_table(server, kind, tables) do
+    {child, field} =
+      case kind do
+        :task_records -> {Module.concat(server, Tasks), :ref}
+        :task_close_holds -> {jobs(server), :task_close_table}
+      end
+
+    table = child |> :sys.get_state(1_000) |> Map.fetch!(field)
+
+    if table in tables do
+      table
+    else
+      raise ArgumentError, "cannot identify the active #{kind} table for #{inspect(server)}"
+    end
   end
 
   # ------------------------------------------------------------- personas

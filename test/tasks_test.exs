@@ -1725,6 +1725,36 @@ end
 
 defmodule GenAgentServer.TasksMemoryTest do
   use GenAgentServer.TasksCase, store: :memory
+
+  test "selecting tasks for a completed job only copies matching records from ETS" do
+    store = Server.TaskStore.Memory
+    {:ok, ref} = store.init([])
+    matching = %{"id" => "target", "job_id" => "job_target", "updated_at" => "2026-01-01"}
+    unrelated = %{matching | "id" => "unrelated", "job_id" => "job_unrelated"}
+    :ok = store.commit(ref, matching, [])
+    :ok = store.commit(ref, unrelated, [])
+
+    reader =
+      Task.async(fn ->
+        receive do
+          :list_tasks -> store.list(ref, %{job_id: "job_target"})
+        end
+      end)
+
+    pid = reader.pid
+    session = :trace.session_create(:task_store_selection, self(), [])
+    :trace.process(session, pid, true, [:call])
+    :trace.function(session, {:ets, :select, 2}, [{:_, [], [{:return_trace}]}], [:local])
+
+    try do
+      send(pid, :list_tasks)
+      assert {:ok, [^matching]} = Task.await(reader)
+      assert_receive {:trace, ^pid, :return_from, {:ets, :select, 2}, [^matching]}, 1_000
+    after
+      :trace.session_destroy(session)
+      :ok = store.close(ref)
+    end
+  end
 end
 
 defmodule GenAgentServer.TasksSQLiteTest do

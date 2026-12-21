@@ -393,6 +393,24 @@ defmodule GenAgentServer.CrashingTaskStore do
   def close({db, _, _, _}), do: SQLite.close(db)
 end
 
+defmodule GenAgentServer.FailingAgentStore do
+  @behaviour GenAgentServer.Store
+  alias GenAgentServer.Store.File
+
+  @impl true
+  def init(opts) do
+    with {:ok, path} <- File.init(opts), do: {:ok, {path, Keyword.fetch!(opts, :before_save)}}
+  end
+
+  @impl true
+  def load({path, _before_save}), do: File.load(path)
+
+  @impl true
+  def save({path, before_save}, state) do
+    with :ok <- before_save.(state), do: File.save(path, state)
+  end
+end
+
 defmodule GenAgentServer.TasksCrashTest do
   use ExUnit.Case, async: false
 
@@ -2016,6 +2034,537 @@ defmodule GenAgentServer.TasksCrashTest do
     assert {:ok, %{"started_at" => nil}} = Server.await(task["job_id"], 5_000)
     assert {:ok, %{"state" => "stopped"}} = Server.task_get(task["id"])
     {task, busy}
+  end
+
+  test "a server restart keeps a closed task's agent unavailable while retirement is retried", %{
+    tmp_dir: dir
+  } do
+    test = self()
+
+    pause_close = fn
+      %{"state" => "done"}, _events ->
+        send(test, :close_committed)
+
+        receive do
+          {:EXIT, _supervisor, :shutdown} -> exit(:shutdown)
+        end
+
+      _, _events ->
+        :ok
+    end
+
+    path = Path.join(dir, "state.json")
+    store = {Server.Store.File, path: path}
+    boot(dir, {:after_write, pause_close}, store: store)
+    task = finish!(start!("first"))
+    agent = task["agent"]
+    open_agent = finish!(start!("still open", runner_access: true))["agent"]
+    close = Task.async(fn -> catch_exit(Server.task_close(task["id"], "done")) end)
+    assert_receive :close_committed, 1_000
+    assert {:ok, _} = Server.get_agent(agent)
+    assert :ok = stop_supervised(Server)
+    Task.await(close)
+
+    id = task["id"]
+    failed = :atomics.new(1, [])
+
+    boot(dir, nil,
+      store: store,
+      before_read: fn
+        ^id ->
+          if :atomics.exchange(failed, 1, 1) == 0 do
+            send(test, {:reading_closed_task, self()})
+
+            receive do
+              :fail_closed_read -> {:error, :disk}
+            after
+              5_000 -> flunk("the closed task read was not released")
+            end
+          else
+            :ok
+          end
+
+        _ ->
+          :ok
+      end
+    )
+
+    assert_receive {:reading_closed_task, tasks}, 1_000
+
+    try do
+      assert {:error, {:unknown_agent, ^agent}} = Server.get_agent(agent)
+      assert {:error, {:unknown_agent, ^agent}} = Server.submit(agent, "after close")
+      assert {:ok, _} = Server.get_agent(open_agent, role: :runner)
+    after
+      send(tasks, :fail_closed_read)
+    end
+
+    assert {:ok, %{"state" => "done"}} = Server.task_get(task["id"])
+
+    wait_for(
+      fn ->
+        {:ok, %{"agents" => agents}} = Server.Store.File.load(path)
+        not Map.has_key?(agents, agent)
+      end,
+      400
+    )
+
+    assert {:error, :task_closed} = Server.task_close(task["id"], "done")
+  end
+
+  test "a close cannot commit while its saved agent is awaiting startup", %{
+    tmp_dir: dir
+  } do
+    store = {Server.Store.File, path: Path.join(dir, "state.json")}
+    boot(dir, nil, store: store)
+    %{"id" => id, "agent" => agent} = finish!(start!("first"))
+    assert :ok = stop_supervised(Server)
+
+    pause_before_snapshot = fn %{open: true} ->
+      :sys.suspend(Process.whereis(Server.Manager))
+    end
+
+    boot(dir, nil, store: store, before_list: pause_before_snapshot)
+    manager = Process.whereis(Server.Manager)
+    close = Task.async(fn -> Server.task_close(id, "done") end)
+
+    try do
+      reply = Task.yield(close, 500)
+      assert {:ok, %{"state" => "ready_for_review"}} = Server.task_get(id)
+      assert {:ok, {:error, :server_unavailable}} = reply
+      refute GenAgent.whereis(agent)
+    after
+      :ok = :sys.resume(manager)
+    end
+
+    assert {:ok, _} = Server.get_agent(agent)
+    assert {:ok, %{"state" => "done"}} = Server.task_close(id, "done")
+    assert {:error, {:unknown_agent, ^agent}} = Server.get_agent(agent)
+  end
+
+  defp boot_close_with_failed_recovery_read(dir, checkpoint \\ :after_write) do
+    test = self()
+    fail_read = :atomics.new(1, [])
+
+    pause_close = fn
+      %{"state" => "done"}, _events ->
+        :atomics.put(fail_read, 1, 1)
+        send(test, {:close_paused, self()})
+
+        receive do
+          {:EXIT, _supervisor, :shutdown} -> exit(:shutdown)
+        end
+
+      _, _events ->
+        :ok
+    end
+
+    before_read = fn id ->
+      if :atomics.exchange(fail_read, 1, 0) == 1 do
+        send(test, {:retirement_read_failed, id, self()})
+
+        receive do
+          :fail_recovery_read -> {:error, :disk}
+        after
+          5_000 -> flunk("the first recovery read was not released")
+        end
+      else
+        :ok
+      end
+    end
+
+    boot(dir, {checkpoint, pause_close}, before_read: before_read)
+  end
+
+  test "a Jobs restart holds later work while a committed close is being recovered", %{
+    tmp_dir: dir
+  } do
+    boot_close_with_failed_recovery_read(dir)
+
+    %{"id" => id, "agent" => agent} = finish!(start!("first"))
+    jobs = Process.whereis(Server.Jobs)
+    manager = Process.whereis(Server.Manager)
+    close = Task.async(fn -> catch_exit(Server.task_close(id, "done")) end)
+    assert_receive {:close_paused, tasks}, 1_000
+    assert {:ok, _} = Server.get_agent(agent)
+
+    monitor = Process.monitor(tasks)
+    Process.exit(jobs, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^tasks, _}, 1_000
+    Task.await(close)
+
+    assert_receive {:retirement_read_failed, ^id, recovered_tasks}, 1_000
+    assert recovered_tasks != tasks
+    assert Process.whereis(Server.Jobs) != jobs
+    assert Process.whereis(Server.Manager) == manager
+
+    pending =
+      try do
+        assert {:ok, _} = Server.get_agent(agent)
+        assert {:ok, pending} = Server.submit(agent, "after close")
+        assert {:ok, %{"status" => "queued", "started_at" => nil}} = Server.get_job(pending)
+        pending
+      after
+        send(recovered_tasks, :fail_recovery_read)
+      end
+
+    assert {:ok, %{"status" => "failed", "started_at" => nil}} = Server.await(pending, 3_000)
+    assert {:ok, %{"state" => "done"}} = Server.task_get(id)
+    assert {:error, {:unknown_agent, ^agent}} = Server.get_agent(agent)
+  end
+
+  test "a Jobs restart releases a close hold when the close did not commit", %{tmp_dir: dir} do
+    boot_close_with_failed_recovery_read(dir, :before_write)
+    %{"id" => id, "agent" => agent} = finish!(start!("first"))
+    close = Task.async(fn -> catch_exit(Server.task_close(id, "done")) end)
+    assert_receive {:close_paused, tasks}, 1_000
+    monitor = Process.monitor(tasks)
+
+    Process.exit(Process.whereis(Server.Jobs), :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^tasks, _}, 1_000
+    Task.await(close)
+    assert_receive {:retirement_read_failed, ^id, recovered_tasks}, 1_000
+
+    pending =
+      try do
+        assert {:ok, pending} = Server.submit(agent, "while recovering")
+        assert {:ok, %{"status" => "queued", "started_at" => nil}} = Server.get_job(pending)
+        pending
+      after
+        send(recovered_tasks, :fail_recovery_read)
+      end
+
+    assert {:ok, %{"status" => "completed", "started_at" => started_at}} =
+             Server.await(pending, 3_000)
+
+    assert is_binary(started_at)
+    assert {:ok, %{"state" => "ready_for_review"}} = Server.task_get(id)
+    assert {:ok, _} = Server.get_agent(agent)
+  end
+
+  test "a Jobs restart after a supervisor code change recovers an in-memory close" do
+    start_supervised!({Server, opts()})
+    %{"id" => id, "agent" => agent} = finish!(start!("first"))
+    incarnation = Server.agent_incarnation(agent)
+    jobs = Process.whereis(Server.Jobs)
+    tasks = Process.whereis(Server.Tasks)
+    monitor = Process.monitor(tasks)
+    close_table = :sys.get_state(jobs).task_close_table
+    task_table = :sys.get_state(tasks).ref
+
+    # Leave the hold and the committed record, before the close worker starts.
+    :sys.replace_state(tasks, fn s ->
+      {:ok, record} = s.mod.get(s.ref, id)
+      token = make_ref()
+      :ok = Server.Jobs.hold_task_close(jobs, id, agent, incarnation, token)
+
+      closed =
+        Map.merge(record, %{
+          "state" => "done",
+          "outcome" => "done",
+          "closed_at" => DateTime.utc_now() |> DateTime.to_iso8601()
+        })
+
+      :ok = s.mod.commit(s.ref, closed, [])
+      s
+    end)
+
+    supervisor = Process.whereis(Server)
+
+    # Model an earlier reinitialization that left a stale table for each kind.
+    task_table = use_later_table(supervisor, :task_records, :ordered_set, task_table)
+    close_table = use_later_table(supervisor, :task_close_holds, :set, close_table)
+    :sys.replace_state(tasks, fn state -> %{state | ref: task_table} end)
+    :sys.replace_state(jobs, fn state -> %{state | task_close_table: close_table} end)
+
+    assert :ok = :sys.suspend(supervisor)
+
+    try do
+      assert :ok = :sys.change_code(supervisor, :supervisor, :previous, [])
+      assert :ok = :sys.change_code(supervisor, :supervisor, :previous, [])
+    after
+      :ok = :sys.resume(supervisor)
+    end
+
+    Process.exit(jobs, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^tasks, _}, 1_000
+    restarted()
+
+    assert {:ok, %{"state" => "done"}} = Server.task_get(id)
+    assert :sys.get_state(Server.Jobs).task_close_table == close_table
+    assert :sys.get_state(Server.Tasks).ref == task_table
+    wait_for(fn -> Server.get_agent(agent) == {:error, {:unknown_agent, agent}} end, 400)
+  end
+
+  defp use_later_table(supervisor, name, type, original) do
+    test = self()
+
+    :sys.replace_state(supervisor, fn state ->
+      duplicate = :ets.new(name, [type, :public])
+      [stale, active] = Enum.filter(:ets.all(), &(&1 in [original, duplicate]))
+
+      if active != original, do: :ets.insert(active, :ets.tab2list(original))
+      :ets.delete_all_objects(stale)
+      Process.put({Server, Server, name}, stale)
+      send(test, {:active_table, name, active})
+      state
+    end)
+
+    assert_receive {:active_table, ^name, active}, 1_000
+    active
+  end
+
+  test "a close hold interrupts the running job before recovery retires the agent", %{
+    tmp_dir: dir
+  } do
+    boot_close_with_failed_recovery_read(dir)
+
+    %{"id" => id, "agent" => agent, "job_id" => job} = start!("slow:30000")
+    wait_for(fn -> match?({:ok, %{"status" => "running"}}, Server.get_job(job)) end)
+    incarnation = Server.agent_incarnation(agent)
+    jobs = Process.whereis(Server.Jobs)
+    manager = Process.whereis(Server.Manager)
+    close = Task.async(fn -> catch_exit(Server.task_close(id, "done")) end)
+    assert_receive {:close_paused, tasks}, 1_000
+    trace_session = :trace.session_create(:task_close_recovery, self(), [])
+    assert :ok = :sys.suspend(manager)
+
+    try do
+      :trace.process(trace_session, jobs, true, [:receive, :send])
+      Process.exit(tasks, :kill)
+      assert_receive {:retirement_read_failed, ^id, recovered_tasks}, 1_000
+      assert recovered_tasks != tasks
+
+      # Queue the fallback before returning the error that schedules the hold retry.
+      send(recovered_tasks, {:recover_closed_agent, id, agent, incarnation})
+      send(recovered_tasks, :fail_recovery_read)
+
+      assert_receive {:trace, ^jobs, :receive,
+                      {:"$gen_cast",
+                       {:retire_closed_task_agent, ^recovered_tasks, ^id, ^agent, ^incarnation}}},
+                     1_000
+
+      :sys.get_state(jobs)
+      trace = :trace.delivered(trace_session, jobs)
+      assert_receive {:trace_delivered, ^jobs, ^trace}, 1_000
+
+      refute_received {:trace, ^jobs, :send,
+                       {:"$gen_cast", {:retire_task_agent, ^agent, ^incarnation}}, _manager}
+    after
+      :ok = :sys.resume(manager)
+      :trace.session_destroy(trace_session)
+    end
+
+    Task.await(close)
+    assert {:ok, %{"status" => "interrupted"}} = Server.await(job, 2_000)
+    wait_for(fn -> Server.get_agent(agent) == {:error, {:unknown_agent, agent}} end, 400)
+    assert {:ok, %{"state" => "done"}} = Server.task_get(id)
+    assert Process.whereis(Server.Jobs) == jobs
+  end
+
+  test "close recovery keeps an agent that was recreated under the task's name", %{tmp_dir: dir} do
+    test = self()
+    store = {Server.Store.File, path: Path.join(dir, "state.json")}
+    boot(dir, nil, store: store)
+    task = finish!(start!("first"))
+    id = task["id"]
+    agent = task["agent"]
+    original = Server.agent_incarnation(agent)
+    open_id = finish!(start!("still open"))["id"]
+    assert :ok = stop_supervised(Server)
+
+    # Leave a committed close on disk with its original agent still registered
+    # in the saved definitions so recovery captures the old incarnation.
+    {:ok, db} = Server.TaskStore.SQLite.init(path: Path.join(dir, "tasks.db"))
+    assert {:ok, record} = Server.TaskStore.SQLite.get(db, id)
+
+    closed =
+      Map.merge(record, %{
+        "state" => "dropped",
+        "outcome" => "dropped",
+        "closed_at" => DateTime.utc_now() |> DateTime.to_iso8601()
+      })
+
+    assert :ok = Server.TaskStore.SQLite.commit(db, closed, [])
+    assert :ok = Server.TaskStore.SQLite.close(db)
+
+    boot(dir, nil,
+      store: store,
+      before_read: fn
+        ^id ->
+          send(test, {:checking_closed_task, self()})
+
+          receive do
+            :read_closed_task -> :ok
+          after
+            5_000 ->
+              send(test, :closed_read_timed_out)
+              {:error, :test_timeout}
+          end
+
+        ^open_id ->
+          send(test, :checked_open_task)
+          :ok
+
+        _ ->
+          :ok
+      end
+    )
+
+    assert_receive {:checking_closed_task, tasks}, 1_000
+    assert Server.agent_incarnation(agent) == original
+    assert :ok = Server.stop_agent(agent)
+    assert {:ok, _} = Server.start_agent(agent, persona: "worker")
+    replacement = Server.agent_incarnation(agent)
+    assert is_binary(replacement) and replacement != original
+    manager = Process.whereis(Server.Manager)
+    :erlang.trace(manager, true, [:receive])
+
+    try do
+      send(tasks, :read_closed_task)
+
+      assert_receive {:trace, ^manager, :receive,
+                      {:"$gen_cast", {:retire_task_agent, ^agent, ^original}}},
+                     1_000
+
+      refute_received :closed_read_timed_out
+      :sys.get_state(tasks)
+      refute_received :checked_open_task
+      assert Server.agent_incarnation(agent) == replacement
+    after
+      :erlang.trace(manager, false, [:receive])
+    end
+  end
+
+  test "agent retirement is persisted after a temporary file store failure", %{tmp_dir: dir} do
+    test = self()
+    failing = :atomics.new(1, [])
+    path = Path.join(dir, "state.json")
+
+    before_save = fn %{"agents" => agents} ->
+      if map_size(agents) == 0 and :atomics.get(failing, 1) == 1 do
+        send(test, :retirement_save_failed)
+        {:error, :disk}
+      else
+        :ok
+      end
+    end
+
+    store = {GenAgentServer.FailingAgentStore, path: path, before_save: before_save}
+    boot(dir, nil, store: store)
+    task = finish!(start!("first"))
+    agent = task["agent"]
+    :atomics.put(failing, 1, 1)
+
+    assert {:ok, _} = Server.task_close(task["id"], "done")
+    assert_receive :retirement_save_failed, 1_000
+    assert {:error, {:unknown_agent, ^agent}} = Server.get_agent(agent)
+    assert {:ok, %{"agents" => %{^agent => _}}} = Server.Store.File.load(path)
+    :atomics.put(failing, 1, 0)
+
+    wait_for(
+      fn ->
+        match?(
+          {:ok, %{"agents" => agents}} when map_size(agents) == 0,
+          Server.Store.File.load(path)
+        )
+      end,
+      400
+    )
+  end
+
+  test "a paused retirement retry leaves Manager responsive and preserves write order", %{
+    tmp_dir: dir
+  } do
+    test = self()
+    attempt = :atomics.new(1, [])
+    path = Path.join(dir, "state.json")
+
+    before_save = fn %{"agents" => agents} ->
+      case {Map.keys(agents), :atomics.get(attempt, 1)} do
+        {["unrelated"], 1} ->
+          :atomics.put(attempt, 1, 2)
+          {:error, :disk}
+
+        {["unrelated"], 2} ->
+          :atomics.put(attempt, 1, 3)
+          send(test, {:retirement_retry, self()})
+
+          receive do
+            :finish_retry -> :ok
+          after
+            5_000 -> flunk("the retirement retry was not released")
+          end
+
+        _ ->
+          :ok
+      end
+    end
+
+    store = {Server.FailingAgentStore, path: path, before_save: before_save}
+    boot(dir, nil, store: store)
+    assert {:ok, _} = Server.start_agent("unrelated", persona: "worker")
+    task = finish!(start!("first"))
+    :atomics.put(attempt, 1, 1)
+    assert {:ok, %{"state" => "done"}} = Server.task_close(task["id"], "done")
+    assert_receive {:retirement_retry, saver}, 2_000
+
+    labels = %{"group" => "new"}
+    update = Task.async(fn -> Server.update_agent("unrelated", %{"labels" => labels}) end)
+
+    read =
+      Task.async(fn ->
+        wait_for(fn ->
+          match?({:ok, %{"labels" => ^labels}}, Server.get_agent("unrelated"))
+        end)
+      end)
+
+    try do
+      assert {:ok, :ok} = Task.yield(read, 1_000)
+      assert Task.yield(update, 0) == nil
+
+      manager = Process.whereis(Server.Manager)
+      assert :ok = :sys.suspend(manager)
+
+      try do
+        send(saver, :finish_retry)
+        assert {:ok, {:ok, %{"labels" => ^labels}}} = Task.yield(update, 1_000)
+      after
+        :ok = :sys.resume(manager)
+      end
+    after
+      send(saver, :finish_retry)
+    end
+
+    assert {:ok, %{"agents" => %{"unrelated" => %{"labels" => ^labels}} = agents}} =
+             Server.Store.File.load(path)
+
+    refute Map.has_key?(agents, task["agent"])
+  end
+
+  test "a live upgrade retains Manager's existing store handle", %{tmp_dir: dir} do
+    path = Path.join(dir, "state.json")
+    boot(dir, nil, store: {Server.Store.File, path: path})
+    assert {:ok, _} = Server.start_agent("unrelated", persona: "worker")
+    manager = Process.whereis(Server.Manager)
+
+    :sys.replace_state(manager, fn s ->
+      s
+      |> Map.drop([:store_writer, :session_writes])
+      |> Map.put(:store, {Server.Store.File, path})
+    end)
+
+    assert :ok = :sys.suspend(manager)
+
+    try do
+      assert :ok = :sys.change_code(manager, Server.Manager, :previous, [])
+    after
+      :ok = :sys.resume(manager)
+    end
+
+    assert {:ok, _} = Server.put_persona("added", %{})
+    assert {:ok, %{"personas" => %{"added" => _}}} = Server.Store.File.load(path)
+    assert Process.whereis(Server.Manager) == manager
   end
 
   # Finding 2: the binding outlives a restart when the agents are saved.
