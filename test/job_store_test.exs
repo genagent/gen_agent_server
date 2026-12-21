@@ -1092,7 +1092,6 @@ defmodule GenAgentServer.JobStoreTest do
     assert_receive {:saving, writer}, 2000
     [id] = Map.keys(:sys.get_state(Server.Jobs).accepting)
     jobs = Process.whereis(Server.Jobs)
-    assert_runner_cancel_stops_at_missing_row(jobs, id)
     :sys.suspend(jobs)
 
     canceller =
@@ -1127,21 +1126,23 @@ defmodule GenAgentServer.JobStoreTest do
     assert :ets.info(GenAgentServer.JobStore.Writer.claims(writer_name()), :size) == 0
   end
 
-  defp assert_runner_cancel_stops_at_missing_row(jobs, id) do
+  test "a missing runner authorization row cannot enter unrestricted cancellation", %{opts: opts} do
+    boot(opts)
+    jobs = Process.whereis(Server.Jobs)
+    id = "job_missing"
     handler = {Server.Jobs, :handle_call, 3}
     pattern = [{[{:cancel, id}, :_, :_], [], []}]
-
-    assert 1 = :erlang.trace_pattern(handler, pattern, [:local])
+    session = :trace.session_create(:runner_cancel, self(), [])
 
     try do
-      assert 1 = :erlang.trace(jobs, true, [:call])
+      assert 1 = :trace.function(session, handler, pattern, [:local])
+      assert 1 = :trace.process(session, jobs, true, [:call])
       assert {:error, {:unknown_job, ^id}} = Server.cancel(id, actor: :runner)
-      trace = :erlang.trace_delivered(jobs)
+      trace = :trace.delivered(session, jobs)
       assert_receive {:trace_delivered, ^jobs, ^trace}, 1_000
       refute_received {:trace, ^jobs, :call, {Server.Jobs, :handle_call, [{:cancel, ^id}, _, _]}}
     after
-      :erlang.trace(jobs, false, [:call])
-      :erlang.trace_pattern(handler, false, [:local])
+      :trace.session_destroy(session)
     end
   end
 
