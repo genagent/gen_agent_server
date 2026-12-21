@@ -36,6 +36,20 @@ defmodule GenAgentServerTest do
     end
   end
 
+  defp await_runner_reach_call(manager, caller, attempts \\ 200) do
+    {:messages, messages} = Process.info(manager, :messages)
+
+    queued? =
+      Enum.any?(messages, &match?({:"$gen_call", {^caller, _}, :runner_incarnations}, &1))
+
+    if not queued? and attempts > 0 do
+      Process.sleep(5)
+      await_runner_reach_call(manager, caller, attempts - 1)
+    else
+      assert queued?
+    end
+  end
+
   defp blocked_job(agent, opts \\ []) do
     assert {:ok, _} = GenAgentServer.start_agent(agent, opts)
     assert {:ok, id} = GenAgentServer.submit(agent, "block:" <> agent)
@@ -163,6 +177,70 @@ defmodule GenAgentServerTest do
       assert {:error, {:unknown_job, ^revoked}} = Task.await(wait)
       refute waiter_pending?(revoked)
       refute waiter_pending?(held)
+    end
+
+    test "runner snapshots exclude a job that expires during the final reach lookup" do
+      held = blocked_job("held", runner_access: true)
+      assert {:ok, _} = GenAgentServer.start_agent("finished", runner_access: true)
+      assert {:ok, owned} = GenAgentServer.submit("finished", "block:owned", actor: :runner)
+      assert_receive {:backend_turn_started, "owned", _}, 1_000
+
+      wait =
+        Task.async(fn ->
+          GenAgentServer.await_many([held, owned], :any, 5_000, actor: :runner)
+        end)
+
+      await_waiter_count(held, 1)
+      manager = Process.whereis(GenAgentServer.Manager)
+      :ok = :sys.suspend(manager)
+
+      try do
+        assert {:ok, _} = GenAgentServer.cancel(owned)
+        await_runner_reach_call(manager, wait.pid)
+        send(GenAgentServer.Jobs, :sweep)
+        GenAgentServer.capacity()
+        assert {:error, {:unknown_job, ^owned}} = GenAgentServer.get_job(owned)
+      after
+        :ok = :sys.resume(manager)
+      end
+
+      assert {:error, {:unknown_job, ^owned}} = Task.await(wait)
+    end
+
+    test "a scoped job and its lineage share one final reach lookup" do
+      parent = blocked_job("parent", runner_access: true)
+      assert {:ok, _} = GenAgentServer.start_agent("child", runner_access: true)
+      assert {:ok, scope} = GenAgentServer.Scope.new("batch", %{"agents" => ["parent", "child"]})
+
+      assert {:ok, child} =
+               GenAgentServer.submit("child", "done", parent_job: parent, scope: scope)
+
+      assert {:ok, %{"status" => "completed"}} = GenAgentServer.await(child, 5_000)
+
+      wait =
+        Task.async(fn ->
+          receive do
+            :read -> GenAgentServer.RunnerView.await_many([child], :all, 0, scope: scope)
+          end
+        end)
+
+      caller = wait.pid
+      assert 1 = :erlang.trace(caller, true, [:send])
+      send(caller, :read)
+
+      assert {:ok, [%{"id" => ^child, "parent_job" => ^parent, "root_job" => ^parent}]} =
+               Task.await(wait)
+
+      trace = :erlang.trace_delivered(:all)
+      assert_receive {:trace_delivered, :all, ^trace}, 1_000
+
+      for _ <- 1..2 do
+        assert_received {:trace, ^caller, :send,
+                         {:"$gen_call", _, {:scoped_incarnations, ^scope}}, _}
+      end
+
+      refute_received {:trace, ^caller, :send, {:"$gen_call", _, {:scoped_incarnations, ^scope}},
+                       _}
     end
   end
 

@@ -86,10 +86,7 @@ defmodule GenAgentServer.RunnerView do
   @doc "Wait for a job set and project its snapshots for the caller."
   def await_many(ids, mode, timeout \\ 300_000, opts \\ []) do
     with {:ok, opts, view} <- read_opts(opts),
-         {:ok, jobs} <- GenAgentServer.await_many(ids, mode, timeout, facade_opts(opts)) do
-      ids = for job <- jobs, key <- ~w(parent_job root_job), id = job[key], is_binary(id), do: id
-      visible = ids |> Enum.uniq() |> GenAgentServer.visible_job_ids(opts) |> MapSet.new()
-
+         {:ok, jobs, visible} <- GenAgentServer.await_many_with_lineage(ids, mode, timeout, opts) do
       {:ok,
        Enum.map(jobs, fn job ->
          job |> job_details(opts, visible) |> GenAgentServer.JobView.apply(view)
