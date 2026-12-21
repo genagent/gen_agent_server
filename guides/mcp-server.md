@@ -714,8 +714,9 @@ new report key), otherwise close the task and start another with a new
 `idempotency_key`. An accepted job may still run if the server stops before
 answering. `task_close` stops the agent. On startup, saved task agents wait
 for the task-store check before they launch. A committed close removes the
-matching agent definition before it can run again. Retry `task_close` if the
-agent is still starting and the tool returns `server_unavailable`.
+matching agent definition before it can run again. If `task_close` says the
+server did not answer in time and the outcome is unknown, read the task with
+`task_get` before retrying.
 
 A task belongs to the agent launch it created. A later agent with the same name
 gives no access to the task, takes no `task_message` and is not stopped by
