@@ -1133,6 +1133,60 @@ defmodule GenAgentServer.TasksCrashTest do
              Server.task_get(task["id"])
   end
 
+  test "a linked retry uses the published job while Jobs is suspended", %{tmp_dir: dir} do
+    boot(dir, nil, max_concurrent: 1)
+    {task, _busy} = stopped_before_first_turn()
+    id = task["id"]
+    assert {:ok, %{"job_id" => retry}} = Server.task_message(id, "retry")
+    jobs = Process.whereis(Server.Jobs)
+    :ok = :sys.suspend(jobs)
+
+    try do
+      reader =
+        Task.async(fn ->
+          assert {:ok, %{"job_id" => ^retry}} = Server.task_get(id)
+
+          assert {:ok, %{"last_report" => "progress"}} =
+                   Server.task_update(id, report: "progress")
+
+          assert {:ok, [_]} = Server.task_list()
+        end)
+
+      assert {:ok, _} = Task.yield(reader, 500)
+    after
+      :ok = :sys.resume(jobs)
+    end
+  end
+
+  test "a repeated task start reads an already published retry outcome", %{tmp_dir: dir} do
+    boot(dir, nil, max_concurrent: 1)
+    {task, busy} = stopped_before_first_turn(idempotency_key: "repeated")
+    assert {:ok, %{"job_id" => retry}} = Server.task_message(task["id"], "retry")
+    tasks = Process.whereis(Server.Tasks)
+    :ok = :sys.suspend(tasks)
+
+    reader =
+      try do
+        reader = Task.async(fn -> start!("first", idempotency_key: "repeated") end)
+
+        wait_for(fn ->
+          {:messages, messages} = Process.info(tasks, :messages)
+          Enum.any?(messages, &match?({:"$gen_call", _, {:start, _}}, &1))
+        end)
+
+        assert {:ok, _} = Server.cancel(busy)
+        assert {:ok, %{"status" => "completed"}} = Server.await(retry, 5_000)
+        reader
+      after
+        :ok = :sys.resume(tasks)
+      end
+
+    assert %{"job_id" => ^retry, "state" => "ready_for_review", "last_report" => report} =
+             Task.await(reader)
+
+    assert report =~ "retry"
+  end
+
   test "a completion survives the first task read failing after the retry was evicted", %{
     tmp_dir: dir
   } do
@@ -1256,10 +1310,10 @@ defmodule GenAgentServer.TasksCrashTest do
     end
   end
 
-  defp stopped_before_first_turn do
+  defp stopped_before_first_turn(opts \\ []) do
     {:ok, _} = Server.start_agent("other", persona: "worker")
     {:ok, busy} = Server.submit("other", "slow:30000")
-    task = start!("first")
+    task = start!("first", opts)
     {:ok, _} = Server.cancel(task["job_id"])
     assert {:ok, %{"started_at" => nil}} = Server.await(task["job_id"], 5_000)
     assert {:ok, %{"state" => "stopped"}} = Server.task_get(task["id"])

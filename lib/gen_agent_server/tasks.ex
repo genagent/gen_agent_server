@@ -287,8 +287,11 @@ defmodule GenAgentServer.Tasks do
          :ok <- parent(s, spec.fields["parent_id"]) do
       launch(s, spec)
     else
-      {:existing, task} -> {:ok, public(s, settle(s, task), :admin)}
-      error -> error
+      {:existing, task} ->
+        with {:ok, task} <- resolve_retry(s, task), do: {:ok, public(s, settle(s, task), :admin)}
+
+      error ->
+        error
     end
   end
 
@@ -1396,6 +1399,15 @@ defmodule GenAgentServer.Tasks do
     end
   end
 
+  defp reconcile_retry(s, %{"pending_retry_job" => id, "job_id" => id} = task) do
+    reconcile_retry(s, task, id, fn ->
+      case GenAgentServer.job_record(id, server: s.server) do
+        {job, code} -> {:ok, job, code}
+        nil -> :missing
+      end
+    end)
+  end
+
   defp reconcile_retry(s, %{"pending_retry_job" => id} = task) do
     jobs = Module.concat(s.server, Jobs)
 
@@ -1471,7 +1483,16 @@ defmodule GenAgentServer.Tasks do
 
   # Keep the retry marker until the same write records the previous job.
   # Startup and delayed recovery can then retry the whole transition.
-  defp retire_unsubmitted_retry(s, task) do
+  defp retire_unsubmitted_retry(s, %{"pending_retry_job" => retry} = task) do
+    # A caller queued during the failed write can run ahead of the cache handler.
+    receive do
+      {:retry_previous_job, ^retry, previous} -> save_previous_retry(s, task, previous)
+    after
+      0 -> observe_previous_retry(s, task)
+    end
+  end
+
+  defp observe_previous_retry(s, task) do
     case finished(s, task["job_id"]) do
       {job, code} ->
         previous = %{
@@ -1481,14 +1502,7 @@ defmodule GenAgentServer.Tasks do
           outcome: {retry_outcome_job(task, job), code}
         }
 
-        case apply_retry_outcome(s, task, previous) do
-          {:ok, _} = saved ->
-            saved
-
-          {:error, _} = error ->
-            send(self(), {:retry_previous_job, task["pending_retry_job"], previous})
-            error
-        end
+        save_previous_retry(s, task, previous)
 
       nil ->
         if is_nil(job(s, task["job_id"])) do
@@ -1496,6 +1510,20 @@ defmodule GenAgentServer.Tasks do
         else
           forget_retry(s, task)
         end
+    end
+  end
+
+  defp save_previous_retry(s, task, previous) do
+    case apply_retry_outcome(s, task, previous) do
+      {:ok, _} = saved ->
+        saved
+
+      {:error, _} = error ->
+        send(self(), {:retry_previous_job, task["pending_retry_job"], previous})
+        error
+
+      :stale ->
+        observe_previous_retry(s, task)
     end
   end
 
