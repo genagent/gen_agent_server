@@ -41,7 +41,7 @@ gen_agent, here, and in user configuration.
 ## Setup
 
 Elixir 1.19+ on OTP 27+ (CI: 1.19/27 and 1.20/29). This deviates from
-the project standard's 1.18 floor on purpose: gen_agent 0.15 (and
+the project standard's 1.18 floor on purpose: gen_agent 0.16 (and
 gen_agent_claude, gen_agent_codex and codex_wrapper) require
 `elixir: "~> 1.19"`, so this package cannot build on 1.18. Lower the floor
 when gen_agent does. `mix deps.get`. Set `GEN_AGENT_PATH` to a

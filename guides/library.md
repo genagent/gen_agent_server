@@ -3,8 +3,8 @@
 ```elixir
 # mix.exs
 {:gen_agent_server, github: "genagent/gen_agent_server"},
-{:gen_agent_claude, "~> 0.9.0"},   # whichever backends you use
-{:gen_agent_codex, "~> 0.11.1"}
+{:gen_agent_claude, "~> 0.10.0"},  # whichever backends you use
+{:gen_agent_codex, "~> 0.11.2"}
 
 # supervision tree
 {GenAgentServer,

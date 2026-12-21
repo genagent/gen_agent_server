@@ -94,11 +94,11 @@ defmodule GenAgentServer.MixProject do
 
   defp deps do
     [
-      gen_agent_dep(:gen_agent, "~> 0.15.0", "", []),
+      gen_agent_dep(:gen_agent, "~> 0.16.0", "", []),
       {:telemetry, "~> 1.0"},
       # Backends are optional: install the ones you use.
-      gen_agent_dep(:gen_agent_claude, "~> 0.9.0", "integrations/claude", optional: true),
-      gen_agent_dep(:gen_agent_codex, "~> 0.11.1", "integrations/codex", optional: true),
+      gen_agent_dep(:gen_agent_claude, "~> 0.10.0", "integrations/claude", optional: true),
+      gen_agent_dep(:gen_agent_codex, "~> 0.11.2", "integrations/codex", optional: true),
       # MCP interface (stdio + HTTP) is optional.
       {:snodo, "~> 0.5.0", optional: true},
       # Process-group kill for Claude CLI turns (interrupt, watchdog, stop).
