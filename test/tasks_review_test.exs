@@ -700,7 +700,43 @@ defmodule GenAgentServer.TasksCrashTest do
     assert {:ok, %{"status" => "completed"}} = Server.await(retry, 5_000)
   end
 
-  test "a missing linked retry can be abandoned after a failed recovery write", %{tmp_dir: dir} do
+  for {operation, state} <- [stop: "stopped", close: "done"] do
+    test "#{operation} prevents dispatch of a retry with pending durable acceptance", %{
+      tmp_dir: dir
+    } do
+      boot(dir, nil,
+        max_concurrent: 1,
+        job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")}
+      )
+
+      {task, busy} = stopped_before_first_turn()
+      id = task["id"]
+      writer = Process.whereis(Server.JobStore.Writer)
+      :ok = :sys.suspend(writer)
+
+      retry =
+        try do
+          retry = restart_during_retry_admission(id)
+
+          result =
+            case unquote(operation) do
+              :stop -> Server.task_stop(id, reason: "stop before admission")
+              :close -> Server.task_close(id, "done")
+            end
+
+          assert {:ok, %{"state" => unquote(state)}} = result
+          retry
+        after
+          :ok = :sys.resume(writer)
+        end
+
+      assert {:ok, _} = Server.cancel(busy)
+      assert {:ok, %{"status" => "cancelled", "started_at" => nil}} = Server.await(retry, 5_000)
+      assert {:ok, %{"state" => unquote(state)}} = Server.task_get(id)
+    end
+  end
+
+  test "startup retries a failed abandonment before any individual task read", %{tmp_dir: dir} do
     test = self()
     fail_write = :atomics.new(1, [])
 
@@ -725,7 +761,9 @@ defmodule GenAgentServer.TasksCrashTest do
     assert_receive {:DOWN, ^monitor, :process, ^tasks, _}, 1_000
     restarted()
     assert_receive :failed_abandonment, 1_000
-    assert {:ok, [%{"state" => "working"}]} = Server.task_list()
+
+    wait_for(fn -> match?({:ok, [%{"state" => "stopped"}]}, Server.task_list()) end, 400)
+    assert {:ok, %{"snapshot" => %{"tasks" => [%{"state" => "stopped"}]}}} = Server.task_changes()
 
     assert {:ok, %{"job_id" => follow_up}} = Server.task_message(task["id"], "follow up")
     refute follow_up == retry

@@ -733,7 +733,7 @@ defmodule GenAgentServer.Tasks do
 
   defp stop(s, id, reason) do
     with {:ok, reason} <- optional(reason, "reason", @question_bytes),
-         {:ok, task} <- fetch(s, id, :admin),
+         {:ok, task} <- fetch(s, id, :admin, &stop_pending_retry/2),
          :ok <- open(task) do
       report =
         reason ||
@@ -741,7 +741,7 @@ defmodule GenAgentServer.Tasks do
 
       new = %{task | "state" => "stopped", "last_report" => report}
       new = clear_question(%{new | "settled_job" => task["job_id"]})
-      new = new |> key_delivery(job(s, task["job_id"])) |> clear_retry(task["job_id"])
+      new = new |> key_delivery(job(s, task["job_id"])) |> Map.delete("pending_retry_job")
 
       with {:ok, new} <- save(s, task, new) do
         if running?(s, task), do: cancel(s, task["job_id"])
@@ -753,7 +753,7 @@ defmodule GenAgentServer.Tasks do
   defp close(s, id, outcome, note) do
     with {:ok, outcome} <- one_of(outcome, "outcome", @closed),
          {:ok, note} <- optional(note, "note", @question_bytes),
-         {:ok, task} <- fetch(s, id, :admin),
+         {:ok, task} <- fetch(s, id, :admin, &stop_pending_retry/2),
          :ok <- open(task) do
       new =
         clear_question(%{
@@ -764,7 +764,7 @@ defmodule GenAgentServer.Tasks do
             "closed_at" => now(),
             "settled_job" => task["job_id"]
         })
-        |> clear_retry(task["job_id"])
+        |> Map.delete("pending_retry_job")
 
       with {:ok, new} <- save(s, task, new) do
         if running?(s, task), do: cancel(s, task["job_id"])
@@ -773,6 +773,22 @@ defmodule GenAgentServer.Tasks do
       end
     end
   end
+
+  defp stop_pending_retry(_s, %{"state" => state} = task) when state in @closed, do: {:ok, task}
+
+  defp stop_pending_retry(s, %{"pending_retry_job" => retry} = task) do
+    jobs = Module.concat(s.server, Jobs)
+
+    # Jobs owns admission and dispatch. It can cancel before dispatch even
+    # while the durable writer is still working on the acceptance record.
+    case call(fn -> GenAgentServer.Jobs.cancel_pending_retry(jobs, retry, task["id"]) end) do
+      :ok -> {:ok, task}
+      :not_pending -> resolve_retry(s, task)
+      {:error, _} = error -> error
+    end
+  end
+
+  defp stop_pending_retry(_s, task), do: {:ok, task}
 
   # ----------------------------------------------------------------- reads
 
@@ -929,11 +945,11 @@ defmodule GenAgentServer.Tasks do
   # ------------------------------------------------------------- job state
 
   # A runner cannot tell a task whose agent it may not reach from no task.
-  defp fetch(s, id, role) do
+  defp fetch(s, id, role, prepare \\ &resolve_retry/2) do
     with true <- is_binary(id),
          {:ok, %{} = task} <- s.mod.get(s.ref, id),
          :ok <- reachable(s, task, role),
-         {:ok, task} <- resolve_retry(s, task) do
+         {:ok, task} <- prepare.(s, task) do
       {:ok, settle(s, task)}
     else
       {:error, :unreachable} -> {:error, {:unknown_task, id}}
@@ -1278,8 +1294,20 @@ defmodule GenAgentServer.Tasks do
       %{"state" => "not_started", "job_id" => nil} = task ->
         recover_start(s, task)
 
+      %{"id" => id, "pending_retry_job" => retry} = task ->
+        case resolve_retry(s, task) do
+          {:ok, task} ->
+            recover(s, task, job(s, task["job_id"]))
+
+          {:error, {:task_store_failed, _}} ->
+            Process.send_after(self(), {:task_retry_decided, id, retry}, @retry_outcome_delay_ms)
+
+          {:error, _} ->
+            :ok
+        end
+
       task ->
-        with {:ok, task} <- resolve_retry(s, task), do: recover(s, task, job(s, task["job_id"]))
+        recover(s, task, job(s, task["job_id"]))
     end)
   end
 

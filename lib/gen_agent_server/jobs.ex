@@ -45,6 +45,9 @@ defmodule GenAgentServer.Jobs do
 
   def task_retry(name, id, task_id), do: GenServer.call(name, {:task_retry, id, task_id})
 
+  def cancel_pending_retry(name, id, task_id),
+    do: GenServer.call(name, {:cancel_pending_retry, id, task_id})
+
   @impl true
   def init(opts) do
     name = Keyword.fetch!(opts, :name)
@@ -358,6 +361,17 @@ defmodule GenAgentServer.Jobs do
       end
 
     {:reply, result, s}
+  end
+
+  def handle_call({:cancel_pending_retry, id, task_id}, _from, s) do
+    case s.accepting[id] do
+      %{priv: %{task_retry?: true, task_id: ^task_id}} = entry ->
+        entry = Map.put(entry, :cancel_before_dispatch, true)
+        {:reply, :ok, put_in(s.accepting[id], entry)}
+
+      _ ->
+        {:reply, :not_pending, s}
+    end
   end
 
   def handle_call(:capacity, _from, s) do
@@ -978,7 +992,11 @@ defmodule GenAgentServer.Jobs do
 
     case {entry, row(s, id)} do
       {%{} = entry, [{_, %{"status" => status}, _}]} when status not in @terminal ->
-        accept(s, id, entry.job, entry.priv)
+        if entry[:cancel_before_dispatch] do
+          s |> record_submission(id, entry.job) |> complete(id, "cancelled", nil, :cancelled)
+        else
+          accept(s, id, entry.job, entry.priv)
+        end
 
       _ ->
         s
