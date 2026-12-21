@@ -52,11 +52,15 @@ defmodule GenAgentServer.JobStoreTest do
           write.()
 
         test ->
+          ref = Process.monitor(test)
           send(test, {:saving, self()})
 
           receive do
-            :go -> write.()
+            :go -> Process.demonitor(ref, [:flush])
+            {:DOWN, ^ref, :process, ^test, _reason} -> :ok
           end
+
+          write.()
       end
     end
   end
@@ -777,6 +781,77 @@ defmodule GenAgentServer.JobStoreTest do
     end)
 
     assert {:ok, _} = Server.submit("child", "x", parent_job: parent)
+  end
+
+  test "concurrent scoped runs reserve fan-out slots before their durable writes", %{
+    opts: opts,
+    path: path
+  } do
+    opts =
+      Keyword.merge(opts, max_concurrent: 1, max_delegation_children: 2, personas: %{"p" => %{}})
+
+    stalled(opts, path, 10_000)
+
+    assert {:ok, scope} =
+             Server.Scope.new("lead-runner", %{"personas" => ["p"], "session_agent" => @agent})
+
+    Process.register(self(), Server.FakeBackend.TurnObserver)
+    assert {:ok, parent} = Server.submit(@agent, "block:fanout")
+    assert_receive {:backend_turn_started, "fanout", _}, 2_000
+    drain()
+
+    writer = Process.whereis(writer_name())
+    assert is_pid(writer)
+
+    accepted =
+      try do
+        stall()
+
+        runs =
+          for _ <- 1..2, do: Task.async(fn -> Server.run("child", persona: "p", scope: scope) end)
+
+        assert_receive {:saving, ^writer}, 2_000
+        wait_until(fn -> map_size(:sys.get_state(Server.Jobs).accepting) == 2 end)
+        assert Enum.map(Server.list_jobs(), & &1["id"]) == [parent]
+
+        refused =
+          for _ <- 1..6, do: Task.async(fn -> Server.run("child", persona: "p", scope: scope) end)
+
+        assert Task.await_many(refused, 3_000) ==
+                 List.duplicate({:error, {:delegation_limit, :children, 2}}, 6)
+
+        runs
+      after
+        release(writer)
+      end
+
+    children =
+      for {:ok, child} <- Task.await_many(accepted, 5_000) do
+        assert {:ok,
+                %{
+                  "agent" => name,
+                  "status" => "queued",
+                  "parent_job" => ^parent,
+                  "root_job" => ^parent,
+                  "depth" => 1
+                }} = Server.get_job(child)
+
+        {child, name}
+      end
+
+    assert length(children) == 2
+    names = Enum.map(Server.list_agents(), & &1["name"])
+    assert Enum.sort(names) == Enum.sort([@agent | Enum.map(children, &elem(&1, 1))])
+
+    assert {:ok, _} = Server.cancel(parent)
+    assert {:ok, %{"status" => "interrupted"}} = Server.await(parent, 5_000)
+
+    for {child, _} <- children do
+      assert {:ok, %{"status" => "completed", "parent_job" => ^parent}} =
+               Server.await(child, 5_000)
+    end
+
+    wait_until(fn -> Enum.map(Server.list_agents(), & &1["name"]) == [@agent] end)
   end
 
   test "a Jobs crash with an acceptance write out leaves no lost job", %{opts: opts, path: path} do

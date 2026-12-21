@@ -298,23 +298,17 @@ Configure them with `--principals-file PATH` (or
 
 **Session agent and delegation.** Set `session_agent` to the agent whose
 session holds the principal's token (for example an agent that the host runs
-with this token in its MCP configuration). While that agent runs a job, every
-`submit` or `run` from the principal is a child of that job: the server sets
-`parent_job` itself, so the delegation limits (see [Delegation lineage](library.md#delegation-lineage))
-apply and cannot be skipped by leaving `parent_job` out. Stating a different
-`parent_job` is refused. When the session agent runs no job, calls are
-top-level. The session agent's own jobs are visible to the principal as
-metadata (they are the parents of its jobs); the agent itself is reachable
-only if the scope also selects it.
+with this token in its MCP configuration). At submission, the scheduler sets
+`parent_job` from that agent's running job. A stated `parent_job` must match
+that job while it runs. With an idle or absent session agent, calls without
+`parent_job` are top-level and calls with one use the ordinary parent checks.
+The session agent's own jobs are visible to the principal as metadata. Its
+agent is reachable only if the scope also selects it.
 
-The server decides by whether the session agent is busy, not by which
-process called. Keep the token in the session agent's configuration only: a
-`run` agent or worker that also holds it would attach its calls to the
-session agent's job (depth 1, so only the fan-out limit binds), and once that
-job ends its calls are top-level with no limits. Under this inference,
-delegation depth is effectively 1. A `session_agent` that is not an agent
-name is refused; one that names no existing agent never runs a job, so every
-call is top-level.
+Keep the token in the session agent's configuration. All callers that use
+that token share the running job's fan-out budget. The child depth is the
+parent's recorded depth plus one. See
+[Delegation lineage](library.md#delegation-lineage) for the limits.
 
 **Revocation and changes.** Scopes are read at start; remove a principal or
 change its scope and restart to apply. A queued job of a principal fails with
