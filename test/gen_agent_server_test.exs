@@ -36,6 +36,252 @@ defmodule GenAgentServerTest do
     end
   end
 
+  defp await_reach_call(manager, caller, request, attempts \\ 200) do
+    {:messages, messages} = Process.info(manager, :messages)
+
+    queued? =
+      Enum.any?(messages, &match?({:"$gen_call", {^caller, _}, ^request}, &1))
+
+    if not queued? and attempts > 0 do
+      Process.sleep(5)
+      await_reach_call(manager, caller, request, attempts - 1)
+    else
+      assert queued?
+    end
+  end
+
+  defp blocked_job(agent, opts \\ []) do
+    assert {:ok, _} = GenAgentServer.start_agent(agent, opts)
+    assert {:ok, id} = GenAgentServer.submit(agent, "block:" <> agent)
+    assert_receive {:backend_turn_started, ^agent, _}, 1_000
+    id
+  end
+
+  describe "job set waits" do
+    setup %{path: path} do
+      boot(path, job_ttl_ms: 0)
+      Process.register(self(), GenAgentServer.FakeBackend.TurnObserver)
+      :ok
+    end
+
+    test "overlapping any and all waits see jobs finish out of input order" do
+      first = blocked_job("first")
+      second = blocked_job("second")
+      any = Task.async(fn -> GenAgentServer.await_many([first, second, first], :any, 5_000) end)
+      all = Task.async(fn -> GenAgentServer.await_many([first, second], :all, 5_000) end)
+      await_waiter_count(first, 2)
+      await_waiter_count(second, 2)
+
+      assert {:ok, _} = GenAgentServer.cancel(second)
+
+      assert {:ok,
+              [
+                %{"id" => ^first, "status" => "running"},
+                %{"id" => ^second, "status" => "interrupted"}
+              ]} = Task.await(any)
+
+      await_waiter_count(first, 1)
+      await_waiter_count(second, 1)
+      assert Task.yield(all, 0) == nil
+
+      assert {:ok, _} = GenAgentServer.cancel(first)
+      assert {:ok, jobs} = Task.await(all)
+      assert Enum.map(jobs, & &1["status"]) == ~w(interrupted interrupted)
+      assert {:ok, ^jobs} = GenAgentServer.await_many([first, second], :all, 0)
+      refute waiter_pending?(first)
+      refute waiter_pending?(second)
+    end
+
+    test "a terminal job satisfies any immediately and unknown jobs reject the set" do
+      running = blocked_job("running")
+      done = blocked_job("done")
+      assert {:ok, %{"status" => "interrupted"}} = GenAgentServer.cancel(done)
+
+      assert {:ok,
+              [
+                %{"id" => ^running, "status" => "running"},
+                %{"id" => ^done, "status" => "interrupted"}
+              ]} =
+               GenAgentServer.await_many([running, done], :any, 1_000)
+
+      assert {:error, {:unknown_job, "missing"}} =
+               GenAgentServer.await_many([running, "missing"], :all, 1_000)
+
+      assert {:error, :invalid_wait_ids} = GenAgentServer.await_many([], :all, 0)
+
+      assert {:error, :invalid_wait_ids} =
+               GenAgentServer.await_many(List.duplicate(running, 33), :all, 0)
+
+      assert {:error, :invalid_wait_mode} = GenAgentServer.await_many([running], :some, 0)
+      assert {:error, :invalid_wait_timeout} = GenAgentServer.await_many([running], :all, -1)
+      refute waiter_pending?(running)
+    end
+
+    test "caller exit and timeout release every link to a job set" do
+      first = blocked_job("first")
+      second = blocked_job("second")
+
+      {caller, monitor} =
+        spawn_monitor(fn -> GenAgentServer.await_many([first, second], :all, 5_000) end)
+
+      await_waiter_count(first, 1)
+      await_waiter_count(second, 1)
+
+      Process.exit(caller, :kill)
+      assert_receive {:DOWN, ^monitor, :process, ^caller, :killed}, 1_000
+      await_waiter_count(first, 0)
+      await_waiter_count(second, 0)
+
+      timed = Task.async(fn -> GenAgentServer.await_many([first, second], :any, 5_000) end)
+      await_waiter_count(first, 1)
+      await_waiter_count(second, 1)
+      [{ref, waiter}] = Map.to_list(:sys.get_state(GenAgentServer.Jobs).waiter_jobs)
+      assert is_integer(Process.read_timer(waiter.timer))
+      send(GenAgentServer.Jobs, {:await_timeout, ref})
+      assert {:ok, [%{"status" => "running"}, %{"status" => "running"}]} = Task.await(timed)
+
+      refute waiter_pending?(first)
+      refute waiter_pending?(second)
+      assert :sys.get_state(GenAgentServer.Jobs).waiter_jobs == %{}
+    end
+
+    test "expiry tears down a wait that already observed a terminal job" do
+      first = blocked_job("first")
+      second = blocked_job("second")
+      assert {:ok, %{"status" => "interrupted"}} = GenAgentServer.cancel(first)
+      wait = Task.async(fn -> GenAgentServer.await_many([first, second], :all, 5_000) end)
+      await_waiter_count(second, 1)
+
+      send(GenAgentServer.Jobs, :sweep)
+      assert {:error, {:unknown_job, ^first}} = Task.await(wait)
+      assert {:error, {:unknown_job, ^first}} = GenAgentServer.get_job(first)
+      refute waiter_pending?(first)
+      refute waiter_pending?(second)
+      assert {:ok, %{"status" => "running"}} = GenAgentServer.get_job(second)
+    end
+
+    test "runner access is rechecked after waiting" do
+      assert {:ok, _} = GenAgentServer.start_agent("shared", runner_access: true)
+      assert {:ok, %{"id" => revoked}} = GenAgentServer.ask("shared", "terminal")
+      held = blocked_job("held", runner_access: true)
+
+      wait =
+        Task.async(fn ->
+          GenAgentServer.await_many([revoked, held], :all, 5_000, actor: :runner)
+        end)
+
+      await_waiter_count(held, 1)
+
+      assert {:ok, _} = GenAgentServer.update_agent("shared", %{"runner_access" => false})
+      assert {:ok, _} = GenAgentServer.cancel(held)
+      assert {:error, {:unknown_job, ^revoked}} = Task.await(wait)
+      refute waiter_pending?(revoked)
+      refute waiter_pending?(held)
+    end
+
+    test "runner snapshots exclude a job that expires during the final reach lookup" do
+      held = blocked_job("held", runner_access: true)
+      assert {:ok, _} = GenAgentServer.start_agent("finished", runner_access: true)
+      assert {:ok, owned} = GenAgentServer.submit("finished", "block:owned", actor: :runner)
+      assert_receive {:backend_turn_started, "owned", _}, 1_000
+
+      wait =
+        Task.async(fn ->
+          GenAgentServer.await_many([held, owned], :any, 5_000, actor: :runner)
+        end)
+
+      await_waiter_count(held, 1)
+      manager = Process.whereis(GenAgentServer.Manager)
+      :ok = :sys.suspend(manager)
+
+      try do
+        assert {:ok, _} = GenAgentServer.cancel(owned)
+        await_reach_call(manager, wait.pid, :runner_incarnations)
+        send(GenAgentServer.Jobs, :sweep)
+        GenAgentServer.capacity()
+        assert {:error, {:unknown_job, ^owned}} = GenAgentServer.get_job(owned)
+      after
+        :ok = :sys.resume(manager)
+      end
+
+      assert {:error, {:unknown_job, ^owned}} = Task.await(wait)
+    end
+
+    test "a scoped job and its lineage share one final reach lookup" do
+      parent = blocked_job("parent", runner_access: true)
+      assert {:ok, _} = GenAgentServer.start_agent("child", runner_access: true)
+      assert {:ok, scope} = GenAgentServer.Scope.new("batch", %{"agents" => ["parent", "child"]})
+
+      assert {:ok, child} =
+               GenAgentServer.submit("child", "done", parent_job: parent, scope: scope)
+
+      assert {:ok, %{"status" => "completed"}} = GenAgentServer.await(child, 5_000)
+
+      wait =
+        Task.async(fn ->
+          receive do
+            :read -> GenAgentServer.RunnerView.await_many([child], :all, 0, scope: scope)
+          end
+        end)
+
+      caller = wait.pid
+      assert 1 = :erlang.trace(caller, true, [:send])
+      send(caller, :read)
+
+      assert {:ok, [%{"id" => ^child, "parent_job" => ^parent, "root_job" => ^parent}]} =
+               Task.await(wait)
+
+      trace = :erlang.trace_delivered(:all)
+      assert_receive {:trace_delivered, :all, ^trace}, 1_000
+
+      for _ <- 1..2 do
+        assert_received {:trace, ^caller, :send,
+                         {:"$gen_call", _, {:scoped_incarnations, ^scope}}, _}
+      end
+
+      refute_received {:trace, ^caller, :send, {:"$gen_call", _, {:scoped_incarnations, ^scope}},
+                       _}
+    end
+
+    test "a runner wait handles the scheduler disappearing during its final reach lookup" do
+      assert_wait_handles_scheduler_restart([actor: :runner], :runner_incarnations)
+    end
+
+    test "a scoped wait handles the scheduler disappearing during its final reach lookup" do
+      assert {:ok, scope} = GenAgentServer.Scope.new("batch", %{"agents" => ["held"]})
+      assert_wait_handles_scheduler_restart([scope: scope], {:scoped_incarnations, scope})
+    end
+
+    defp assert_wait_handles_scheduler_restart(opts, request) do
+      job = blocked_job("held", runner_access: true)
+      wait = Task.async(fn -> GenAgentServer.await_many([job], :all, 5_000, opts) end)
+      await_waiter_count(job, 1)
+
+      supervisor = Process.whereis(GenAgentServer)
+      manager = Process.whereis(GenAgentServer.Manager)
+      jobs = Process.whereis(GenAgentServer.Jobs)
+      monitor = Process.monitor(jobs)
+      :ok = :sys.suspend(supervisor)
+
+      try do
+        :ok = :sys.suspend(manager)
+
+        try do
+          assert {:ok, _} = GenAgentServer.cancel(job)
+          await_reach_call(manager, wait.pid, request)
+          Process.exit(jobs, :kill)
+          assert_receive {:DOWN, ^monitor, :process, ^jobs, :killed}, 1_000
+        after
+          :ok = :sys.resume(manager)
+        end
+
+        assert {:error, {:unknown_job, ^job}} = Task.await(wait)
+      after
+        :ok = :sys.resume(supervisor)
+      end
+    end
+  end
+
   @tag :tmp_dir
   test "queued turns check the launched working directory and recover in the same session", %{
     path: path,

@@ -377,16 +377,10 @@ defmodule GenAgentServer do
   # jobs, which stay visible after their agent is disposed. A job that
   # cannot be read (evicted since it was listed) is hidden.
   defp reject_hidden(list, opts) do
-    table = GenAgentServer.Jobs.table(jobs(opts))
+    table = jobs(opts) |> GenAgentServer.Jobs.table() |> :ets.whereis()
     all? = runner_job_visibility(opts) == :all
 
-    # Selected, not looked up: a row can be large and these reads are polled.
-    launches =
-      for %{"id" => id} <- list,
-          is_binary(id),
-          launch <- :ets.select(table, launch(id)),
-          into: %{},
-          do: {id, launch}
+    launches = job_launches(list, table)
 
     needs_reach? = fn
       {:own, _, _} -> false
@@ -395,11 +389,18 @@ defmodule GenAgentServer do
     end
 
     # A caller listing many jobs can pass the reach it fetched once.
-    reachable =
+    {reachable, launches} =
       cond do
-        is_map(opts[:runner_reach]) -> opts[:runner_reach]
-        Enum.any?(launches, fn {_, l} -> needs_reach?.(l) end) -> reachable_incarnations(opts)
-        true -> %{}
+        is_map(opts[:runner_reach]) ->
+          {opts[:runner_reach], launches}
+
+        Enum.any?(launches, fn {_, launch} -> needs_reach?.(launch) end) ->
+          reachable = reachable_incarnations(opts)
+          # Jobs may expire while this call waits on the Manager.
+          {reachable, job_launches(list, table)}
+
+        true ->
+          {%{}, launches}
       end
 
     Enum.filter(list, fn %{"id" => id} ->
@@ -410,6 +411,26 @@ defmodule GenAgentServer do
         {_, agent, inc} -> is_binary(inc) and reachable[agent] == inc
       end
     end)
+  end
+
+  # Selected, not looked up: a row can be large and these reads are polled.
+  defp job_launches(list, table) do
+    read_job_table(table, %{}, fn ->
+      for %{"id" => id} <- list,
+          is_binary(id),
+          launch <- :ets.select(table, launch(id)),
+          into: %{},
+          do: {id, launch}
+    end)
+  end
+
+  defp read_job_table(:undefined, empty, _read), do: empty
+
+  defp read_job_table(table, empty, read) do
+    read.()
+  rescue
+    error in ArgumentError ->
+      if :ets.info(table) == :undefined, do: empty, else: reraise(error, __STACKTRACE__)
   end
 
   defp runner_job_visibility(opts),
@@ -809,6 +830,94 @@ defmodule GenAgentServer do
   end
 
   @doc """
+  Wait for `:any` or `:all` of 1 to 32 job IDs, using one timeout in
+  milliseconds (0 to 600,000). Returns snapshots in input order with
+  duplicates removed. Already finished jobs count toward the condition.
+
+  A timeout returns the latest snapshots without cancelling work. A missing,
+  expired or inaccessible job returns `{:error, {:unknown_job, id}}`.
+  Visibility is checked before and after waiting. Use
+  `GenAgentServer.RunnerView.await_many/4` for runner-facing projection.
+  """
+  def await_many(job_ids, mode, timeout \\ 300_000, opts \\ []) do
+    scope!(opts)
+
+    with {:ok, view} <- job_view(opts),
+         {:ok, jobs, _} <- await_job_set(job_ids, mode, timeout, opts, false) do
+      {:ok, Enum.map(jobs, &GenAgentServer.JobView.apply(&1, view))}
+    end
+  end
+
+  @doc false
+  def await_many_with_lineage(job_ids, mode, timeout, opts) do
+    scope!(opts)
+    await_job_set(job_ids, mode, timeout, opts, true)
+  end
+
+  defp await_job_set(job_ids, mode, timeout, opts, include_lineage?) do
+    started = System.monotonic_time(:millisecond)
+
+    with {:ok, ids} <- wait_ids(job_ids),
+         :ok <- wait_condition(mode, timeout),
+         :ok <- require_visible_jobs(ids, visible_job_ids(ids, opts)),
+         {:ok, jobs} <-
+           GenServer.call(
+             jobs(opts),
+             {:await_many, ids, mode, started + timeout},
+             max(0, started + timeout - System.monotonic_time(:millisecond)) + @call
+           ) do
+      # Use the same final visibility snapshot for requested jobs and for any
+      # lineage the caller's view might expose.
+      lineage = if include_lineage?, do: job_lineage_ids(jobs), else: []
+      visible = visible_job_ids(Enum.uniq(ids ++ lineage), opts)
+
+      with :ok <- require_visible_jobs(ids, visible),
+           do: {:ok, jobs, MapSet.new(visible)}
+    end
+  end
+
+  defp job_lineage_ids(jobs) do
+    for job <- jobs, field <- ~w(parent_job root_job), id = job[field], is_binary(id), do: id
+  end
+
+  defp wait_ids(ids) when is_list(ids) and length(ids) in 1..32 do
+    if Enum.all?(ids, &(is_binary(&1) and &1 != "")),
+      do: {:ok, Enum.uniq(ids)},
+      else: {:error, :invalid_wait_ids}
+  end
+
+  defp wait_ids(_), do: {:error, :invalid_wait_ids}
+
+  defp wait_condition(mode, _timeout) when mode not in [:any, :all],
+    do: {:error, :invalid_wait_mode}
+
+  defp wait_condition(_mode, timeout) when is_integer(timeout) and timeout in 0..600_000, do: :ok
+  defp wait_condition(_mode, _timeout), do: {:error, :invalid_wait_timeout}
+
+  defp require_visible_jobs(ids, visible) do
+    case ids -- visible do
+      [] -> :ok
+      [hidden | _] -> {:error, {:unknown_job, hidden}}
+    end
+  end
+
+  defp visible_job_ids(ids, name) when is_atom(name), do: ids
+
+  defp visible_job_ids(ids, opts) do
+    jobs = Enum.map(ids, &%{"id" => &1})
+
+    visible =
+      case {ids, opts[:scope], opts[:actor]} do
+        {[], _, _} -> []
+        {_, %Scope{} = scope, _} -> scoped_jobs(jobs, scope, opts)
+        {_, nil, :runner} -> reject_hidden(jobs, Keyword.delete(opts, :runner_reach))
+        _ -> jobs
+      end
+
+    Enum.map(visible, & &1["id"])
+  end
+
+  @doc """
   Read a job without consuming it. Option `view: :summary` returns only id,
   status, timestamps and numeric progress counters.
 
@@ -1001,7 +1110,7 @@ defmodule GenAgentServer do
   end
 
   defp scoped_jobs(list, scope, opts) do
-    table = GenAgentServer.Jobs.table(jobs(opts))
+    table = jobs(opts) |> GenAgentServer.Jobs.table() |> :ets.whereis()
 
     reachable =
       try do
@@ -1011,16 +1120,20 @@ defmodule GenAgentServer do
       end
 
     # Reads only the agent name and the private row, not the whole job.
-    Enum.filter(list, fn %{"id" => id} ->
-      case :ets.select(table, [{{id, :"$1", :"$2"}, [], [{{{:map_get, "agent", :"$1"}, :"$2"}}]}]) do
-        [{agent, priv}] ->
-          priv[:principal] == scope.name or
-            (is_binary(scope.session_agent) and agent == scope.session_agent) or
-            (is_binary(priv[:incarnation]) and reachable[agent] == priv.incarnation)
+    read_job_table(table, [], fn ->
+      Enum.filter(list, fn %{"id" => id} ->
+        case :ets.select(table, [
+               {{id, :"$1", :"$2"}, [], [{{{:map_get, "agent", :"$1"}, :"$2"}}]}
+             ]) do
+          [{agent, priv}] ->
+            priv[:principal] == scope.name or
+              (is_binary(scope.session_agent) and agent == scope.session_agent) or
+              (is_binary(priv[:incarnation]) and reachable[agent] == priv.incarnation)
 
-        [] ->
-          false
-      end
+          [] ->
+            false
+        end
+      end)
     end)
   end
 

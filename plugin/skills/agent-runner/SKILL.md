@@ -23,7 +23,7 @@ creating a new persona with `persona_put` if none fits.
 | Need | Tool |
 |---|---|
 | One self-contained task | `run` with a persona and a prompt. The worker is disposed of when done. |
-| Independent tasks in parallel | `run` each with `wait_seconds: 0`, then `job_wait` for each ID. |
+| Independent tasks in parallel | `run` each with `wait_seconds: 0`, then `job_wait_many` with their IDs. |
 | Continue a conversation | Find a named agent with `agent_list`, then `submit` a prompt to it. |
 | Create a named agent | `agent_start` once with admin access, then `submit` for each turn. |
 | Check progress or stop work | `job_get` or `job_cancel` with the job ID. |
@@ -40,6 +40,9 @@ Save `job.id` from each `run` or `submit` response. Pass it as the
 job. Wait again on the same ID to avoid duplicating work. Check
 `job.status` before using `job.result.text` or any reported
 `job.result.usage`. Verify the relevant changes and tests independently.
+For several jobs, use `job_wait_many` with the saved IDs and `mode: "any"`
+to handle the first completion, or `mode: "all"` to wait for the whole set.
+Check the status in each returned snapshot after a timeout.
 Reading a job never consumes it. Job history survives a restart only if
 the operator enabled retention. A "lost" job was unsettled at restart and
 may have changed files. Inspect the checkout before resubmitting. With

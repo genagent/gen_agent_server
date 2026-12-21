@@ -91,7 +91,7 @@ defmodule GenAgentServer.Jobs do
       changes: JobChanges.new(),
       # Our monitor ref => {pid, subscription ref} for job change subscribers.
       subscribers: %{},
-      # Job id => %{caller monitor => {from, timer}}, with a reverse lookup for DOWN.
+      # Job id => caller monitors. Each monitor owns one wait, even across jobs.
       waiters: %{},
       waiter_jobs: %{},
       # Submits whose acceptance the writer is deciding: id => %{job, priv,
@@ -392,7 +392,7 @@ defmodule GenAgentServer.Jobs do
   def handle_call({:unsubscribe_changes, pid, ref}, _from, s),
     do: {:reply, :ok, unsubscribe(s, pid, ref)}
 
-  def handle_call({:await, id, timeout}, {pid, _tag} = from, s) do
+  def handle_call({:await, id, timeout}, from, s) do
     case lookup(s, id) do
       nil ->
         {:reply, {:error, {:unknown_job, id}}, s}
@@ -401,12 +401,24 @@ defmodule GenAgentServer.Jobs do
         {:reply, {:ok, job}, s}
 
       _job ->
-        monitor = Process.monitor(pid)
-        timer = Process.send_after(self(), {:await_timeout, id, monitor}, timeout)
-        waiter = {from, timer}
-        waiters = Map.update(s.waiters, id, %{monitor => waiter}, &Map.put(&1, monitor, waiter))
+        {:noreply, add_waiter(s, [id], [id], :single, timeout, from)}
+    end
+  end
 
-        {:noreply, %{s | waiters: waiters, waiter_jobs: Map.put(s.waiter_jobs, monitor, id)}}
+  def handle_call({:await_many, ids, mode, deadline}, from, s) do
+    case snapshots(s, ids) do
+      {:ok, jobs} = result ->
+        pending = for %{"id" => id, "status" => status} <- jobs, status not in @terminal, do: id
+        timeout = max(0, deadline - System.monotonic_time(:millisecond))
+
+        if timeout == 0 or pending == [] or (mode == :any and length(pending) < length(ids)) do
+          {:reply, result, s}
+        else
+          {:noreply, add_waiter(s, ids, pending, mode, timeout, from)}
+        end
+
+      {:error, _} = error ->
+        {:reply, error, s}
     end
   end
 
@@ -711,7 +723,7 @@ defmodule GenAgentServer.Jobs do
     do: {:noreply, %{s | subscribers: Map.delete(s.subscribers, mon)}}
 
   def handle_info({:DOWN, mon, :process, _pid, _reason}, s) when is_map_key(s.waiter_jobs, mon) do
-    {_from, s} = remove_waiter(s, mon)
+    {_waiter, s} = remove_waiter(s, mon)
     {:noreply, s}
   end
 
@@ -748,9 +760,9 @@ defmodule GenAgentServer.Jobs do
     end
   end
 
-  def handle_info({:await_timeout, id, monitor}, s) do
-    {from, s} = remove_waiter(s, monitor)
-    if from, do: GenServer.reply(from, {:ok, lookup(s, id)})
+  def handle_info({:await_timeout, monitor}, s) do
+    {waiter, s} = remove_waiter(s, monitor)
+    if waiter, do: GenServer.reply(waiter.from, waiter_reply(s, waiter))
     {:noreply, s}
   end
 
@@ -774,6 +786,7 @@ defmodule GenAgentServer.Jobs do
 
     removed = expired ++ oldest
     Enum.each(removed, &:ets.delete(s.table, &1))
+    s = Enum.reduce(removed, s, &expire_waiters(&2, &1))
     Writer.sweep(s.writer, removed, :ets.info(s.table, :size))
     stale = now_ms() - 60_000
     tombstones = Map.reject(s.tombstones, fn {_, {_, at}} -> at < stale end)
@@ -976,7 +989,7 @@ defmodule GenAgentServer.Jobs do
         s = record_change(s, id, job["status"])
         # Before the waiters, so a caller that saw the job end finds its task moved.
         notify_tasks(s, job, priv)
-        s = reply_waiters(s, id, job)
+        s = settle_waiters(s, id)
 
         {cancellers, cancelling} = Map.pop(s.cancelling, id, [])
         Enum.each(cancellers, &GenServer.reply(&1, {:ok, job}))
@@ -988,12 +1001,56 @@ defmodule GenAgentServer.Jobs do
     end
   end
 
-  defp reply_waiters(s, id, job) do
-    Enum.reduce(Map.get(s.waiters, id, %{}), s, fn {monitor, _waiter}, s ->
-      {from, s} = remove_waiter(s, monitor)
-      GenServer.reply(from, {:ok, job})
+  defp add_waiter(s, ids, pending, mode, timeout, {pid, _tag} = from) do
+    monitor = Process.monitor(pid)
+    timer = Process.send_after(self(), {:await_timeout, monitor}, timeout)
+    waiter = %{from: from, timer: timer, ids: ids, pending: MapSet.new(pending), mode: mode}
+
+    waiters =
+      Enum.reduce(ids, s.waiters, fn id, waiters ->
+        Map.update(waiters, id, MapSet.new([monitor]), &MapSet.put(&1, monitor))
+      end)
+
+    %{s | waiters: waiters, waiter_jobs: Map.put(s.waiter_jobs, monitor, waiter)}
+  end
+
+  defp settle_waiters(s, id) do
+    Enum.reduce(Map.get(s.waiters, id, []), s, fn monitor, s ->
+      waiter = Map.fetch!(s.waiter_jobs, monitor)
+      pending = MapSet.delete(waiter.pending, id)
+
+      if waiter.mode == :all and MapSet.size(pending) > 0 do
+        put_in(s.waiter_jobs[monitor].pending, pending)
+      else
+        {waiter, s} = remove_waiter(s, monitor)
+        GenServer.reply(waiter.from, waiter_reply(s, waiter))
+        s
+      end
+    end)
+  end
+
+  defp expire_waiters(s, id) do
+    Enum.reduce(Map.get(s.waiters, id, []), s, fn monitor, s ->
+      {waiter, s} = remove_waiter(s, monitor)
+      GenServer.reply(waiter.from, {:error, {:unknown_job, id}})
       s
     end)
+  end
+
+  defp waiter_reply(s, %{mode: :single, ids: [id]}), do: {:ok, lookup(s, id)}
+  defp waiter_reply(s, %{ids: ids}), do: snapshots(s, ids)
+
+  defp snapshots(s, ids) do
+    Enum.reduce_while(ids, {:ok, []}, fn id, {:ok, jobs} ->
+      case lookup(s, id) do
+        nil -> {:halt, {:error, {:unknown_job, id}}}
+        job -> {:cont, {:ok, [job | jobs]}}
+      end
+    end)
+    |> case do
+      {:ok, jobs} -> {:ok, Enum.reverse(jobs)}
+      error -> error
+    end
   end
 
   defp remove_waiter(s, monitor) do
@@ -1001,17 +1058,20 @@ defmodule GenAgentServer.Jobs do
       {nil, _} ->
         {nil, s}
 
-      {id, waiter_jobs} ->
-        {{from, timer}, remaining} = Map.pop(Map.fetch!(s.waiters, id), monitor)
-        Process.cancel_timer(timer)
+      {waiter, waiter_jobs} ->
+        Process.cancel_timer(waiter.timer)
         Process.demonitor(monitor, [:flush])
 
         waiters =
-          if map_size(remaining) == 0,
-            do: Map.delete(s.waiters, id),
-            else: Map.put(s.waiters, id, remaining)
+          Enum.reduce(waiter.ids, s.waiters, fn id, waiters ->
+            remaining = waiters |> Map.fetch!(id) |> MapSet.delete(monitor)
 
-        {from, %{s | waiters: waiters, waiter_jobs: waiter_jobs}}
+            if MapSet.size(remaining) == 0,
+              do: Map.delete(waiters, id),
+              else: Map.put(waiters, id, remaining)
+          end)
+
+        {waiter, %{s | waiters: waiters, waiter_jobs: waiter_jobs}}
     end
   end
 
