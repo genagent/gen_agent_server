@@ -316,7 +316,7 @@ defmodule GenAgentServer.Jobs do
             # The delegation slot is reserved now, so concurrent submits
             # cannot overrun the limit; released if the write is refused.
             s = count_child(s, lineage)
-            arbiter = Writer.start_arbiter(s.claims_id, id, from, self(), wait)
+            {arbiter, claim} = Writer.start_arbiter(s.claims_id, id, from, self(), wait)
 
             Writer.accept(s.writer, %{
               id: id,
@@ -326,7 +326,8 @@ defmodule GenAgentServer.Jobs do
               row: {id, job, priv},
               table: s.table_id,
               jobs: self(),
-              arbiter: arbiter
+              arbiter: arbiter,
+              claim: claim
             })
 
             entry = %{job: job, priv: priv, lineage: lineage}
@@ -813,21 +814,10 @@ defmodule GenAgentServer.Jobs do
   defp new_job_id(s) do
     id = "job_" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
 
-    if Map.has_key?(s.accepting, id) or :ets.member(s.table, id) or
-         admission_claimed?(s.claims_id, id),
-       do: new_job_id(s),
-       else: id
+    if Map.has_key?(s.accepting, id) or :ets.member(s.table, id),
+      do: new_job_id(s),
+      else: id
   end
-
-  # A deadline can release the queued admission before the writer finishes.
-  # Its claim still reserves the ID until the writer notices the refusal.
-  defp admission_claimed?(table, id) when is_reference(table) do
-    :ets.member(table, id)
-  rescue
-    ArgumentError -> false
-  end
-
-  defp admission_claimed?(_table, _id), do: false
 
   defp event_owner(:admin), do: %{}
   defp event_owner(:runner), do: %{created_by: :runner, principal: nil}
