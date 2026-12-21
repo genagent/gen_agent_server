@@ -245,13 +245,13 @@ defmodule GenAgentServer.Jobs do
       match?(%Scope{}, meta[:scope]) and not Scope.reaches?(meta[:scope], agent, target) ->
         {:reply, {:error, {:unknown_agent, agent}}, s}
 
-      length(s.pending) + map_size(s.accepting) >= s.max_pending ->
+      queued_count(s) + map_size(s.accepting) >= s.max_pending ->
         {:reply, {:error, {:queue_full, s.max_pending}}, s}
 
       match?({:error, _}, checked) ->
         {:reply, checked, s}
 
-      retry_id && (is_map_key(s.accepting, retry_id) or :ets.member(s.table, retry_id)) ->
+      retry_id && used_job_id?(s, retry_id) ->
         {:reply, {:error, :server_unavailable}, s}
 
       true ->
@@ -382,7 +382,7 @@ defmodule GenAgentServer.Jobs do
        "max_concurrent_per_backend" => s.backend_limits,
        "running" => map_size(s.inflight),
        "running_by_backend" => by_backend,
-       "queued" => length(s.pending)
+       "queued" => queued_count(s)
      }, s}
   end
 
@@ -744,8 +744,21 @@ defmodule GenAgentServer.Jobs do
         notify_retry_decided(s, entry.priv, id)
         s = uncount_child(%{s | accepting: accepting}, entry.lineage)
 
-        # The task write still needs reconciliation even if the writer refused the job.
-        s = if entry[:task_stop], do: put_in(s.task_stop_holds[id], entry), else: s
+        # A refused job never took a queue position. Put its hold before the
+        # queued jobs so they still wait for the task write and any retirement.
+        s =
+          case entry do
+            %{task_stop: _} ->
+              %{
+                s
+                | task_stop_holds: Map.put(s.task_stop_holds, id, entry),
+                  pending: [id | s.pending]
+              }
+
+            _ ->
+              s
+          end
+
         {:noreply, s}
     end
   end
@@ -876,6 +889,17 @@ defmodule GenAgentServer.Jobs do
   def handle_info(_msg, s), do: {:noreply, s}
 
   # ----------------------------------------------------------------- helpers
+  defp queued_count(s) do
+    # Refused, cancelled or expired held jobs retain a queue position without
+    # taking a slot from a job that can still run.
+    held_without_job =
+      Enum.count(s.task_stop_holds, fn {id, _} ->
+        not match?([{_, %{"status" => "queued"}, _}], row(s, id))
+      end)
+
+    length(s.pending) - held_without_job
+  end
+
   defp remove_cancelled_pending(s, id, %{task_stop: _} = admission) do
     # The writer accepted it, but Jobs has not handled the queue notification yet.
     %{s | task_stop_holds: Map.put(s.task_stop_holds, id, admission), pending: s.pending ++ [id]}
@@ -920,10 +944,12 @@ defmodule GenAgentServer.Jobs do
   defp new_job_id(s) do
     id = new_id()
 
-    if Map.has_key?(s.accepting, id) or :ets.member(s.table, id),
-      do: new_job_id(s),
-      else: id
+    if used_job_id?(s, id), do: new_job_id(s), else: id
   end
+
+  defp used_job_id?(s, id),
+    do:
+      is_map_key(s.accepting, id) or is_map_key(s.task_stop_holds, id) or :ets.member(s.table, id)
 
   defp event_owner(:admin), do: %{}
   defp event_owner(:runner), do: %{created_by: :runner, principal: nil}

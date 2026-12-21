@@ -767,6 +767,69 @@ defmodule GenAgentServer.TasksCrashTest do
     end
   end
 
+  test "a refused retry still holds later jobs until the closed agent retires", %{tmp_dir: dir} do
+    boot(dir, nil,
+      max_concurrent: 1,
+      job_store_timeout_ms: 1_500,
+      job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")}
+    )
+
+    {task, busy} = stopped_before_first_turn()
+    agent = task["agent"]
+    assert {:ok, already_queued} = Server.submit(agent, "queued before refusal")
+    writer = Process.whereis(Server.JobStore.Writer)
+    manager = Process.whereis(Server.Manager)
+    :ok = :sys.suspend(writer)
+
+    {retry, close} =
+      try do
+        retry = restart_during_retry_admission(task["id"])
+        :ok = :sys.suspend(manager)
+        close = Task.async(fn -> Server.task_close(task["id"], "done") end)
+        {retry, close}
+      catch
+        kind, reason ->
+          :sys.resume(writer)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+
+    later =
+      try do
+        try do
+          wait_for(fn ->
+            {:messages, messages} = Process.info(manager, :messages)
+            Enum.any?(messages, &match?({:"$gen_call", _, {:agent_stop, ^agent, _}}, &1))
+          end)
+
+          wait_for(fn -> not Map.has_key?(:sys.get_state(Server.Jobs).accepting, retry) end, 500)
+          assert {:error, {:unknown_job, ^retry}} = Server.get_job(retry)
+          assert %{"queued" => 1} = Server.capacity()
+        after
+          :ok = :sys.resume(writer)
+        end
+
+        assert {:ok, _} = Server.cancel(busy)
+        assert {:ok, later} = Server.submit(agent, "later")
+        assert {:ok, _} = Server.JobStore.Writer.load(Server.JobStore.Writer)
+        Server.capacity()
+
+        assert {:ok, %{"status" => "queued", "started_at" => nil}} =
+                 Server.get_job(already_queued)
+
+        assert {:ok, %{"status" => "queued", "started_at" => nil}} = Server.get_job(later)
+        later
+      after
+        :ok = :sys.resume(manager)
+      end
+
+    assert {:ok, %{"state" => "done"}} = Task.await(close)
+
+    assert {:ok, %{"status" => "failed", "started_at" => nil}} =
+             Server.await(already_queued, 5_000)
+
+    assert {:ok, %{"status" => "failed", "started_at" => nil}} = Server.await(later, 5_000)
+  end
+
   test "an accepted retry waits for a pending stop write and runs if the write fails", %{
     tmp_dir: dir
   } do
@@ -1039,15 +1102,16 @@ defmodule GenAgentServer.TasksCrashTest do
 
   test "a close holds later jobs until the agent retires even if its current job is cancelled",
        %{tmp_dir: dir} do
-    boot(dir, nil, max_concurrent: 2)
+    boot(dir, nil, max_concurrent: 2, max_pending: 2, job_ttl_ms: 0)
     assert {:ok, _} = Server.start_agent("first-slot", persona: "worker")
     assert {:ok, _} = Server.start_agent("second-slot", persona: "worker")
     assert {:ok, first} = Server.submit("first-slot", "slow:30000")
     assert {:ok, second} = Server.submit("second-slot", "slow:30000")
     task = start!("queued")
     agent = task["agent"]
+    original = task["job_id"]
     assert {:ok, later} = Server.submit(agent, "later")
-    assert {:ok, %{"status" => "queued"}} = Server.get_job(task["job_id"])
+    assert {:ok, %{"status" => "queued"}} = Server.get_job(original)
     manager = Process.whereis(Server.Manager)
     :ok = :sys.suspend(manager)
 
@@ -1063,7 +1127,14 @@ defmodule GenAgentServer.TasksCrashTest do
       Server.capacity()
       assert {:ok, %{"status" => "queued"}} = Server.get_job(later)
 
-      assert {:ok, _} = Server.cancel(task["job_id"])
+      assert {:ok, _} = Server.cancel(original)
+      assert %{"queued" => 1} = Server.capacity()
+      send(Server.Jobs, :sweep)
+      assert %{"queued" => 1} = Server.capacity()
+      assert {:error, {:unknown_job, ^original}} = Server.get_job(original)
+
+      assert {:ok, unrelated} = Server.submit("first-slot", "unrelated")
+      assert {:ok, %{"status" => "completed"}} = Server.await(unrelated, 5_000)
       assert {:ok, _} = Server.cancel(second)
       Server.capacity()
       assert {:ok, %{"status" => "queued", "started_at" => nil}} = Server.get_job(later)
