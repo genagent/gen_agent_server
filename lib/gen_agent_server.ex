@@ -137,15 +137,22 @@ defmodule GenAgentServer do
     memory_tasks =
       case task_store do
         {GenAgentServer.TaskStore.Memory, args} ->
-          {:ok, ref} = GenAgentServer.TaskStore.Memory.init(args)
-          ref
+          supervisor_table(name, :task_records, fn ->
+            {:ok, ref} = GenAgentServer.TaskStore.Memory.init(args)
+            ref
+          end)
 
         _ ->
           nil
       end
 
     # The supervisor owns this table so close holds survive a Jobs restart.
-    task_close_table = if tasks, do: :ets.new(:task_close_holds, [:set, :public])
+    task_close_table =
+      if tasks do
+        supervisor_table(name, :task_close_holds, fn ->
+          :ets.new(:task_close_holds, [:set, :public])
+        end)
+      end
 
     children = [
       {GenAgentServer.Usage, name: usage_server(name)},
@@ -203,6 +210,22 @@ defmodule GenAgentServer do
         else: children
 
     Supervisor.init(children, strategy: :rest_for_one)
+  end
+
+  # OTP calls init/1 again during a live supervisor code change. Keep the
+  # original table in the child specs so an eventual child restart reuses it.
+  defp supervisor_table(server, kind, create) do
+    key = {__MODULE__, server, kind}
+
+    case Process.get(key) do
+      nil ->
+        table = create.()
+        Process.put(key, table)
+        table
+
+      table ->
+        table
+    end
   end
 
   # ------------------------------------------------------------- personas

@@ -115,9 +115,16 @@ defmodule GenAgentServer.TaskStore.Memory do
   defp last_event(ref), do: :ets.lookup_element(ref, :last_event, 2)
 
   defp select(ref, filters) do
+    guards =
+      for {key, value} <- filters,
+          key in [:state, :owner, :job_id, :idempotency_key],
+          is_binary(value) do
+        {:"=:=", {:map_get, Atom.to_string(key), :"$1"}, value}
+      end
+
     records =
       ref
-      |> :ets.select([{{{:task, :_}, :"$1"}, [], [:"$1"]}])
+      |> :ets.select([{{{:task, :_}, :"$1"}, guards, [:"$1"]}])
       |> Enum.filter(&matches?(&1, filters))
       |> Enum.sort_by(&{&1["updated_at"], &1["id"]}, :desc)
 
