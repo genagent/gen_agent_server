@@ -1096,7 +1096,7 @@ defmodule GenAgentServer.TasksCrashTest do
       job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")}
     )
 
-    {task, busy} = stopped_before_first_turn()
+    {task, busy} = stopped_before_first_turn(idempotency_key: "repeated")
     writer = Process.whereis(Server.JobStore.Writer)
     :ok = :sys.suspend(writer)
 
@@ -1125,12 +1125,26 @@ defmodule GenAgentServer.TasksCrashTest do
     :atomics.put(read_failure, 1, 1)
     send(tasks, {:retry_finished_job, retry})
     assert_receive :rejected_retry_read, 1_000
-    %{outcome: {saved, _code}} = :sys.get_state(tasks).retry_outcomes[retry]
+    state = :sys.get_state(tasks)
+    %{outcome: {saved, _code}} = state.retry_outcomes[retry]
     assert saved["result"]["text"] =~ ~s(report_key "[redacted]")
-    :atomics.put(failing, 1, 0)
+    original_job = task["job_id"]
 
-    assert {:ok, %{"job_id" => ^retry, "state" => "ready_for_review"}} =
-             Server.task_get(task["id"])
+    assert {:ok, %{"job_id" => ^original_job, "pending_retry_job" => ^retry}} =
+             state.mod.get(state.ref, task["id"])
+
+    jobs = Process.whereis(Server.Jobs)
+    :ok = :sys.suspend(jobs)
+
+    try do
+      :atomics.put(failing, 1, 0)
+      reader = Task.async(fn -> start!("first", idempotency_key: "repeated") end)
+
+      assert {:ok, %{"job_id" => ^retry, "state" => "ready_for_review"}} =
+               Task.yield(reader, 500)
+    after
+      :ok = :sys.resume(jobs)
+    end
   end
 
   test "a linked retry uses the published job while Jobs is suspended", %{tmp_dir: dir} do

@@ -297,8 +297,17 @@ defmodule GenAgentServer.Tasks do
 
   defp existing_start(s, %{"pending_retry_job" => retry, "job_id" => current} = task)
        when retry != current do
-    send(self(), {:task_retry_decided, task["id"], retry})
-    {:ok, public(s, task, :admin)}
+    case reconcile_retry(s, task, retry, fn -> :accepting end) do
+      {:ok, task} ->
+        {:ok, public(s, settle(s, task), :admin)}
+
+      :accepting ->
+        send(self(), {:task_retry_decided, task["id"], retry})
+        {:ok, public(s, task, :admin)}
+
+      {:error, _} = error ->
+        error
+    end
   end
 
   defp existing_start(s, task) do
