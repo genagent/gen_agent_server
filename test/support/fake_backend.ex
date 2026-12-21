@@ -119,9 +119,11 @@ defmodule GenAgentServer.FakeBackend do
             text = if session.opts[:mode] == :loud, do: String.upcase(text), else: text
 
             tools =
-              if prompt == "tool",
-                do: [Event.new(:tool_use, %{name: "Read", input: %{}})],
-                else: []
+              case prompt do
+                "tool" -> [Event.new(:tool_use, %{name: "Read", input: %{}})]
+                "journal-burst" -> for n <- 1..80, do: Event.new(:text, %{text: "entry #{n} "})
+                _ -> []
+              end
 
             # The normalized keys documented in GenAgent.Event.
             usage =

@@ -239,6 +239,51 @@ if Code.ensure_loaded?(Snodo.Server) do
     def read(_params, _context), do: {:ok, @schema}
   end
 
+  defmodule GenAgentServer.MCP.Schemas.JobEventsV1 do
+    @moduledoc false
+    use Snodo.Resource.Simple,
+      uri: "gen-agent-server://schemas/job_events/v1",
+      name: "job_events_output_schema_v1",
+      title: "job_events output schema (v1)",
+      description: "JSON Schema (2020-12) for a successful job_events response.",
+      mime_type: "application/json"
+
+    @schema %{
+      "$schema" => "https://json-schema.org/draft/2020-12/schema",
+      "$id" => "gen-agent-server://schemas/job_events/v1",
+      "type" => "object",
+      "additionalProperties" => false,
+      "required" => ~w(ok job_id status events cursor has_more gap),
+      "properties" => %{
+        "ok" => %{"const" => true},
+        "job_id" => %{"type" => "string"},
+        "status" => %{"enum" => ~w(queued running completed failed cancelled interrupted lost)},
+        "events" => %{
+          "type" => "array",
+          "maxItems" => 64,
+          "items" => %{
+            "type" => "object",
+            "additionalProperties" => false,
+            "required" => ~w(kind received_at),
+            "properties" => %{
+              "kind" => %{
+                "enum" =>
+                  ~w(activity session text thinking tool_use tool_result usage result error)
+              },
+              "received_at" => %{"type" => "string", "format" => "date-time"}
+            }
+          }
+        },
+        "cursor" => %{"type" => "string"},
+        "has_more" => %{"type" => "boolean"},
+        "gap" => %{"type" => "boolean"}
+      }
+    }
+
+    @impl true
+    def read(_params, _context), do: {:ok, @schema}
+  end
+
   defmodule GenAgentServer.MCP.Schemas.Index do
     @moduledoc false
     use Snodo.Resource.Simple,
@@ -250,12 +295,13 @@ if Code.ensure_loaded?(Snodo.Server) do
 
     @impl true
     def read(_params, _context) do
-      alias GenAgentServer.MCP.Schemas.{JobWaitManyV1, MonitorV1, MonitorV2}
+      alias GenAgentServer.MCP.Schemas.{JobEventsV1, JobWaitManyV1, MonitorV1, MonitorV2}
 
       resources = [
         {"monitor", MonitorV1, 1},
         {"monitor", MonitorV2, 2},
-        {"job_wait_many", JobWaitManyV1, 1}
+        {"job_wait_many", JobWaitManyV1, 1},
+        {"job_events", JobEventsV1, 1}
       ]
 
       {:ok,

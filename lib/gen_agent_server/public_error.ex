@@ -22,6 +22,8 @@ defmodule GenAgentServer.PublicError do
   def describe(:invalid_wait_ids), do: "job_ids must contain 1 to 32 nonempty strings"
   def describe(:invalid_wait_mode), do: "mode must be any or all"
   def describe(:invalid_wait_timeout), do: "wait timeout must be an integer from 0 to 600000 ms"
+  def describe(:invalid_cursor), do: "invalid cursor"
+  def describe(:invalid_limit), do: "invalid limit"
 
   def describe(%GenAgent.Backend.Error{kind: :session_not_found}),
     do: "the stored session no longer exists; the next turn starts a fresh session"

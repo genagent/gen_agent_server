@@ -8,6 +8,7 @@ defmodule GenAgentServer.MonitorSchemaTest do
   @index "gen-agent-server://schemas"
   @monitor "gen-agent-server://schemas/monitor/v2"
   @wait_many "gen-agent-server://schemas/job_wait_many/v1"
+  @job_events "gen-agent-server://schemas/job_events/v1"
 
   setup do
     previous = Server.MCP.instance()
@@ -34,7 +35,7 @@ defmodule GenAgentServer.MonitorSchemaTest do
         assert {:ok, resources} = Snodo.Client.list_resources(client)
         listed = Map.new(resources, &{&1["uri"], &1})
 
-        for uri <- [@index, @monitor, @wait_many] do
+        for uri <- [@index, @monitor, @wait_many, @job_events] do
           assert %{"mimeType" => "application/json", "name" => _, "description" => _} =
                    listed[uri]
         end
@@ -63,12 +64,59 @@ defmodule GenAgentServer.MonitorSchemaTest do
                  "version" => 1,
                  "uri" => @wait_many,
                  "mimeType" => "application/json"
+               },
+               %{
+                 "tool" => "job_events",
+                 "version" => 1,
+                 "uri" => @job_events,
+                 "mimeType" => "application/json"
                }
              ]
            }
 
     assert schema["$id"] == @monitor
     assert schema["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+  end
+
+  test "job_events exposes safe pages that match the schema", %{admin: admin, runner: runner} do
+    start_supervised!(
+      {Server,
+       name: __MODULE__, backends: %{"fake" => Server.FakeBackend}, base: %{"backend" => "fake"}}
+    )
+
+    agent = "event-schema"
+    assert {:ok, _} = Server.start_agent(agent, @opts ++ [runner_access: true])
+    on_exit(fn -> GenAgent.stop(agent) end)
+    assert {:ok, id} = Server.submit(agent, "tool", @opts ++ [actor: :runner])
+    assert {:ok, %{"status" => "completed"}} = Server.await(id, 5_000, @opts)
+
+    args = %{"job_id" => id, "limit" => 1}
+
+    assert {:ok, %{"isError" => false, "structuredContent" => first}} =
+             Snodo.Client.call_tool(runner, "job_events", args)
+
+    schema = read(runner, @job_events)
+    assert conforms?(first, schema)
+    assert %{"job_id" => ^id, "events" => [%{"kind" => "tool_use"}], "has_more" => true} = first
+
+    assert {:ok, %{"isError" => false, "structuredContent" => second}} =
+             Snodo.Client.call_tool(admin, "job_events", Map.put(args, "cursor", first["cursor"]))
+
+    assert conforms?(second, schema)
+    assert %{"events" => [%{"kind" => "text"}]} = second
+
+    assert {:ok, %{"isError" => true, "content" => [%{"text" => text}]}} =
+             Snodo.Client.call_tool(runner, "job_events", Map.put(args, "cursor", "bad"))
+
+    assert text =~ "invalid cursor"
+
+    assert {:ok, admin_job} = Server.submit(agent, "tool", @opts)
+    assert {:ok, _} = Server.await(admin_job, 5_000, @opts)
+
+    assert {:ok, %{"isError" => true, "content" => [%{"text" => text}]}} =
+             Snodo.Client.call_tool(runner, "job_events", %{"job_id" => admin_job})
+
+    assert text =~ "unknown_job"
   end
 
   test "unknown schema URIs are errors", %{admin: admin, runner: runner} do

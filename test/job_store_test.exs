@@ -87,6 +87,24 @@ defmodule GenAgentServer.JobStoreTest do
     :ok
   end
 
+  test "recovered jobs keep their result and report that the event journal was reset", %{
+    opts: opts
+  } do
+    boot(opts)
+    assert {:ok, id} = Server.submit(@agent, "tool")
+    assert {:ok, %{"status" => "completed"} = job} = Server.await(id, 5_000)
+    assert {:ok, %{"events" => [_ | _], "cursor" => cursor}} = Server.job_events(id)
+
+    crash_jobs()
+
+    assert {:ok, %{"status" => "completed", "events" => [], "gap" => true} = reset} =
+             Server.job_events(id, cursor: cursor)
+
+    assert reset["cursor"] != cursor
+    assert {:ok, %{"gap" => false}} = Server.job_events(id, cursor: reset["cursor"])
+    assert {:ok, ^job} = Server.get_job(id)
+  end
+
   defp sweep do
     send(Server.Jobs, :sweep)
     drain()
@@ -818,6 +836,8 @@ defmodule GenAgentServer.JobStoreTest do
       try do
         assert Task.await(task, 2000) == {:error, :job_store_unavailable}
         assert System.monotonic_time(:millisecond) - sent < 900
+        assert [{claim_ref, :deadline}] = :ets.tab2list(Writer.claims(writer_name()))
+        assert is_reference(claim_ref)
         # The write lands after the refusal; the writer deletes it at once.
         release(writer)
       after
@@ -860,7 +880,7 @@ defmodule GenAgentServer.JobStoreTest do
     assert Server.list_jobs() == []
   end
 
-  # #218: the arbiter is claimed by id in the table Jobs captured at start, so
+  # #218: the arbiter uses the claims table Jobs captured at start, so
   # an arbiter of an earlier writer leaves nothing in its successor's table.
   test "a writer killed before its acceptance write lands leaves no claim and no lost job", %{
     opts: opts,

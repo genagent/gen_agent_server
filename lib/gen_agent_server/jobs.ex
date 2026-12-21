@@ -29,7 +29,7 @@ defmodule GenAgentServer.Jobs do
   use GenServer
 
   alias GenAgent.Client
-  alias GenAgentServer.{JobChanges, Scope, Usage}
+  alias GenAgentServer.{JobChanges, JobEvents, Scope, Usage}
   alias GenAgentServer.JobStore.Writer
 
   @terminal ~w(completed failed cancelled interrupted lost)
@@ -89,6 +89,7 @@ defmodule GenAgentServer.Jobs do
       refs: %{},
       monitors: %{},
       changes: JobChanges.new(),
+      event_logs: %{},
       # Our monitor ref => {pid, subscription ref} for job change subscribers.
       subscribers: %{},
       # Job id => caller monitors. Each monitor owns one wait, even across jobs.
@@ -131,6 +132,7 @@ defmodule GenAgentServer.Jobs do
       task_id: record["task_id"],
       principal: record["principal"],
       runner_labels: record["runner_labels"] == true,
+      event_cursor: {JobEvents.epoch(), true},
       last_event: nil,
       submitted: nil,
       dispatched: nil
@@ -232,7 +234,7 @@ defmodule GenAgentServer.Jobs do
 
       true ->
         {:ok, lineage} = checked
-        id = "job_" <> (:crypto.strong_rand_bytes(6) |> Base.encode16(case: :lower))
+        id = new_job_id(s)
 
         job = %{
           "id" => id,
@@ -288,6 +290,7 @@ defmodule GenAgentServer.Jobs do
           submitted: System.monotonic_time(),
           dispatched: nil,
           last_event: nil,
+          event_cursor: {JobEvents.epoch(), false},
           usage: nil,
           cost_usd: nil
         }
@@ -313,7 +316,7 @@ defmodule GenAgentServer.Jobs do
             # The delegation slot is reserved now, so concurrent submits
             # cannot overrun the limit; released if the write is refused.
             s = count_child(s, lineage)
-            arbiter = Writer.start_arbiter(s.claims_id, id, from, self(), wait)
+            {arbiter, claim} = Writer.start_arbiter(s.claims_id, id, from, self(), wait)
 
             Writer.accept(s.writer, %{
               id: id,
@@ -323,7 +326,8 @@ defmodule GenAgentServer.Jobs do
               row: {id, job, priv},
               table: s.table_id,
               jobs: self(),
-              arbiter: arbiter
+              arbiter: arbiter,
+              claim: claim
             })
 
             entry = %{job: job, priv: priv, lineage: lineage}
@@ -364,6 +368,23 @@ defmodule GenAgentServer.Jobs do
       end
 
     {:reply, reply, s}
+  end
+
+  def handle_call({:job_events, id, cursor, limit, role}, _from, s) do
+    owner = Map.put(event_owner(role), :event_cursor, :"$2")
+    match = {{id, %{"status" => :"$1"}, owner}, [], [{{:"$1", :"$2"}}]}
+
+    result =
+      case :ets.select(s.table, [match]) do
+        [{status, event_cursor}] ->
+          with {:ok, page} <- JobEvents.page(s.event_logs[id], event_cursor, cursor, limit),
+               do: {:ok, Map.merge(page, %{"job_id" => id, "status" => status})}
+
+        [] ->
+          {:error, {:unknown_job, id}}
+      end
+
+    {:reply, result, s}
   end
 
   # `ref` is the subscriber's own monitor of this process, created with an
@@ -546,21 +567,13 @@ defmodule GenAgentServer.Jobs do
     do: {:noreply, settle(s, ref, "failed", nil, {:rejected, reason})}
 
   def handle_info({:gen_agent, :event, _name, ref, event}, s) do
-    with id when is_binary(id) <- s.refs[ref],
-         [{_, job, priv}] <- :ets.lookup(s.table, id) do
-      first? = job["progress"]["events"] == 0
-      received = System.monotonic_time()
-      job = progress(job, event)
-      priv = priv |> Map.put(:last_event, received) |> capture_usage(event)
-      :ets.insert(s.table, {id, job, priv})
-
-      if first? do
-        emit(:first_event, job, %{
-          duration_ms: elapsed_ms(priv.submitted, received),
-          dispatch_to_first_event_ms: elapsed_ms(priv.dispatched, received)
-        })
+    s =
+      with id when is_binary(id) <- s.refs[ref],
+           [{_, job, priv}] <- :ets.lookup(s.table, id) do
+        record_event(s, id, job, priv, event)
+      else
+        _ -> s
       end
-    end
 
     {:noreply, s}
   end
@@ -792,12 +805,44 @@ defmodule GenAgentServer.Jobs do
     tombstones = Map.reject(s.tombstones, fn {_, {_, at}} -> at < stale end)
 
     Process.send_after(self(), :sweep, @sweep_ms)
-    {:noreply, %{s | tombstones: tombstones}}
+    {:noreply, %{s | tombstones: tombstones, event_logs: Map.drop(s.event_logs, removed)}}
   end
 
   def handle_info(_msg, s), do: {:noreply, s}
 
   # ----------------------------------------------------------------- helpers
+  defp new_job_id(s) do
+    id = "job_" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+
+    if Map.has_key?(s.accepting, id) or :ets.member(s.table, id),
+      do: new_job_id(s),
+      else: id
+  end
+
+  defp event_owner(:admin), do: %{}
+  defp event_owner(:runner), do: %{created_by: :runner, principal: nil}
+  defp event_owner({:scoped, scope}), do: %{principal: scope.name}
+
+  defp record_event(s, id, job, priv, event) do
+    first? = job["progress"]["events"] == 0
+    received = System.monotonic_time()
+    job = progress(job, event)
+    priv = priv |> Map.put(:last_event, received) |> capture_usage(event)
+    :ets.insert(s.table, {id, job, priv})
+
+    if first? do
+      emit(:first_event, job, %{
+        duration_ms: elapsed_ms(priv.submitted, received),
+        dispatch_to_first_event_ms: elapsed_ms(priv.dispatched, received)
+      })
+    end
+
+    log =
+      JobEvents.record(s.event_logs[id], Map.get(event, :kind), job["progress"]["last_event_at"])
+
+    %{s | event_logs: Map.put(s.event_logs, id, log)}
+  end
+
   defp change_snapshot(s, limit) do
     %{
       "snapshot" => GenAgentServer.Monitor.snapshot(s, :admin, limit, @terminal),
