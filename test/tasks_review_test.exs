@@ -312,7 +312,7 @@ defmodule GenAgentServer.CrashingTaskStore do
   @impl true
   def init(opts) do
     with {:ok, db} <- SQLite.init(opts),
-         do: {:ok, {db, opts[:trip], opts[:at], opts[:before_read]}}
+         do: {:ok, {db, opts[:trip], opts[:at], opts}}
   end
 
   # :before_events - the write that reports the task as started never happens.
@@ -328,7 +328,7 @@ defmodule GenAgentServer.CrashingTaskStore do
 
   # One clause per trip mode.
   # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
-  def commit({db, trip, at, _before_read}, record, events) do
+  def commit({db, trip, at, _opts}, record, events) do
     cond do
       match?({:inject, _}, at) and events != [] and once?(trip) ->
         elem(at, 1).(record)
@@ -367,14 +367,18 @@ defmodule GenAgentServer.CrashingTaskStore do
   defp once?(trip), do: :atomics.add_get(trip, 1, 1) == 1
 
   @impl true
-  def get({db, _, _, nil}, id), do: SQLite.get(db, id)
-
-  def get({db, _, _, before_read}, id) do
-    with :ok <- before_read.(id), do: SQLite.get(db, id)
+  def get({db, _, _, opts}, id) do
+    with :ok <- before(opts[:before_read], id), do: SQLite.get(db, id)
   end
 
   @impl true
-  def list({db, _, _, _}, filters), do: SQLite.list(db, filters)
+  def list({db, _, _, opts}, filters) do
+    with :ok <- before(opts[:before_list], filters), do: SQLite.list(db, filters)
+  end
+
+  defp before(nil, _input), do: :ok
+  defp before(hook, input), do: hook.(input)
+
   @impl true
   def events({db, _, _, _}, id, limit), do: SQLite.events(db, id, limit)
   @impl true
@@ -405,14 +409,11 @@ defmodule GenAgentServer.TasksCrashTest do
   end
 
   defp boot(dir, at, extra \\ []) do
-    {before_read, extra} = Keyword.pop(extra, :before_read)
+    {hooks, extra} = Keyword.split(extra, [:before_read, :before_list])
 
     store =
       {GenAgentServer.CrashingTaskStore,
-       path: Path.join(dir, "tasks.db"),
-       trip: :atomics.new(1, []),
-       at: at,
-       before_read: before_read}
+       [path: Path.join(dir, "tasks.db"), trip: :atomics.new(1, []), at: at] ++ hooks}
 
     start_supervised!({Server, opts([task_store: store] ++ extra)})
   end
@@ -1071,7 +1072,6 @@ defmodule GenAgentServer.TasksCrashTest do
     test = self()
     failing = :atomics.new(1, [])
     read_failure = :atomics.new(1, [])
-    :atomics.put(failing, 1, 1)
 
     reject = fn task, events ->
       if task["state"] == "ready_for_review" do
@@ -1093,10 +1093,15 @@ defmodule GenAgentServer.TasksCrashTest do
           :ok
         end
       end,
+      before_list: fn
+        %{idempotency_key: "repeated"} -> :atomics.put(failing, 1, 0)
+        _ -> :ok
+      end,
       job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")}
     )
 
     {task, busy} = stopped_before_first_turn(idempotency_key: "repeated")
+    :atomics.put(failing, 1, 1)
     writer = Process.whereis(Server.JobStore.Writer)
     :ok = :sys.suspend(writer)
 
@@ -1137,7 +1142,6 @@ defmodule GenAgentServer.TasksCrashTest do
     :ok = :sys.suspend(jobs)
 
     try do
-      :atomics.put(failing, 1, 0)
       reader = Task.async(fn -> start!("first", idempotency_key: "repeated") end)
 
       assert {:ok, %{"job_id" => ^retry, "state" => "ready_for_review"}} =
