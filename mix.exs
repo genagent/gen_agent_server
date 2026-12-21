@@ -87,7 +87,10 @@ defmodule GenAgentServer.MixProject do
 
   # Library-style: no application callback. Add GenAgentServer to your own
   # supervision tree, or run `mix gen_agent_server.serve`.
-  def application, do: [extra_applications: [:logger, :crypto]]
+  def application do
+    # HTTPS forwarding is available independently of the optional MCP transport.
+    [extra_applications: [:logger, :crypto, ssl: :optional, public_key: :optional]]
+  end
 
   defp elixirc_paths(:test), do: ["lib", "test/support"]
   defp elixirc_paths(_), do: ["lib"]

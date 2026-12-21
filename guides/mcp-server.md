@@ -1,6 +1,7 @@
 # Standalone MCP server
 
-Requires the optional `:snodo` dependency.
+Hosting MCP over HTTP or stdio requires the optional `:snodo` dependency.
+The stdio bridge forwards to a remote server and uses OTP's TLS applications for HTTPS.
 
 ```sh
 mix gen_agent_server.serve                     # stdio, in-memory: one private runner per client

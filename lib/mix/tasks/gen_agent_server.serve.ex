@@ -72,6 +72,8 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
   """
   use Mix.Task
 
+  @compile {:no_warn_undefined, GenAgentServer.MCP}
+
   @switches [
     stdio: :boolean,
     http: :boolean,
@@ -114,6 +116,10 @@ defmodule Mix.Tasks.GenAgentServer.Serve do
         url = env("GEN_AGENT_SERVER_URL") -> {:bridge, url}
         true -> {:stdio, nil}
       end
+
+    if mode != :bridge and not Code.ensure_loaded?(GenAgentServer.MCP) do
+      Mix.raise("serving MCP over stdio or HTTP requires the optional :snodo dependency")
+    end
 
     use_leak_free_claude_runner()
 
