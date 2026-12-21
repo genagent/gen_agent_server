@@ -1241,7 +1241,8 @@ if Code.ensure_loaded?(Snodo.Server) do
     def wait_job(arg, seconds, inst, ctx, view \\ :full)
 
     def wait_job({:ok, id}, seconds, inst, %Snodo.Context{progress: progress} = ctx, view)
-        when not is_nil(progress) and is_integer(seconds) and seconds > 0 do
+        when is_binary(id) and id != "" and not is_nil(progress) and is_integer(seconds) and
+               seconds > 0 do
       opts = [server: inst, actor: actor(ctx), scope: scope(ctx), view: view]
       deadline = System.monotonic_time(:millisecond) + min(seconds, 600) * 1000
       result = await_with_progress(id, deadline, opts, ctx)

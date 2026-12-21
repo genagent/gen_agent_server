@@ -160,7 +160,7 @@ defmodule GenAgentServer.MCPTest do
         Snodo.Client.call_tool(
           client,
           "job_wait",
-          %{"job_id" => id, "wait_seconds" => 8, "view" => "summary"},
+          %{"job_id" => id, "wait_seconds" => 1, "view" => "summary"},
           progress: fn progress ->
             send(observer, {:progress_pending, progress, self()})
 
@@ -172,9 +172,13 @@ defmodule GenAgentServer.MCPTest do
       end)
 
     assert_receive {:progress_pending, %{"progress" => 1}, consumer}, 2_000
-    assert [{ref, _waiter}] = Map.to_list(:sys.get_state(GenAgentServer.Jobs).waiter_jobs)
-    send(GenAgentServer.Jobs, {:await_timeout, ref})
-    GenAgentServer.capacity()
+
+    assert [{_, %{from: {request, _}, timer: timer}}] =
+             Map.to_list(:sys.get_state(GenAgentServer.Jobs).waiter_jobs)
+
+    assert Process.read_timer(timer) in 0..650
+    request_ref = Process.monitor(request)
+    assert_receive {:DOWN, ^request_ref, :process, ^request, :normal}, 1_500
 
     send(worker, :continue_progress)
     assert_receive {:backend_progress_gate, 2, ^worker}, 2_000
@@ -190,6 +194,14 @@ defmodule GenAgentServer.MCPTest do
 
     assert %{"id" => ^id, "status" => "running"} = job
     refute Map.has_key?(job, "result")
+  end
+
+  test "progress preserves the single-job error for an empty ID", %{c: client} do
+    args = %{"job_id" => "", "wait_seconds" => 1}
+    assert {true, text} = call(client, "job_wait", args)
+
+    assert {:ok, %{"isError" => true, "content" => [%{"text" => ^text}]}} =
+             Snodo.Client.call_tool(client, "job_wait", args, progress: fn _ -> :ok end)
   end
 
   test "a runner gets no progress notifications for a visible admin job" do
