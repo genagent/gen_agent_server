@@ -2086,6 +2086,55 @@ defmodule GenAgentServer.TasksCrashTest do
     assert {:error, :task_closed} = Server.task_close(task["id"], "done")
   end
 
+  test "a Jobs restart retries retirement of an agent after its task close commits", %{
+    tmp_dir: dir
+  } do
+    test = self()
+    fail_read = :atomics.new(1, [])
+
+    pause_close = fn
+      %{"state" => "done"}, _events ->
+        :atomics.put(fail_read, 1, 1)
+        send(test, {:close_committed, self()})
+
+        receive do
+          {:EXIT, _supervisor, :shutdown} -> exit(:shutdown)
+        end
+
+      _, _events ->
+        :ok
+    end
+
+    before_read = fn id ->
+      if :atomics.exchange(fail_read, 1, 0) == 1 do
+        send(test, {:retirement_read_failed, id, self()})
+        {:error, :disk}
+      else
+        :ok
+      end
+    end
+
+    boot(dir, {:after_write, pause_close}, before_read: before_read)
+    %{"id" => id, "agent" => agent} = finish!(start!("first"))
+    jobs = Process.whereis(Server.Jobs)
+    manager = Process.whereis(Server.Manager)
+    close = Task.async(fn -> catch_exit(Server.task_close(id, "done")) end)
+    assert_receive {:close_committed, tasks}, 1_000
+    assert {:ok, _} = Server.get_agent(agent)
+
+    monitor = Process.monitor(tasks)
+    Process.exit(jobs, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^tasks, _}, 1_000
+    Task.await(close)
+
+    wait_for(fn -> Server.get_agent(agent) == {:error, {:unknown_agent, agent}} end, 400)
+    assert_receive {:retirement_read_failed, ^id, recovered_tasks}, 1_000
+    assert recovered_tasks != tasks
+    assert Process.whereis(Server.Jobs) != jobs
+    assert {:ok, %{"state" => "done"}} = Server.task_get(id)
+    assert Process.whereis(Server.Manager) == manager
+  end
+
   test "close recovery keeps an agent that was recreated under the task's name", %{tmp_dir: dir} do
     test = self()
     store = {Server.Store.File, path: Path.join(dir, "state.json")}
