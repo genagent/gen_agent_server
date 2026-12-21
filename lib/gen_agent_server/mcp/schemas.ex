@@ -284,6 +284,47 @@ if Code.ensure_loaded?(Snodo.Server) do
     def read(_params, _context), do: {:ok, @schema}
   end
 
+  defmodule GenAgentServer.MCP.Schemas.HistoryListV1 do
+    @moduledoc false
+    use Snodo.Resource.Simple,
+      uri: "gen-agent-server://schemas/history_list/v1",
+      name: "history_list_output_schema_v1",
+      title: "history_list output schema (v1)",
+      description: "JSON Schema (2020-12) for the local session catalog response.",
+      mime_type: "application/json"
+
+    @schema %{
+      "$schema" => "https://json-schema.org/draft/2020-12/schema",
+      "$id" => "gen-agent-server://schemas/history_list/v1",
+      "type" => "object",
+      "additionalProperties" => false,
+      "required" => ["ok", "sessions"],
+      "properties" => %{
+        "ok" => %{"const" => true},
+        "sessions" => %{
+          "type" => "array",
+          "maxItems" => 100,
+          "items" => %{
+            "type" => "object",
+            "additionalProperties" => false,
+            "required" => ~w(provider session_id rollout_id project archived modified_at),
+            "properties" => %{
+              "provider" => %{"enum" => ["claude", "codex"]},
+              "session_id" => %{"type" => "string"},
+              "rollout_id" => %{"type" => ["string", "null"]},
+              "project" => %{"type" => "string"},
+              "archived" => %{"type" => "boolean"},
+              "modified_at" => %{"type" => "string", "format" => "date-time"}
+            }
+          }
+        }
+      }
+    }
+
+    @impl true
+    def read(_params, _context), do: {:ok, @schema}
+  end
+
   defmodule GenAgentServer.MCP.Schemas.Index do
     @moduledoc false
     use Snodo.Resource.Simple,
@@ -295,13 +336,20 @@ if Code.ensure_loaded?(Snodo.Server) do
 
     @impl true
     def read(_params, _context) do
-      alias GenAgentServer.MCP.Schemas.{JobEventsV1, JobWaitManyV1, MonitorV1, MonitorV2}
+      alias GenAgentServer.MCP.Schemas.{
+        HistoryListV1,
+        JobEventsV1,
+        JobWaitManyV1,
+        MonitorV1,
+        MonitorV2
+      }
 
       resources = [
         {"monitor", MonitorV1, 1},
         {"monitor", MonitorV2, 2},
         {"job_wait_many", JobWaitManyV1, 1},
-        {"job_events", JobEventsV1, 1}
+        {"job_events", JobEventsV1, 1},
+        {"history_list", HistoryListV1, 1}
       ]
 
       {:ok,

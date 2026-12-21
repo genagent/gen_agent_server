@@ -320,6 +320,35 @@ If `"gap"` is true, resume from the oldest events returned on that page.
 A terminal job keeps its final result available through `get_job/2`
 independently of how many events the journal can serve.
 
+## Local session history
+
+Configure `:history_sources` to enable the administrator's local session
+catalog. Use Claude's projects directory and Codex's home directory as
+provider roots. Each source lists the absolute working directories whose
+sessions may appear.
+
+```elixir
+history_sources = %{
+  "claude" => %{"root" => "/home/operator/.claude/projects", "projects" => ["/work/app"]},
+  "codex" => %{"root" => "/home/operator/.codex", "projects" => ["/work/app"]}
+}
+
+{:ok, _} = GenAgentServer.start_link(history_sources: history_sources)
+{:ok, sessions} = GenAgentServer.history_list(project: "/work/app", limit: 10)
+```
+
+Configure either provider independently. The catalog matches a working
+directory reported near the start of each transcript against the project's
+configured path. Sessions without matching metadata in the first 64 KiB
+are omitted. Results contain the provider, project, session ID, archived
+flag, modification time, and rollout ID when available. Codex rollouts
+of the same thread can have different rollout IDs or archived flags.
+Compressed rollouts are omitted from this catalog.
+
+The catalog reports observations about files, including sessions started
+outside the server. It returns session metadata and leaves transcripts and
+live sessions untouched.
+
 ## Stores
 
 `GenAgentServer.Store.File` (JSON file, atomic writes, mode 0600) and

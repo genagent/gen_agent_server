@@ -59,6 +59,8 @@ defmodule GenAgentServer do
       (per-backend defaults, e.g. `%{"claude" => %{"model" => "haiku"}}`).
     * `:personas`, `:agents` — seeds; saved state wins on conflict.
     * `:backends` — extra or replacement backends, see `GenAgentServer.Backends`.
+    * `:history_sources` — opt-in provider directories and allowed projects
+      for the administrator's local session catalog. See `history_list/1`.
     * `:max_concurrent` (8) — turns in flight across all agents; further jobs
       wait as `"queued"`. `:infinity` disables the limit.
     * `:max_concurrent_per_backend` — e.g. `%{"codex" => 2}`.
@@ -189,6 +191,29 @@ defmodule GenAgentServer do
   @doc "Names of available backends."
   def backends(opts \\ []) do
     with :ok <- unsupported(opts, "backends"), do: GenServer.call(manager(opts), :backends)
+  end
+
+  @doc """
+  List local session metadata from configured Claude and Codex history sources.
+
+  Uses the reported working directory to match an explicitly allowed project.
+  Options are `:provider` (`"claude"` or `"codex"`), `:project` (an absolute
+  working directory), and `:limit` (1–100, default 30). Newest modification
+  time comes first. No transcript text is returned. Runner and scoped callers
+  receive `{:error, {:admin_only, "history_list"}}`.
+
+  See [Local session history](library.html#local-session-history) for source
+  configuration and the metadata used to identify archived rollouts.
+  """
+  def history_list(opts \\ []) do
+    case {role(opts), opts[:actor]} do
+      {:admin, actor} when actor in [nil, :admin] ->
+        sources = GenServer.call(manager(opts), :history_sources)
+        GenAgentServer.History.list(sources, opts)
+
+      _ ->
+        {:error, {:admin_only, "history_list"}}
+    end
   end
 
   @doc "The registered spec (`%{module: ..}`) for a backend name."
