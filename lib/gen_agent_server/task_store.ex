@@ -37,73 +37,87 @@ end
 
 defmodule GenAgentServer.TaskStore.Memory do
   @moduledoc "No durable storage. Tasks and events live until the server stops."
-  use Agent
   @behaviour GenAgentServer.TaskStore
 
   @closed ~w(done dropped)
 
-  def start_link(opts), do: Agent.start_link(fn -> %{tasks: %{}, events: [], last: 0} end, opts)
-
   @impl true
-  def init(_opts), do: start_link([])
-
-  @impl true
-  def commit(ref, record, events) do
-    Agent.update(ref, fn s ->
-      s = put_in(s.tasks[record["id"]], record)
-
-      Enum.reduce(events, s, fn event, s ->
-        id = s.last + 1
-        %{s | last: id, events: [Map.put(event, "id", id) | s.events]}
-      end)
-    end)
+  def init(_opts) do
+    ref = :ets.new(:task_records, [:ordered_set, :public])
+    :ets.insert(ref, {:last_event, 0})
+    {:ok, ref}
   end
 
   @impl true
-  def delete(ref, id), do: Agent.update(ref, &%{&1 | tasks: Map.delete(&1.tasks, id)})
+  def commit(ref, record, events) do
+    last = last_event(ref)
+    indexed = Enum.with_index(events, last + 1)
+    entries = Enum.map(indexed, fn {event, id} -> {{:event, id}, Map.put(event, "id", id)} end)
+
+    # The task record, appended events and cursor are visible together.
+    :ets.insert(ref, [
+      {{:task, record["id"]}, record},
+      {:last_event, last + length(events)} | entries
+    ])
+
+    :ok
+  end
 
   @impl true
-  def get(ref, id), do: {:ok, Agent.get(ref, & &1.tasks[id])}
+  def delete(ref, id) do
+    :ets.delete(ref, {:task, id})
+    :ok
+  end
 
   @impl true
-  def list(ref, filters), do: {:ok, Agent.get(ref, &select(&1, filters))}
+  def get(ref, id), do: {:ok, task(ref, id)}
+
+  @impl true
+  def list(ref, filters), do: {:ok, select(ref, filters)}
 
   @impl true
   def events(ref, task_id, limit) do
-    events = Agent.get(ref, & &1.events)
+    events =
+      ref
+      |> :ets.select_reverse([{{{:event, :_}, :"$1"}, [], [:"$1"]}])
+      |> Stream.filter(&(&1["task_id"] == task_id))
+      |> Enum.take(limit)
+      |> Enum.reverse()
 
-    {:ok,
-     events |> Enum.filter(&(&1["task_id"] == task_id)) |> Enum.take(limit) |> Enum.reverse()}
+    {:ok, events}
   end
 
   @impl true
   def changes(ref, after_id, filters, limit) do
-    Agent.get(ref, fn s ->
-      events =
-        s.events
-        |> Enum.reverse()
-        |> Stream.filter(&(&1["id"] > after_id and matches?(s.tasks[&1["task_id"]], filters)))
-        |> Enum.take(limit)
+    events = :ets.select(ref, [{{{:event, :"$1"}, :"$2"}, [{:>, :"$1", after_id}], [:"$2"]}])
 
-      {:ok, {events, s.last}}
-    end)
+    events =
+      events
+      |> Stream.filter(&matches?(task(ref, &1["task_id"]), filters))
+      |> Enum.take(limit)
+
+    {:ok, {events, last_event(ref)}}
   end
 
   @impl true
   def snapshot(ref, filters, limit) do
-    Agent.get(ref, fn s ->
-      records = select(s, Map.put(filters, :open, true))
-      {:ok, {Enum.take(records, limit), length(records), s.last}}
-    end)
+    records = select(ref, Map.put(filters, :open, true))
+    {:ok, {Enum.take(records, limit), length(records), last_event(ref)}}
   end
 
   @impl true
-  def close(ref), do: Agent.stop(ref)
+  def close(ref) do
+    :ets.delete(ref)
+    :ok
+  end
 
-  defp select(s, filters) do
+  defp task(ref, id), do: :ets.lookup_element(ref, {:task, id}, 2, nil)
+  defp last_event(ref), do: :ets.lookup_element(ref, :last_event, 2)
+
+  defp select(ref, filters) do
     records =
-      s.tasks
-      |> Map.values()
+      ref
+      |> :ets.select([{{{:task, :_}, :"$1"}, [], [:"$1"]}])
       |> Enum.filter(&matches?(&1, filters))
       |> Enum.sort_by(&{&1["updated_at"], &1["id"]}, :desc)
 

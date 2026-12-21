@@ -133,9 +133,16 @@ defmodule GenAgentServer do
     task_store = opts[:task_store]
     tasks = if task_store, do: Module.concat(name, Tasks)
 
+    # The built-in memory store belongs to the supervisor rather than a child.
     memory_tasks =
-      if match?({GenAgentServer.TaskStore.Memory, _}, task_store),
-        do: Module.concat(name, TaskStore.Memory)
+      case task_store do
+        {GenAgentServer.TaskStore.Memory, args} ->
+          {:ok, ref} = GenAgentServer.TaskStore.Memory.init(args)
+          ref
+
+        _ ->
+          nil
+      end
 
     # The supervisor owns this table so close holds survive a Jobs restart.
     task_close_table = if tasks, do: :ets.new(:task_close_holds, [:set, :public])
@@ -179,11 +186,6 @@ defmodule GenAgentServer do
          usage: usage_server(name)
        )}
     ]
-
-    children =
-      if memory_tasks,
-        do: [{GenAgentServer.TaskStore.Memory, name: memory_tasks} | children],
-        else: children
 
     # Last: it reads jobs to recover, and nothing else depends on it.
     children =
