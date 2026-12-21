@@ -253,7 +253,8 @@ An administrator can call `history_list` with an optional provider
 (`"claude"` or `"codex"`), allowed absolute project directory, and limit
 between 1 and 100. The response is a catalog of metadata. Project
 attribution comes from the reported working directory in the local file.
-Access requires administrator credentials.
+Administrator calls are allowed. HTTP listeners with token authentication
+require the administrator bearer token.
 
 ## Scoped principals
 
