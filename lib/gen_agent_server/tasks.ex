@@ -1291,13 +1291,33 @@ defmodule GenAgentServer.Tasks do
 
   defp bounded(nil, _max), do: nil
 
-  defp bounded(value, max) do
-    value = String.replace_invalid(value, "")
+  defp bounded(value, max) when byte_size(value) <= max, do: String.replace_invalid(value, "")
 
-    value
-    |> binary_part(0, min(byte_size(value), max))
-    |> String.replace_invalid("")
+  defp bounded(value, max) do
+    prefix = binary_part(value, 0, max)
+
+    if String.valid?(prefix) do
+      :binary.copy(prefix)
+    else
+      value |> utf8_prefix(max, []) |> Enum.reverse() |> IO.iodata_to_binary()
+    end
   end
+
+  # Invalid bytes do not use up the output budget. Stop before a code point
+  # that would cross the limit.
+  defp utf8_prefix(<<codepoint::utf8, rest::binary>>, remaining, parts) do
+    encoded = <<codepoint::utf8>>
+    size = byte_size(encoded)
+
+    if size <= remaining,
+      do: utf8_prefix(rest, remaining - size, [encoded | parts]),
+      else: parts
+  end
+
+  defp utf8_prefix(<<_invalid, rest::binary>>, remaining, parts) when remaining > 0,
+    do: utf8_prefix(rest, remaining, parts)
+
+  defp utf8_prefix(_rest, _remaining, parts), do: parts
 
   defp now, do: DateTime.utc_now() |> DateTime.to_iso8601()
 end

@@ -128,6 +128,9 @@ defmodule GenAgentServer.FakeBackend do
 
             terminal =
               case prompt do
+                "reply-bytes:" <> encoded ->
+                  Event.new(:result, %{result | text: Base.decode64!(encoded)})
+
                 p when p in ["fail", "session-fail"] ->
                   Event.new(:error, %{reason: :fake_failure})
 
