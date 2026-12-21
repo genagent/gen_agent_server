@@ -1158,6 +1158,33 @@ defmodule GenAgentServer.TasksCrashTest do
     end
   end
 
+  test "a repeated task start does not wait on an unlinked retry", %{tmp_dir: dir} do
+    boot(dir, nil,
+      max_concurrent: 1,
+      job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")}
+    )
+
+    {task, _busy} = stopped_before_first_turn(idempotency_key: "repeated")
+    id = task["id"]
+    writer = Process.whereis(Server.JobStore.Writer)
+    jobs = Process.whereis(Server.Jobs)
+    :ok = :sys.suspend(writer)
+
+    try do
+      restart_during_retry_admission(id)
+      :ok = :sys.suspend(jobs)
+
+      try do
+        reader = Task.async(fn -> start!("first", idempotency_key: "repeated") end)
+        assert {:ok, %{"id" => ^id, "state" => "stopped"}} = Task.yield(reader, 500)
+      after
+        :ok = :sys.resume(jobs)
+      end
+    after
+      :ok = :sys.resume(writer)
+    end
+  end
+
   test "a repeated task start reads an already published retry outcome", %{tmp_dir: dir} do
     boot(dir, nil, max_concurrent: 1)
     {task, busy} = stopped_before_first_turn(idempotency_key: "repeated")

@@ -288,11 +288,21 @@ defmodule GenAgentServer.Tasks do
       launch(s, spec)
     else
       {:existing, task} ->
-        with {:ok, task} <- resolve_retry(s, task), do: {:ok, public(s, settle(s, task), :admin)}
+        existing_start(s, task)
 
       error ->
         error
     end
+  end
+
+  defp existing_start(s, %{"pending_retry_job" => retry, "job_id" => current} = task)
+       when retry != current do
+    send(self(), {:task_retry_decided, task["id"], retry})
+    {:ok, public(s, task, :admin)}
+  end
+
+  defp existing_start(s, task) do
+    with {:ok, task} <- resolve_retry(s, task), do: {:ok, public(s, settle(s, task), :admin)}
   end
 
   defp start_spec(attrs) do
@@ -1400,12 +1410,7 @@ defmodule GenAgentServer.Tasks do
   end
 
   defp reconcile_retry(s, %{"pending_retry_job" => id, "job_id" => id} = task) do
-    reconcile_retry(s, task, id, fn ->
-      case GenAgentServer.job_record(id, server: s.server) do
-        {job, code} -> {:ok, job, code}
-        nil -> :missing
-      end
-    end)
+    reconcile_retry(s, task, id, fn -> published_retry(s, id) end)
   end
 
   defp reconcile_retry(s, %{"pending_retry_job" => id} = task) do
@@ -1417,6 +1422,15 @@ defmodule GenAgentServer.Tasks do
   end
 
   defp reconcile_retry(_s, task), do: {:ok, task}
+
+  defp published_retry(s, id) do
+    case GenAgentServer.job_record(id, server: s.server) do
+      {job, code} -> {:ok, job, code}
+      nil -> :missing
+    end
+  rescue
+    ArgumentError -> {:error, :server_unavailable}
+  end
 
   defp reconcile_retry(s, task, id, lookup) do
     case Map.fetch(s.retry_outcomes, id) do
