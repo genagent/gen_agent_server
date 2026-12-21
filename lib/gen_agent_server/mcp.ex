@@ -152,6 +152,7 @@ if Code.ensure_loaded?(Snodo.Server) do
     resource(GenAgentServer.MCP.Schemas.Index)
     resource(GenAgentServer.MCP.Schemas.MonitorV1)
     resource(GenAgentServer.MCP.Schemas.MonitorV2)
+    resource(GenAgentServer.MCP.Schemas.JobWaitManyV1)
 
     tool "backends_list",
       description:
@@ -632,6 +633,63 @@ if Code.ensure_loaded?(Snodo.Server) do
             {:ok, reply}
         end
       end
+    end
+
+    tool "job_wait_many",
+      description:
+        "Wait for any or all of up to 32 jobs, then return one snapshot per unique ID in request order. On timeout returns the latest snapshots. Missing, expired or inaccessible jobs fail the wait." do
+      argument(
+        "job_ids",
+        %{
+          "type" => "array",
+          "items" => %{"type" => "string", "minLength" => 1},
+          "minItems" => 1,
+          "maxItems" => 32
+        },
+        required: true
+      )
+
+      argument("mode", :string, enum: ["any", "all"], required: true)
+      argument("wait_seconds", :integer, minimum: 0, maximum: 600)
+      argument("view", :string, enum: ["full", "summary"])
+
+      @impl true
+      def call(args, ctx) do
+        helpers = GenAgentServer.MCP.Helpers
+
+        with {:ok, view} <- helpers.view(args),
+             {:ok, timeout} <- wait_timeout(Map.get(args, "wait_seconds", 60)) do
+          opts = [
+            server: GenAgentServer.MCP.instance(),
+            actor: helpers.actor(ctx),
+            scope: helpers.scope(ctx),
+            view: view
+          ]
+
+          jobs =
+            GenAgentServer.RunnerView.await_many(
+              args["job_ids"],
+              mode(args["mode"]),
+              timeout,
+              opts
+            )
+
+          helpers.reply(jobs, &%{"jobs" => &1}, ctx)
+        else
+          {:error, reply} -> {:ok, reply}
+        end
+      end
+
+      defp wait_timeout(seconds) when is_integer(seconds) and seconds in 0..600,
+        do: {:ok, seconds * 1000}
+
+      defp wait_timeout(_),
+        do:
+          {:error, Snodo.Result.error("invalid wait_seconds: expected an integer from 0 to 600")}
+
+      defp mode("any"), do: :any
+      defp mode("all"), do: :all
+      defp mode(_), do: nil
     end
 
     tool "job_get",

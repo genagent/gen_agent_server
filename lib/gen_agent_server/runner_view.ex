@@ -83,6 +83,15 @@ defmodule GenAgentServer.RunnerView do
     end
   end
 
+  @doc "Wait for a job set and project its snapshots for the caller."
+  def await_many(ids, mode, timeout \\ 300_000, opts \\ []) do
+    with {:ok, opts, view} <- read_opts(opts),
+         {:ok, jobs} <- GenAgentServer.await_many(ids, mode, timeout, facade_opts(opts)) do
+      opts = with_reach(opts)
+      {:ok, Enum.map(jobs, &project(&1, opts, view))}
+    end
+  end
+
   @doc """
   List jobs as the caller may see them: `GenAgentServer.list_jobs/1`
   (filters `:agent`, `:status`, `:labels`, `:limit`) with the caller's
@@ -302,6 +311,9 @@ defmodule GenAgentServer.RunnerView do
     :runner_persona_required,
     :runner_backend_override,
     :invalid_event,
+    :invalid_wait_ids,
+    :invalid_wait_mode,
+    :invalid_wait_timeout,
     :tasks_disabled,
     :task_closed,
     :server_unavailable,

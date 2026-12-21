@@ -479,6 +479,25 @@ Omit `view` or use `"full"` for the usual response. Lists still return brief
 entries. Reading a summary leaves the full result available until job expiry
 or, with in-memory storage, a server restart.
 
+## Waiting for a set of jobs
+
+Call `job_wait_many` with up to 32 job IDs and a `mode` of `"any"` or
+`"all"`. A job that is already terminal counts toward the condition. The
+response contains a `jobs` array in request order, with repeated IDs collapsed
+to their first occurrence. An empty list or a missing, expired or inaccessible
+job returns an error for the request.
+
+```sh
+bin/gas job_wait_many '{"job_ids":["job_…","job_…"],"mode":"any","wait_seconds":30,"view":"summary"}'
+```
+
+The wait returns snapshots when the condition is met or its timeout expires.
+Check each status to see which jobs finished. Other jobs can continue after
+the response, and reading a result leaves it available for future reads.
+The Elixir API is `GenAgentServer.await_many(ids, mode, timeout_ms, opts)`,
+where the mode is `:any` or `:all`. Use `GenAgentServer.RunnerView.await_many/4`
+when returning those snapshots to a runner.
+
 ## Watching known jobs from the shell
 
 ```sh

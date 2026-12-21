@@ -40,7 +40,7 @@ defmodule GenAgentServer.MCPTest do
 
     assert names ==
              ~w(agent_delete agent_get agent_list agent_message agent_notify agent_start agent_stop agent_update
-                       backends_list hook_event job_cancel job_changes job_get job_list job_wait monitor options_reference
+                       backends_list hook_event job_cancel job_changes job_get job_list job_wait job_wait_many monitor options_reference
                        persona_delete persona_get persona_list persona_put run submit task_changes task_close
                        task_get task_list task_message task_start task_stop task_update usage)
   end
@@ -68,6 +68,31 @@ defmodule GenAgentServer.MCPTest do
         ] do
       assert_raise ArgumentError, error, fn -> GenAgentServer.MCP.runtime_for_tools(policy) end
     end
+  end
+
+  test "job_wait_many returns role-projected snapshots and rejects a hidden member" do
+    assert {:ok, _} = GenAgentServer.start_agent("shared", runner_access: true)
+    assert {:ok, _} = GenAgentServer.start_agent("private")
+    assert {:ok, %{"id" => shared}} = GenAgentServer.ask("shared", "admin result")
+    assert {:ok, %{"id" => private}} = GenAgentServer.ask("private", "private result")
+
+    assert {:ok, runner} =
+             Snodo.Client.direct(GenAgentServer.MCP.runtime(),
+               auth: %{role: :runner, subject: "r"}
+             )
+
+    assert {false, %{"jobs" => [job]}} =
+             call(runner, "job_wait_many", %{"job_ids" => [shared, shared], "mode" => "all"})
+
+    assert %{"id" => ^shared, "status" => "completed"} = job
+    refute Map.has_key?(job, "result")
+    refute Map.has_key?(job, "prompt")
+
+    assert {true, message} =
+             call(runner, "job_wait_many", %{"job_ids" => [shared, private], "mode" => "any"})
+
+    assert message =~ private
+    refute message =~ "private result"
   end
 
   test "options_reference is built from the backend schema", %{c: c} do

@@ -19,6 +19,10 @@ defmodule GenAgentServer.PublicError do
   def info(:cwd_missing), do: %{"kind" => "cwd_missing"}
   def info(_reason), do: nil
 
+  def describe(:invalid_wait_ids), do: "job_ids must contain 1 to 32 nonempty strings"
+  def describe(:invalid_wait_mode), do: "mode must be any or all"
+  def describe(:invalid_wait_timeout), do: "wait timeout must be an integer from 0 to 600000 ms"
+
   def describe(%GenAgent.Backend.Error{kind: :session_not_found}),
     do: "the stored session no longer exists; the next turn starts a fresh session"
 

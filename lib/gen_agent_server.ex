@@ -809,6 +809,58 @@ defmodule GenAgentServer do
   end
 
   @doc """
+  Wait for `:any` or `:all` of 1 to 32 job IDs, using one timeout in
+  milliseconds (0 to 600,000). Returns snapshots in input order with
+  duplicates removed. Already finished jobs count toward the condition.
+
+  A timeout returns the latest snapshots without cancelling work. A missing,
+  expired or inaccessible job returns `{:error, {:unknown_job, id}}`.
+  Visibility is checked before and after waiting. Use
+  `GenAgentServer.RunnerView.await_many/4` for runner-facing projection.
+  """
+  def await_many(job_ids, mode, timeout \\ 300_000, opts \\ []) do
+    scope!(opts)
+    started = System.monotonic_time(:millisecond)
+
+    with {:ok, ids} <- wait_ids(job_ids),
+         :ok <- wait_condition(mode, timeout),
+         {:ok, view} <- job_view(opts),
+         :ok <- wait_jobs_visible(ids, opts),
+         {:ok, jobs} <-
+           GenServer.call(
+             jobs(opts),
+             {:await_many, ids, mode, started + timeout},
+             timeout + @call
+           ),
+         :ok <- wait_jobs_visible(ids, opts) do
+      {:ok, Enum.map(jobs, &GenAgentServer.JobView.apply(&1, view))}
+    end
+  end
+
+  defp wait_ids(ids) when is_list(ids) and length(ids) in 1..32 do
+    if Enum.all?(ids, &(is_binary(&1) and &1 != "")),
+      do: {:ok, Enum.uniq(ids)},
+      else: {:error, :invalid_wait_ids}
+  end
+
+  defp wait_ids(_), do: {:error, :invalid_wait_ids}
+
+  defp wait_condition(mode, _timeout) when mode not in [:any, :all],
+    do: {:error, :invalid_wait_mode}
+
+  defp wait_condition(_mode, timeout) when is_integer(timeout) and timeout in 0..600_000, do: :ok
+  defp wait_condition(_mode, _timeout), do: {:error, :invalid_wait_timeout}
+
+  defp wait_jobs_visible(ids, opts) do
+    Enum.reduce_while(ids, :ok, fn id, :ok ->
+      case scope_visible(id, opts) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  @doc """
   Read a job without consuming it. Option `view: :summary` returns only id,
   status, timestamps and numeric progress counters.
 
