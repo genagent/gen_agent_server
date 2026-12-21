@@ -19,7 +19,7 @@ defmodule GenAgentServer.Tasks do
   use GenServer
   require Logger
 
-  alias GenAgentServer.JobView
+  alias GenAgentServer.{JobView, Manager}
 
   @closed ~w(done dropped)
   @states ~w(not_started working needs_input ready_for_review stopped) ++ @closed
@@ -144,11 +144,17 @@ defmodule GenAgentServer.Tasks do
   #
   # The caller's reach is read once, at the start, like a job read: an agent
   # relabelled out of the scope while the update runs does not stop it.
-  def handle_call({:update, id, attrs, role, sessions}, _from, s) do
+  # `lookups` were read by the caller before its request waited here
+  # (update_lookups/3), which is the "read once, at the start" of an update.
+  def handle_call({:update, id, attrs, role, sessions, {_, _, table} = lookups}, _from, s) do
+    key = attrs["report_key_hash"]
+
     reply =
-      with {:ok, task, reach} <- fetch_own(s, id, role, sessions, attrs["report_key_hash"]),
+      with {:ok, task, reach} <- fetch_own(s, id, role, sessions, key, lookups),
            :ok <- open(task),
            {:ok, new} <- apply_update(s, task, attrs),
+           # Settlement can wait on the store while the agent is retired.
+           :ok <- current_launch(task, table),
            {:ok, new} <- save(s, task, new) do
         {:ok, own_public(s, new, role, sessions, reach)}
       end
@@ -850,25 +856,74 @@ defmodule GenAgentServer.Tasks do
     end
   end
 
-  # For an update. The caller's reach is read before the task, so a stalled
-  # manager reads the same for a task that exists outside it as for one that
-  # does not; and a task the caller may not update is not settled.
-  defp fetch_own(s, id, role, sessions, key) do
-    with true <- is_binary(id),
-         :ok <- key_shape(key),
+  @doc false
+  # The Manager lookups of an update (the caller's reach, and the launch of
+  # the agent it is bound to), made in the caller's process before it calls
+  # this one: a stalled Manager then holds up that caller, not every task
+  # call queued behind it here. `server` is the instance name.
+  def update_lookups(:admin, [], _server), do: {:ok, {:all, nil, nil}}
+
+  def update_lookups(role, sessions, server) do
+    s = %{server: server}
+
+    with table when is_reference(table) <-
+           Manager.incarnation_table(Module.concat(server, "Manager")),
          {:ok, reach} <- reach(s, role),
-         {:ok, bound} <- bound_launch(s, sessions, reach),
+         {:ok, bound} <- bound_launch(s, sessions, reach) do
+      {:ok, {reach, bound, table}}
+    else
+      :undefined -> {:error, :server_unavailable}
+      {:error, _} = error -> error
+    end
+  end
+
+  # For an update. The caller's reach is read before the task (by
+  # update_lookups/3), so a stalled manager reads the same for a task that
+  # exists outside it as for one that does not; and a task the caller may not
+  # update is not settled.
+  defp fetch_own(s, id, role, sessions, key, {reach, _bound, table} = lookups) do
+    with :ok <- current_manager(table) do
+      result = fetch_update_task(s, id, role, sessions, key, lookups)
+
+      with :ok <- current_manager(table),
+           {:ok, task} <- result,
+           do: {:ok, settle(s, task), reach}
+    end
+  end
+
+  defp fetch_update_task(s, id, role, sessions, key, {reach, bound, table}) do
+    with :ok <- key_shape(key),
          {:ok, %{} = task} <- s.mod.get(s.ref, id),
          true <- reach == :all or same_launch?(task, reach[task["agent"]]),
          true <- key_holder?(task, role, key),
-         :ok <- own_task(task, sessions, bound) do
-      {:ok, settle(s, task), reach}
+         :ok <- own_task(task, sessions, bound),
+         :ok <- current_launch(task, table) do
+      {:ok, task}
     else
       {:error, :server_unavailable} = error -> error
       {:error, {:unknown_task, _}} = error -> error
       {:error, {:invalid_task, _}} = error -> error
       {:error, reason} -> {:error, {:task_store_failed, reason}}
       _ -> {:error, {:unknown_task, id}}
+    end
+  end
+
+  # Check before and after reading the task so an expired generation is
+  # reported consistently for existing and missing task IDs.
+  defp current_manager(nil), do: :ok
+
+  defp current_manager(table) do
+    if :ets.info(table, :owner) == :undefined, do: {:error, :server_unavailable}, else: :ok
+  end
+
+  # The caller's label and scope decision stays fixed, but a retired agent
+  # incarnation must never be used by a queued update. The table belongs to
+  # the Manager that provided the lookups and disappears when it exits.
+  defp current_launch(_task, nil), do: :ok
+
+  defp current_launch(task, table) do
+    with {:ok, current} <- Manager.current_incarnation(table, task["agent"]) do
+      if same_launch?(task, current), do: :ok, else: {:error, {:unknown_task, task["id"]}}
     end
   end
 

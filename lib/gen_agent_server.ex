@@ -1631,11 +1631,25 @@ defmodule GenAgentServer do
               |> Map.put(:report_key_hash, GenAgentServer.Tasks.key_hash(key)),
             else: input
 
-        message = &{:update, &1["task_id"], Map.delete(&1, "task_id"), role, sessions}
+        server = instance(opts)
+
+        # The Manager lookups run here, in the caller's process, as the
+        # message is built: a stalled Manager holds up this caller only.
+        message = &task_update_message(&1, role, sessions, server)
+
         # The scope is in the message's role; task_call refuses one in opts.
         task_call(Map.put(input, :task_id, task_id), message, Keyword.delete(opts, :scope))
     end
   end
+
+  defp task_update_message(%{"task_id" => id} = attrs, role, sessions, server)
+       when is_binary(id) do
+    with {:ok, lookups} <- GenAgentServer.Tasks.update_lookups(role, sessions, server),
+         do: {:update, id, Map.delete(attrs, "task_id"), role, sessions, lookups}
+  end
+
+  defp task_update_message(attrs, _role, _sessions, _server),
+    do: {:error, {:unknown_task, attrs["task_id"]}}
 
   @doc """
   Experimental. While the task's job is unfinished, send `text` with
@@ -1712,16 +1726,26 @@ defmodule GenAgentServer do
   # A scope reaches the task process only inside a message's role
   # (`task_update/2`); one left in `opts` is refused here, whatever the caller.
   defp task_call(input, message, opts) do
-    with :ok <- unsupported(opts, "task_*") do
-      case Process.whereis(Module.concat(instance(opts), Tasks)) do
-        nil ->
-          {:error, :tasks_disabled}
+    name = Module.concat(instance(opts), Tasks)
 
-        pid ->
-          with {:ok, attrs} <- GenAgentServer.Tasks.input(input),
-               do: GenServer.call(pid, message.(attrs), 60_000)
+    with :ok <- unsupported(opts, "task_*") do
+      if Process.whereis(name) do
+        with {:ok, attrs} <- GenAgentServer.Tasks.input(input),
+             do: call_tasks(name, message.(attrs))
+      else
+        {:error, :tasks_disabled}
       end
     end
+  end
+
+  # By name, since building the message can take a while (an update's Manager
+  # lookups) and the process may restart meanwhile.
+  defp call_tasks(_name, {:error, _} = error), do: error
+
+  defp call_tasks(name, message) do
+    GenServer.call(name, message, 60_000)
+  catch
+    :exit, {:noproc, _} -> {:error, :server_unavailable}
   end
 
   # -------------------------------------------------------------- helpers
