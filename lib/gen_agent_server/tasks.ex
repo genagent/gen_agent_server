@@ -44,12 +44,16 @@ defmodule GenAgentServer.Tasks do
   @url_bytes 2048
   @max_tags 16
   @snapshot_limit 200
+  @retry_outcome_delay_ms 1_000
 
   # The worker's report key is stored only as `report_key_hash`; the key
   # itself lives only in the call that submits the prompt carrying it.
   # `key_job` is that prompt's job. Neither is ever returned.
   # `key_delivered` records, when `key_job` settles, whether it started.
-  @private ~w(report_job settled_job idempotency_hash incarnation report_key_hash key_job key_delivered)
+  @private ~w(
+    report_job settled_job idempotency_hash incarnation report_key_hash key_job key_delivered
+    pending_retry_job
+  )
   # Free text a runner does not get back, as with admin job results.
   @content ~w(last_report question options outputs idempotency_key close_note)
   @row ~w(id title state owner tags priority updated_at)
@@ -98,10 +102,13 @@ defmodule GenAgentServer.Tasks do
           mod: mod,
           ref: ref,
           server: Keyword.fetch!(opts, :server),
-          report_tool: Keyword.fetch!(opts, :report_tool)
+          report_tool: Keyword.fetch!(opts, :report_tool),
+          retry_outcomes: %{},
+          retry_lookups: %{}
         }
 
         recover(s)
+        GenAgentServer.Jobs.recover_retry_stops(Module.concat(s.server, Jobs))
         {:ok, s}
 
       {:error, reason} ->
@@ -116,6 +123,106 @@ defmodule GenAgentServer.Tasks do
   def handle_info({:task_job_finished, job, code}, s) do
     with {:ok, tasks} <- s.mod.list(s.ref, %{job_id: job["id"]}) do
       Enum.each(tasks, &settle(s, &1, {job, code}))
+    end
+
+    {:noreply, s}
+  end
+
+  def handle_info(
+        {:task_retry_finished, %{"id" => id, "label" => label, "agent" => agent} = job, code},
+        s
+      ) do
+    job =
+      job
+      |> Map.take(~w(id label agent status started_at))
+      |> Map.put("result", %{
+        "text" => bounded(get_in(job, ["result", "text"]), @report_scan_bytes)
+      })
+
+    retry = %{
+      label: label,
+      agent: agent,
+      outcome: fn task -> {retry_outcome_job(task, job), code} end
+    }
+
+    {:noreply, store_retry_outcome(s, id, retry)}
+  end
+
+  def handle_info({:retry_finished_job, id}, s) do
+    case Map.pop(s.retry_outcomes, id) do
+      {%{} = retry, keep} ->
+        {:noreply, store_retry_outcome(%{s | retry_outcomes: keep}, id, retry)}
+
+      {nil, _keep} ->
+        {:noreply, s}
+    end
+  end
+
+  def handle_info({:retry_previous_job, id, outcome}, s) do
+    case s.retry_outcomes[id] do
+      %{previous?: true} -> {:noreply, s}
+      nil -> {:noreply, store_retry_outcome(s, id, outcome)}
+      _retry_outcome -> {:noreply, s}
+    end
+  end
+
+  def handle_info({:task_retry_decided, task_id, retry}, s),
+    do: {:noreply, queue_retry_lookup(s, task_id, retry, 0)}
+
+  def handle_info({:start_retry_lookup, task_id, retry, token} = message, s) do
+    if s.retry_lookups[retry] == token do
+      case Process.whereis(Module.concat(s.server, Jobs)) do
+        nil -> Process.send_after(self(), message, @retry_outcome_delay_ms)
+        jobs -> GenAgentServer.Jobs.lookup_task_retry(jobs, retry, task_id, token)
+      end
+    end
+
+    {:noreply, s}
+  end
+
+  def handle_info({:task_retry_lookup, task_id, retry, token, status}, s) do
+    if s.retry_lookups[retry] == token do
+      s = %{s | retry_lookups: Map.delete(s.retry_lookups, retry)}
+
+      result =
+        with {:ok, %{"pending_retry_job" => ^retry} = task} <- s.mod.get(s.ref, task_id),
+             {:ok, task} <- reconcile_retry(s, task, retry, fn -> status end) do
+          recover(s, task, job(s, task["job_id"]))
+        end
+
+      s =
+        if match?({:error, _}, result),
+          do: queue_retry_lookup(s, task_id, retry, @retry_outcome_delay_ms),
+          else: s
+
+      {:noreply, s}
+    else
+      {:noreply, s}
+    end
+  end
+
+  def handle_info({:recover_retry_stop, task_id, retry, token} = message, s) do
+    jobs = Module.concat(s.server, Jobs)
+
+    # A committed stop or close clears the marker in the same task-store write.
+    case s.mod.get(s.ref, task_id) do
+      {:ok, %{"pending_retry_job" => ^retry}} ->
+        GenAgentServer.Jobs.finish_retry_stop(jobs, retry, token, false)
+
+      {:ok, %{"state" => state} = task} when state in @closed ->
+        case stop_agent(s, task) do
+          {:error, :server_unavailable} ->
+            Process.send_after(self(), message, @retry_outcome_delay_ms)
+
+          _ ->
+            GenAgentServer.Jobs.finish_retry_stop(jobs, retry, token, true)
+        end
+
+      {:ok, _} ->
+        GenAgentServer.Jobs.finish_retry_stop(jobs, retry, token, true)
+
+      {:error, _} ->
+        Process.send_after(self(), message, @retry_outcome_delay_ms)
     end
 
     {:noreply, s}
@@ -180,9 +287,31 @@ defmodule GenAgentServer.Tasks do
          :ok <- parent(s, spec.fields["parent_id"]) do
       launch(s, spec)
     else
-      {:existing, task} -> {:ok, public(s, settle(s, task), :admin)}
-      error -> error
+      {:existing, task} ->
+        existing_start(s, task)
+
+      error ->
+        error
     end
+  end
+
+  defp existing_start(s, %{"pending_retry_job" => retry, "job_id" => current} = task)
+       when retry != current do
+    case reconcile_retry(s, task, retry, fn -> :accepting end) do
+      {:ok, task} ->
+        {:ok, public(s, settle(s, task), :admin)}
+
+      :accepting ->
+        send(self(), {:task_retry_decided, task["id"], retry})
+        {:ok, public(s, task, :admin)}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp existing_start(s, task) do
+    with {:ok, task} <- resolve_retry(s, task), do: {:ok, public(s, settle(s, task), :admin)}
   end
 
   defp start_spec(attrs) do
@@ -407,11 +536,12 @@ defmodule GenAgentServer.Tasks do
   # `:task_id` marks the job as submitted here; recovery trusts nothing else.
   # `preview` is what the job keeps as its prompt preview: the prompt without
   # the closing line, so the key is not in the job store.
-  defp submit(s, task, prompt, preview) do
+  defp submit(s, task, prompt, preview, retry_id \\ nil) do
     opts = [
       preview: preview,
       label: task["id"],
       task_id: task["id"],
+      task_retry_id: retry_id,
       incarnation: task["incarnation"],
       server: s.server
     ]
@@ -548,9 +678,16 @@ defmodule GenAgentServer.Tasks do
   end
 
   defp answer_next(s, task, text, expected) do
-    settled = settle(s, task)
-    with :ok <- same_question(settled, expected), do: resume(s, settled, text)
+    with {:ok, task} <- resolve_retry(s, task),
+         :ok <- retry_resolved(task),
+         settled = settle(s, task),
+         :ok <- same_question(settled, expected) do
+      resume(s, settled, text)
+    end
   end
+
+  defp retry_resolved(%{"pending_retry_job" => _id}), do: {:error, :server_unavailable}
+  defp retry_resolved(_task), do: :ok
 
   # An answer is read now or not at all: it joins the running turn, or, if
   # the turn has just ended, becomes the next prompt (checked again against
@@ -605,18 +742,11 @@ defmodule GenAgentServer.Tasks do
   # The key itself is not kept, so that prompt carries a new one, replacing
   # the stored hash. A task from before report keys gets the line without one.
   defp resume(s, task, text) do
-    with {:ok, prompt, task} <- resume_prompt(s, task, text),
-         {:ok, job_id} <- submit(s, task, prompt, text) do
+    with {:ok, prompt, task, retry_id} <- resume_prompt(s, task, text),
+         {:ok, job_id} <- submit_resume(s, task, prompt, text, retry_id) do
       keyed? = prompt != text
 
-      new = clear_question(%{task | "state" => "working", "job_id" => job_id})
-
-      new =
-        if keyed? and Map.has_key?(new, "report_key_hash"),
-          do: new |> Map.put("key_job", job_id) |> Map.delete("key_delivered"),
-          else: new
-
-      case save(s, task, new) do
+      case link_submitted_resume(s, task, job_id, keyed?) do
         {:ok, _} ->
           {:ok, %{"route" => "prompt", "task_id" => task["id"], "job_id" => job_id}}
 
@@ -627,65 +757,132 @@ defmodule GenAgentServer.Tasks do
     end
   end
 
+  defp link_submitted_resume(s, %{"pending_retry_job" => id} = task, id, _keyed?) do
+    case finished(s, id) do
+      {job, code} -> link_observed_retry(s, task, job, code)
+      nil -> link_resume(s, task, id, true)
+    end
+  end
+
+  defp link_submitted_resume(s, task, id, keyed?), do: link_resume(s, task, id, keyed?)
+
+  defp submit_resume(s, task, prompt, text, retry_id) do
+    case submit(s, task, prompt, text, retry_id) do
+      {:error, reason} = error when reason != :server_unavailable ->
+        with {:ok, _} <- forget_retry(s, task), do: error
+
+      result ->
+        result
+    end
+  end
+
+  defp link_resume(s, task, job_id, keyed?) do
+    save(s, task, resumed_task(task, job_id, keyed?))
+  end
+
+  defp resumed_task(task, job_id, keyed?) do
+    new = clear_question(%{task | "state" => "working", "job_id" => job_id})
+
+    if keyed? and Map.has_key?(new, "report_key_hash"),
+      do: new |> Map.put("key_job", job_id) |> Map.delete("key_delivered"),
+      else: new
+  end
+
   # The new key's hash is saved before the prompt carrying it is submitted,
-  # so no prompt ever carries a key the store does not match.
+  # along with the retry's job ID so recovery can find that exact job.
   defp resume_prompt(s, task, text) do
     cond do
       not key_undelivered?(s, task) ->
-        {:ok, text, task}
+        {:ok, text, task, nil}
 
       Map.has_key?(task, "report_key_hash") ->
         key = new_key()
-        keyed = %{task | "report_key_hash" => key_hash(key)}
+        retry_id = GenAgentServer.Jobs.new_id()
+
+        keyed =
+          task
+          |> Map.put("report_key_hash", key_hash(key))
+          |> Map.put("pending_retry_job", retry_id)
 
         with {:ok, saved} <- save(s, task, keyed),
-             do: {:ok, text <> worker_note(task["id"], s.report_tool, key), saved}
+             do: {:ok, text <> worker_note(task["id"], s.report_tool, key), saved, retry_id}
 
       true ->
-        {:ok, text <> worker_note(task["id"], s.report_tool, nil), task}
+        {:ok, text <> worker_note(task["id"], s.report_tool, nil), task, nil}
     end
   end
 
   defp stop(s, id, reason) do
     with {:ok, reason} <- optional(reason, "reason", @question_bytes),
-         {:ok, task} <- fetch(s, id, :admin),
-         :ok <- open(task) do
-      report =
-        reason ||
-          if(task["state"] == "stopped", do: task["last_report"], else: "stopped by request")
-
-      new = %{task | "state" => "stopped", "last_report" => report}
-      new = clear_question(%{new | "settled_job" => task["job_id"]})
-      new = key_delivery(new, job(s, task["job_id"]))
-
-      with {:ok, new} <- save(s, task, new) do
-        if running?(s, task), do: cancel(s, task["job_id"])
-        {:ok, public(s, new, :admin)}
-      end
+         {:ok, task, new} <- write_terminal_task(s, id, &stopped_task(s, &1, reason)) do
+      if running?(s, task), do: cancel(s, task["job_id"])
+      {:ok, public(s, new, :admin)}
     end
+  end
+
+  defp stopped_task(s, task, reason) do
+    report =
+      reason ||
+        if(task["state"] == "stopped", do: task["last_report"], else: "stopped by request")
+
+    new = %{task | "state" => "stopped", "last_report" => report}
+
+    clear_question(%{new | "settled_job" => task["job_id"]})
+    |> key_delivery(job(s, task["job_id"]))
   end
 
   defp close(s, id, outcome, note) do
     with {:ok, outcome} <- one_of(outcome, "outcome", @closed),
          {:ok, note} <- optional(note, "note", @question_bytes),
-         {:ok, task} <- fetch(s, id, :admin),
-         :ok <- open(task) do
-      new =
-        clear_question(%{
-          task
-          | "state" => outcome,
-            "outcome" => outcome,
-            "close_note" => note,
-            "closed_at" => now(),
-            "settled_job" => task["job_id"]
-        })
-
-      with {:ok, new} <- save(s, task, new) do
-        if running?(s, task), do: cancel(s, task["job_id"])
-        stop_agent(s, task)
-        {:ok, public(s, new, :admin)}
-      end
+         {:ok, task, new} <- write_terminal_task(s, id, &closed_task(&1, outcome, note)) do
+      if running?(s, task), do: cancel(s, task["job_id"])
+      stop_agent(s, task)
+      {:ok, public(s, new, :admin)}
     end
+  end
+
+  defp closed_task(task, outcome, note) do
+    clear_question(%{
+      task
+      | "state" => outcome,
+        "outcome" => outcome,
+        "close_note" => note,
+        "closed_at" => now(),
+        "settled_job" => task["job_id"]
+    })
+  end
+
+  defp write_terminal_task(s, id, change) do
+    with {:ok, task} <- fetch_record(s, id, :admin),
+         :ok <- open(task),
+         do: write_terminal(s, task, change)
+  end
+
+  defp write_terminal(s, %{"pending_retry_job" => retry} = task, change) do
+    jobs = Module.concat(s.server, Jobs)
+    token = make_ref()
+
+    case call(fn -> GenAgentServer.Jobs.hold_retry_stop(jobs, retry, task["id"], token) end) do
+      :ok ->
+        result = save_terminal(s, settle(s, task), change)
+        GenAgentServer.Jobs.finish_retry_stop(jobs, retry, token, match?({:ok, _, _}, result))
+        result
+
+      :not_pending ->
+        with {:ok, task} <- resolve_retry(s, task), do: save_terminal(s, settle(s, task), change)
+
+      {:error, _} = error ->
+        # A timed-out hold request can still reach Jobs.
+        GenAgentServer.Jobs.finish_retry_stop(jobs, retry, token, false)
+        error
+    end
+  end
+
+  defp write_terminal(s, task, change), do: save_terminal(s, settle(s, task), change)
+
+  defp save_terminal(s, task, change) do
+    new = task |> change.() |> Map.delete("pending_retry_job")
+    with {:ok, new} <- save(s, task, new), do: {:ok, task, new}
   end
 
   # ----------------------------------------------------------------- reads
@@ -844,13 +1041,20 @@ defmodule GenAgentServer.Tasks do
 
   # A runner cannot tell a task whose agent it may not reach from no task.
   defp fetch(s, id, role) do
+    with {:ok, task} <- fetch_record(s, id, role),
+         {:ok, task} <- resolve_retry(s, task),
+         do: {:ok, settle(s, task)}
+  end
+
+  defp fetch_record(s, id, role) do
     with true <- is_binary(id),
          {:ok, %{} = task} <- s.mod.get(s.ref, id),
          :ok <- reachable(s, task, role) do
-      {:ok, settle(s, task)}
+      {:ok, task}
     else
       {:error, :unreachable} -> {:error, {:unknown_task, id}}
       {:error, :server_unavailable} = error -> error
+      {:error, {:task_store_failed, _}} = error -> error
       {:error, reason} -> {:error, {:task_store_failed, reason}}
       _ -> {:error, {:unknown_task, id}}
     end
@@ -897,12 +1101,14 @@ defmodule GenAgentServer.Tasks do
          true <- reach == :all or same_launch?(task, reach[task["agent"]]),
          true <- key_holder?(task, role, key),
          :ok <- own_task(task, sessions, bound),
-         :ok <- current_launch(task, table) do
+         :ok <- current_launch(task, table),
+         {:ok, task} <- resolve_retry(s, task) do
       {:ok, task}
     else
       {:error, :server_unavailable} = error -> error
       {:error, {:unknown_task, _}} = error -> error
       {:error, {:invalid_task, _}} = error -> error
+      {:error, {:task_store_failed, _}} = error -> error
       {:error, reason} -> {:error, {:task_store_failed, reason}}
       _ -> {:error, {:unknown_task, id}}
     end
@@ -1066,6 +1272,7 @@ defmodule GenAgentServer.Tasks do
   # A start runs within one call, so one seen afterwards was cut short.
   defp settle(s, %{"state" => "not_started"} = task), do: interrupt_start(s, task)
   defp settle(_s, %{"job_id" => id, "settled_job" => id} = task), do: task
+  defp settle(_s, %{"job_id" => id, "pending_retry_job" => id} = task), do: task
 
   defp settle(s, task) do
     case finished(s, task["job_id"]) do
@@ -1082,7 +1289,9 @@ defmodule GenAgentServer.Tasks do
   # A notification still queued holds the outcome of a job evicted meanwhile.
   defp finished(s, id) do
     receive do
-      {:task_job_finished, %{"id" => ^id} = job, code} -> {job, code}
+      {signal, %{"id" => ^id} = job, code}
+      when signal in [:task_job_finished, :task_retry_finished] ->
+        {job, code}
     after
       0 ->
         case GenAgentServer.job_record(id, server: s.server) do
@@ -1099,7 +1308,17 @@ defmodule GenAgentServer.Tasks do
     end
   end
 
-  defp outcome(task, job, code), do: task |> key_delivery(job) |> settled_outcome(job, code)
+  defp outcome(task, job, code) do
+    task
+    |> clear_retry(job["id"])
+    |> key_delivery(job)
+    |> settled_outcome(job, code)
+  end
+
+  defp clear_retry(%{"pending_retry_job" => id} = task, id),
+    do: Map.delete(task, "pending_retry_job")
+
+  defp clear_retry(task, _id), do: task
 
   # When the job carrying the key settles, whether it ever started: one that
   # did not gets the key again on the next prompt, even once it is swept.
@@ -1114,15 +1333,7 @@ defmodule GenAgentServer.Tasks do
     new =
       if task["report_job"] == job["id"],
         do: new,
-        else: %{
-          new
-          | "last_report" =>
-              job
-              |> get_in(["result", "text"])
-              |> bounded(@report_scan_bytes)
-              |> redact(task)
-              |> bounded(@report_bytes)
-        }
+        else: %{new | "last_report" => job_report(task, job)}
 
     if task["state"] == "working", do: %{new | "state" => "ready_for_review"}, else: new
   end
@@ -1134,6 +1345,14 @@ defmodule GenAgentServer.Tasks do
         "last_report" => "job #{status}: #{code || status}",
         "settled_job" => job["id"]
     })
+  end
+
+  defp job_report(task, job) do
+    job
+    |> get_in(["result", "text"])
+    |> bounded(@report_scan_bytes)
+    |> redact(task)
+    |> bounded(@report_bytes)
   end
 
   # A worker that repeats its prompt, or writes its key into a report, would
@@ -1172,9 +1391,252 @@ defmodule GenAgentServer.Tasks do
     {:ok, tasks} = s.mod.list(s.ref, %{open: true})
 
     Enum.each(tasks, fn
-      %{"state" => "not_started", "job_id" => nil} = task -> recover_start(s, task)
-      task -> recover(s, task, job(s, task["job_id"]))
+      %{"state" => "not_started", "job_id" => nil} = task ->
+        recover_start(s, task)
+
+      %{"id" => id, "pending_retry_job" => retry} = task ->
+        case reconcile_retry(s, task) do
+          {:ok, task} ->
+            recover(s, task, job(s, task["job_id"]))
+
+          {:error, _} ->
+            Process.send_after(self(), {:task_retry_decided, id, retry}, @retry_outcome_delay_ms)
+
+          :accepting ->
+            :ok
+        end
+
+      task ->
+        recover(s, task, job(s, task["job_id"]))
     end)
+  end
+
+  defp resolve_retry(s, task) do
+    case reconcile_retry(s, task) do
+      :accepting -> {:error, :server_unavailable}
+      result -> result
+    end
+  end
+
+  defp reconcile_retry(s, %{"pending_retry_job" => id, "job_id" => id} = task) do
+    reconcile_retry(s, task, id, fn -> published_retry(s, id) end)
+  end
+
+  defp reconcile_retry(s, %{"pending_retry_job" => id} = task) do
+    jobs = Module.concat(s.server, Jobs)
+
+    reconcile_retry(s, task, id, fn ->
+      call(fn -> GenAgentServer.Jobs.task_retry(jobs, id, task["id"]) end)
+    end)
+  end
+
+  defp reconcile_retry(_s, task), do: {:ok, task}
+
+  defp published_retry(s, id) do
+    case GenAgentServer.job_record(id, server: s.server) do
+      {job, code} -> {:ok, job, code}
+      nil -> :missing
+    end
+  rescue
+    ArgumentError -> {:error, :server_unavailable}
+  end
+
+  defp reconcile_retry(s, task, id, lookup) do
+    case Map.fetch(s.retry_outcomes, id) do
+      {:ok, retry} ->
+        case apply_retry_outcome(s, task, %{retry | outcome: retry_result(retry, task)}) do
+          :stale -> resolve_retained_retry(s, task, id, lookup.())
+          result -> result
+        end
+
+      :error ->
+        resolve_retained_retry(s, task, id, lookup.())
+    end
+  end
+
+  defp resolve_retained_retry(s, %{"job_id" => current_job} = task, id, status) do
+    case status do
+      {:ok, %{"status" => "lost"} = job, _code} when current_job == id ->
+        abandon(s, task, job)
+
+      # Recovery can also load a durable admission whose refusal was not yet
+      # deleted. A lost job with no start cannot prove the retry ran.
+      {:ok, %{"status" => "lost", "started_at" => nil}, _code} when current_job != id ->
+        retire_unsubmitted_retry(s, task)
+
+      {:ok, %{"status" => status} = job, code} when status in @terminal ->
+        link_observed_retry(s, task, job, code)
+
+      {:ok, _job, _code} when current_job == id ->
+        {:ok, task}
+
+      {:ok, _job, _code} ->
+        link_resume(s, task, id, true)
+
+      :missing ->
+        resolve_missing_retry(s, task, id)
+
+      result ->
+        result
+    end
+  end
+
+  # Delayed reconciliation must not wait on Jobs inside the Tasks process.
+  defp queue_retry_lookup(s, task_id, retry, delay) do
+    if Map.has_key?(s.retry_lookups, retry) do
+      s
+    else
+      token = make_ref()
+      Process.send_after(self(), {:start_retry_lookup, task_id, retry, token}, delay)
+      put_in(s.retry_lookups[retry], token)
+    end
+  end
+
+  defp resolve_missing_retry(s, task, id) do
+    receive do
+      {:task_retry_finished, %{"id" => ^id} = job, code} ->
+        link_observed_retry(s, task, job, code)
+    after
+      0 -> if task["job_id"] == id, do: abandon(s, task), else: retire_unsubmitted_retry(s, task)
+    end
+  end
+
+  defp retire_unsubmitted_retry(s, %{"job_id" => id, "settled_job" => id} = task),
+    do: forget_retry(s, task)
+
+  # Keep the retry marker until the same write records the previous job.
+  # Startup and delayed recovery can then retry the whole transition.
+  defp retire_unsubmitted_retry(s, %{"pending_retry_job" => retry} = task) do
+    # A caller queued during the failed write can run ahead of the cache handler.
+    receive do
+      {:retry_previous_job, ^retry, previous} -> save_previous_retry(s, task, previous)
+    after
+      0 -> observe_previous_retry(s, task)
+    end
+  end
+
+  defp observe_previous_retry(s, task) do
+    case finished(s, task["job_id"]) do
+      {job, code} ->
+        previous = %{
+          label: task["id"],
+          agent: task["agent"],
+          previous?: true,
+          outcome: {retry_outcome_job(task, job), code}
+        }
+
+        save_previous_retry(s, task, previous)
+
+      nil ->
+        if is_nil(job(s, task["job_id"])) do
+          save(s, task, Map.delete(abandoned_task(task, nil), "pending_retry_job"))
+        else
+          forget_retry(s, task)
+        end
+    end
+  end
+
+  defp save_previous_retry(s, task, previous) do
+    case apply_retry_outcome(s, task, previous) do
+      {:ok, _} = saved ->
+        saved
+
+      {:error, _} = error ->
+        send(self(), {:retry_previous_job, task["pending_retry_job"], previous})
+        error
+
+      :stale ->
+        observe_previous_retry(s, task)
+    end
+  end
+
+  defp link_observed_retry(s, task, job, code) do
+    case link_finished_retry(s, task, job, code) do
+      {:ok, _} = ok ->
+        ok
+
+      {:error, _} = error ->
+        send(self(), {:task_retry_finished, retry_outcome_job(task, job), code})
+        error
+    end
+  end
+
+  defp link_finished_retry(s, %{"state" => state} = task, _job, _code) when state in @closed,
+    do: forget_retry(s, task)
+
+  defp link_finished_retry(s, %{"settled_job" => id} = task, %{"id" => id}, _code),
+    do: forget_retry(s, task)
+
+  defp link_finished_retry(s, %{"job_id" => id} = task, %{"id" => id} = job, code),
+    do: save(s, task, outcome(task, job, code))
+
+  defp link_finished_retry(s, task, job, code) do
+    at = now()
+    {resumed, resumed_events} = transition(task, resumed_task(task, job["id"], true), at)
+    {finished, finished_events} = transition(resumed, outcome(resumed, job, code), at)
+
+    with :ok <- write(s, finished, resumed_events ++ finished_events), do: {:ok, finished}
+  end
+
+  defp forget_retry(s, task), do: save(s, task, Map.delete(task, "pending_retry_job"))
+
+  defp apply_retry_outcome(s, %{"job_id" => id} = task, %{
+         previous?: true,
+         outcome: {%{"id" => id} = job, code}
+       }) do
+    new =
+      cond do
+        task["settled_job"] == id -> task
+        job["status"] == "lost" -> abandoned_task(task, job)
+        true -> outcome(task, job, code)
+      end
+
+    save(s, task, Map.delete(new, "pending_retry_job"))
+  end
+
+  defp apply_retry_outcome(_s, _task, %{previous?: true}), do: :stale
+
+  defp apply_retry_outcome(s, task, %{outcome: {job, code}}),
+    do: link_finished_retry(s, task, job, code)
+
+  # Once an unlinked retry is evicted, its notification may be the only copy
+  # of the outcome. Keep it until the task store can accept the transition.
+  defp store_retry_outcome(s, id, %{label: label, agent: agent} = retry) do
+    case s.mod.get(s.ref, label) do
+      {:ok, %{"pending_retry_job" => ^id, "agent" => ^agent} = task} ->
+        retry = %{retry | outcome: retry_result(retry, task)}
+
+        case apply_retry_outcome(s, task, retry) do
+          {:ok, _} -> %{s | retry_outcomes: Map.delete(s.retry_outcomes, id)}
+          {:error, _} -> keep_retry_outcome(s, id, retry)
+          :stale -> %{s | retry_outcomes: Map.delete(s.retry_outcomes, id)}
+        end
+
+      {:error, _} ->
+        keep_retry_outcome(s, id, retry)
+
+      _ ->
+        %{s | retry_outcomes: Map.delete(s.retry_outcomes, id)}
+    end
+  end
+
+  defp keep_retry_outcome(s, id, retry) do
+    unless Map.has_key?(s.retry_outcomes, id) do
+      Process.send_after(self(), {:retry_finished_job, id}, @retry_outcome_delay_ms)
+    end
+
+    put_in(s.retry_outcomes[id], retry)
+  end
+
+  # If the first read failed, keep the bounded reply in the closure until the
+  # task's report-key hash is available to redact it.
+  defp retry_result(%{outcome: prepare}, task) when is_function(prepare, 1), do: prepare.(task)
+  defp retry_result(%{outcome: outcome}, _task), do: outcome
+
+  defp retry_outcome_job(task, job) do
+    job
+    |> Map.take(~w(id label agent status started_at))
+    |> Map.put("result", %{"text" => job_report(task, job)})
   end
 
   # The start was cut short. Only a job submitted here is adopted: a label
@@ -1197,21 +1659,34 @@ defmodule GenAgentServer.Tasks do
     end
   end
 
-  defp recover(s, task, nil), do: abandon(s, task)
+  defp recover(s, %{"job_id" => id, "pending_retry_job" => id} = task, nil),
+    do: resolve_missing_retry(s, task, id)
+
+  defp recover(_s, %{"job_id" => id, "pending_retry_job" => id} = task, _job), do: task
+
+  defp recover(s, task, nil) do
+    case finished(s, task["job_id"]) do
+      nil -> abandon(s, task)
+      result -> settle(s, task, result)
+    end
+  end
+
   defp recover(s, task, %{"status" => "lost"}), do: abandon(s, task)
   defp recover(s, task, _job), do: settle(s, task)
 
   # The job did not survive the restart. A task waiting on someone else keeps
   # its state and question, whether or not the job store remembers the job.
-  defp abandon(s, task) do
-    new = key_delivery(%{task | "settled_job" => task["job_id"]}, job(s, task["job_id"]))
+  defp abandon(s, task), do: abandon(s, task, job(s, task["job_id"]))
 
-    new =
-      if task["state"] == "working",
-        do: %{new | "state" => "stopped", "last_report" => "server restarted"},
-        else: new
+  defp abandon(s, task, job), do: save(s, task, abandoned_task(task, job))
 
-    save(s, task, new)
+  defp abandoned_task(task, job) do
+    id = task["job_id"]
+    new = task |> Map.put("settled_job", id) |> clear_retry(id) |> key_delivery(job)
+
+    if task["state"] == "working",
+      do: %{new | "state" => "stopped", "last_report" => "server restarted"},
+      else: new
   end
 
   # ---------------------------------------------------------------- saving
@@ -1220,6 +1695,11 @@ defmodule GenAgentServer.Tasks do
   defp save(_s, task, task), do: {:ok, task}
 
   defp save(s, old, new) do
+    {new, events} = transition(old, new, now())
+    with :ok <- write(s, new, events), do: {:ok, new}
+  end
+
+  defp transition(old, new, at) do
     kind =
       cond do
         old["state"] != new["state"] -> "task." <> new["state"]
@@ -1227,11 +1707,9 @@ defmodule GenAgentServer.Tasks do
         true -> nil
       end
 
-    at = now()
     new = if kind, do: %{new | "updated_at" => at}, else: new
     events = if kind, do: [event(new, kind, at)], else: []
-
-    with :ok <- write(s, new, events), do: {:ok, new}
+    {new, events}
   end
 
   defp write(s, task, events) do

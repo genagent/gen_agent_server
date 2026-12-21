@@ -790,11 +790,20 @@ that process cannot hold it.
 If that first prompt never ran (an interrupted start, or its job ended
 before it started), the next `task_message` prompt gets the closing line
 with a new key. Its hash replaces the stored one before that prompt is
-submitted, and the first key no longer matches. Only a job seen to start
-counts as delivery: whether the job carrying the key started is recorded on
-the task when it settles, is stopped (`task_stop`) or is abandoned on
-recovery, and a job that is gone with no such record gets a new key too. A
-job adopted on recovery becomes the one carrying the key.
+submitted, and the first key no longer matches. After a task process restart,
+recovery links the retry if the accepted job is still retained. The task
+records whether the job carrying the key started when that job settles, is
+stopped (`task_stop`), or is abandoned on recovery. If a stop or close reaches
+the scheduler while the retry's acceptance is still pending, dispatch waits
+for the task write. A committed stop or close cancels the retry before it
+starts. A rejected task write releases the retry to run. After a task
+process restart, the saved task determines whether to cancel or release a
+held retry. Recovery lookups that need to be retried run without blocking
+task lists or snapshots.
+
+If the job carrying the key is gone and there is no record of it starting,
+the next prompt gets a new key. A job adopted on recovery becomes the one
+carrying the key.
 
 - Runner and scoped callers must pass it as `report_key`. Admin callers may
   leave it out, and a key that is given must be the task's whoever gives it.

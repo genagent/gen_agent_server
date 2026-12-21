@@ -311,7 +311,8 @@ defmodule GenAgentServer.CrashingTaskStore do
 
   @impl true
   def init(opts) do
-    with {:ok, db} <- SQLite.init(opts), do: {:ok, {db, opts[:trip], opts[:at]}}
+    with {:ok, db} <- SQLite.init(opts),
+         do: {:ok, {db, opts[:trip], opts[:at], opts}}
   end
 
   # :before_events - the write that reports the task as started never happens.
@@ -319,19 +320,31 @@ defmodule GenAgentServer.CrashingTaskStore do
   # {:inject, fun} - as :before_events, running `fun` with the record first.
   # :fail_events - the first write with events returns an error.
   # :fail_after_first - every write but the first returns an error.
-  # {:before_commit, fun} - waits or returns an error before a selected write.
+  # {:crash_when, fun} - the first matching write crashes before committing.
+  # {:reject_when, fun} - matching writes return a store error.
+  # {:before_write, fun} - waits or returns an error before a selected write.
+  # {:after_write, fun} - runs after a successful write.
   @impl true
-  def commit({db, _trip, {:before_commit, before_commit}}, record, events) do
-    with :ok <- before_commit.(record), do: SQLite.commit(db, record, events)
-  end
 
   # One clause per trip mode.
   # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
-  def commit({db, trip, at}, record, events) do
+  def commit({db, trip, at, _opts}, record, events) do
     cond do
       match?({:inject, _}, at) and events != [] and once?(trip) ->
         elem(at, 1).(record)
         raise "crash"
+
+      match?({:crash_when, _}, at) and elem(at, 1).(record) and once?(trip) ->
+        raise "crash"
+
+      match?({:reject_when, _}, at) and elem(at, 1).(record, events) ->
+        {:error, :disk}
+
+      match?({:before_write, _}, at) ->
+        with :ok <- elem(at, 1).(record, events), do: SQLite.commit(db, record, events)
+
+      match?({:after_write, _}, at) ->
+        with :ok <- SQLite.commit(db, record, events), do: elem(at, 1).(record, events)
 
       at == :fail_events and events != [] and once?(trip) ->
         {:error, :disk}
@@ -354,21 +367,30 @@ defmodule GenAgentServer.CrashingTaskStore do
   defp once?(trip), do: :atomics.add_get(trip, 1, 1) == 1
 
   @impl true
-  def get({db, _, _}, id), do: SQLite.get(db, id)
+  def get({db, _, _, opts}, id) do
+    with :ok <- before(opts[:before_read], id), do: SQLite.get(db, id)
+  end
+
   @impl true
-  def list({db, _, _}, filters), do: SQLite.list(db, filters)
+  def list({db, _, _, opts}, filters) do
+    with :ok <- before(opts[:before_list], filters), do: SQLite.list(db, filters)
+  end
+
+  defp before(nil, _input), do: :ok
+  defp before(hook, input), do: hook.(input)
+
   @impl true
-  def events({db, _, _}, id, limit), do: SQLite.events(db, id, limit)
+  def events({db, _, _, _}, id, limit), do: SQLite.events(db, id, limit)
   @impl true
-  def changes({db, _, _}, after_id, filters, limit),
+  def changes({db, _, _, _}, after_id, filters, limit),
     do: SQLite.changes(db, after_id, filters, limit)
 
   @impl true
-  def snapshot({db, _, _}, filters, limit), do: SQLite.snapshot(db, filters, limit)
+  def snapshot({db, _, _, _}, filters, limit), do: SQLite.snapshot(db, filters, limit)
   @impl true
-  def delete({db, _, _}, id), do: SQLite.delete(db, id)
+  def delete({db, _, _, _}, id), do: SQLite.delete(db, id)
   @impl true
-  def close({db, _, _}), do: SQLite.close(db)
+  def close({db, _, _, _}), do: SQLite.close(db)
 end
 
 defmodule GenAgentServer.TasksCrashTest do
@@ -386,12 +408,14 @@ defmodule GenAgentServer.TasksCrashTest do
     :ok
   end
 
-  defp boot(dir, at) do
+  defp boot(dir, at, extra \\ []) do
+    {hooks, extra} = Keyword.split(extra, [:before_read, :before_list])
+
     store =
       {GenAgentServer.CrashingTaskStore,
-       path: Path.join(dir, "tasks.db"), trip: :atomics.new(1, []), at: at}
+       [path: Path.join(dir, "tasks.db"), trip: :atomics.new(1, []), at: at] ++ hooks}
 
-    start_supervised!({Server, opts(task_store: store)})
+    start_supervised!({Server, opts([task_store: store] ++ extra)})
   end
 
   defp crash_start(prompt) do
@@ -404,8 +428,8 @@ defmodule GenAgentServer.TasksCrashTest do
     writes = :atomics.new(1, [])
     gate = make_ref()
 
-    before_commit = fn
-      %{"state" => "ready_for_review"} ->
+    before_write = fn
+      %{"state" => "ready_for_review"}, _events ->
         case :atomics.add_get(writes, 1, 1) do
           1 ->
             {:error, :disk}
@@ -423,11 +447,11 @@ defmodule GenAgentServer.TasksCrashTest do
             :ok
         end
 
-      _ ->
+      _, _ ->
         :ok
     end
 
-    boot(dir, {:before_commit, before_commit})
+    boot(dir, {:before_write, before_write})
     %{"id" => id, "agent" => agent, "job_id" => job_id} = start!("original report")
     assert {:ok, %{"status" => "completed"}} = Server.await(job_id, 5_000)
 
@@ -496,6 +520,849 @@ defmodule GenAgentServer.TasksCrashTest do
     assert {:ok, %{"events" => events}} = Server.task_get(task["id"])
     assert Enum.map(events, & &1["kind"]) == ~w(task.created task.stopped)
     assert {:ok, %{"state" => "done"}} = Server.task_close(task["id"], "done")
+  end
+
+  test "a crash before linking an accepted retry keeps the job that carries the new key", %{
+    tmp_dir: dir
+  } do
+    armed = :atomics.new(1, [])
+    crash? = fn task -> :atomics.get(armed, 1) == 1 and task["state"] == "working" end
+    boot(dir, {:crash_when, crash?}, max_concurrent: 1)
+    {task, busy} = stopped_before_first_turn()
+
+    :atomics.put(armed, 1, 1)
+    catch_exit(Server.task_message(task["id"], "retry"))
+    restarted()
+
+    assert [%{"id" => retry}] =
+             Enum.filter(Server.list_jobs(agent: task["agent"]), &(&1["status"] == "queued"))
+
+    assert {:ok, %{"job_id" => ^retry, "state" => "working"}} = Server.task_get(task["id"])
+
+    {:ok, _} = Server.cancel(busy)
+    assert {:ok, %{"result" => %{"text" => reply}}} = Server.await(retry, 5_000)
+    assert [_, key] = Regex.run(~r/report_key "([\w-]{24})"/, reply)
+    assert {:ok, _} = Server.task_update(task["id"], report_key: key, report: "done")
+    assert length(Server.list_jobs(agent: task["agent"])) == 2
+  end
+
+  test "a refused retry leaves the previous job linked and can be submitted again", %{
+    tmp_dir: dir
+  } do
+    boot(dir, nil, max_concurrent: 1, max_pending: 1)
+    {task, busy} = stopped_before_first_turn()
+    previous = task["job_id"]
+    {:ok, filler} = Server.submit("other", "queued")
+
+    assert {:error, {:queue_full, 1}} = Server.task_message(task["id"], "retry")
+    assert {:ok, %{"job_id" => ^previous, "state" => "stopped"}} = Server.task_get(task["id"])
+
+    {:ok, _} = Server.cancel(filler)
+    assert {:ok, %{"job_id" => retry}} = Server.task_message(task["id"], "retry")
+    refute retry == previous
+
+    {:ok, _} = Server.cancel(busy)
+    assert {:ok, %{"status" => "completed"}} = Server.await(retry, 5_000)
+  end
+
+  test "closing a task keeps it closed when its accepted retry ends", %{tmp_dir: dir} do
+    boot(dir, nil, max_concurrent: 1)
+    {task, busy} = stopped_before_first_turn()
+
+    assert {:ok, %{"job_id" => retry}} = Server.task_message(task["id"], "retry")
+    assert {:ok, %{"state" => "done"}} = Server.task_close(task["id"], "done", note: "closed")
+    assert {:ok, %{"status" => "cancelled"}} = Server.await(retry, 5_000)
+    assert {:ok, %{"state" => "done", "close_note" => "closed"}} = Server.task_get(task["id"])
+    {:ok, _} = Server.cancel(busy)
+  end
+
+  test "a follow-up uses a new job ID if the retry finishes while the manager is queried", %{
+    tmp_dir: dir
+  } do
+    boot(dir, nil, max_concurrent: 1)
+    {task, busy} = stopped_before_first_turn()
+    assert {:ok, %{"job_id" => retry}} = Server.task_message(task["id"], "retry")
+
+    manager = Process.whereis(Server.Manager)
+    :ok = :sys.suspend(manager)
+
+    followup =
+      try do
+        followup = Task.async(fn -> Server.task_message(task["id"], "follow up") end)
+
+        wait_for(fn ->
+          {:messages, calls} = Process.info(manager, :messages)
+          Enum.any?(calls, &match?({:"$gen_call", _, {:incarnation, _}}, &1))
+        end)
+
+        {:ok, _} = Server.cancel(busy)
+        assert {:ok, %{"status" => "completed"}} = Server.await(retry, 5_000)
+        followup
+      after
+        :ok = :sys.resume(manager)
+      end
+
+    assert {:ok, %{"job_id" => next}} = Task.await(followup)
+    refute next == retry
+    assert {:ok, %{"status" => "completed", "prompt" => "retry"}} = Server.get_job(retry)
+    assert {:ok, %{"status" => "completed", "prompt" => "follow up"}} = Server.await(next, 5_000)
+  end
+
+  test "recovery settles a retry evicted while its link is being saved", %{tmp_dir: dir} do
+    test = self()
+    steps = :atomics.new(3, [])
+
+    before_write = fn task, _events ->
+      case {:atomics.get(steps, 1), task["state"]} do
+        {1, "working"} ->
+          case :atomics.add_get(steps, 2, 1) do
+            1 ->
+              raise "crash"
+
+            2 ->
+              send(test, {:recovering_retry, self(), task["job_id"]})
+
+              receive do
+                :save_link -> :ok
+              after
+                5_000 -> raise "test did not release the retry link"
+              end
+
+            _ ->
+              :ok
+          end
+
+        {1, "ready_for_review"} ->
+          if :atomics.add_get(steps, 3, 1) == 1 do
+            send(test, :rejected_linked_outcome)
+            {:error, :disk}
+          else
+            :ok
+          end
+
+        _ ->
+          :ok
+      end
+    end
+
+    boot(dir, {:before_write, before_write}, max_concurrent: 1, job_ttl_ms: 0)
+    {task, busy} = stopped_before_first_turn()
+    :atomics.put(steps, 1, 1)
+    catch_exit(Server.task_message(task["id"], "retry"))
+    assert_receive {:recovering_retry, tasks, retry}, 1_000
+
+    try do
+      finish_and_sweep_retry(busy, retry)
+    after
+      send(tasks, :save_link)
+    end
+
+    assert_receive :rejected_linked_outcome, 1_000
+
+    assert {:ok, %{"job_id" => ^retry, "state" => "ready_for_review", "last_report" => report}} =
+             Server.task_get(task["id"])
+
+    assert report =~ "retry"
+  end
+
+  test "a retry accepted after Tasks restarts updates the task list after a read failure", %{
+    tmp_dir: dir
+  } do
+    test = self()
+    fail_read = :atomics.new(1, [])
+
+    boot(dir, nil,
+      max_concurrent: 1,
+      job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")},
+      before_read: fn _id ->
+        if :atomics.exchange(fail_read, 1, 0) == 1 do
+          send(test, :failed_admission_read)
+          {:error, :disk}
+        else
+          :ok
+        end
+      end
+    )
+
+    {task, busy} = stopped_before_first_turn()
+    writer = Process.whereis(Server.JobStore.Writer)
+    :ok = :sys.suspend(writer)
+
+    retry =
+      try do
+        retry = restart_during_retry_admission(task["id"])
+        assert {:ok, [%{"state" => "stopped"}]} = Server.task_list()
+        :atomics.put(fail_read, 1, 1)
+        retry
+      after
+        :ok = :sys.resume(writer)
+      end
+
+    assert_receive :failed_admission_read, 1_000
+
+    jobs = Process.whereis(Server.Jobs)
+    :ok = :sys.suspend(jobs)
+
+    try do
+      wait_for(
+        fn ->
+          {:messages, messages} = Process.info(jobs, :messages)
+
+          Enum.any?(messages, fn
+            {:"$gen_call", _, {:task_retry, ^retry, _}} -> true
+            {:"$gen_cast", {:lookup_task_retry, ^retry, _, _, _}} -> true
+            _ -> false
+          end)
+        end,
+        400
+      )
+
+      reader = Task.async(fn -> {Server.task_list(), Server.task_changes()} end)
+
+      assert {:ok, {{:ok, [%{"state" => "stopped"}]}, {:ok, %{"snapshot" => _}}}} =
+               Task.yield(reader, 500)
+    after
+      :ok = :sys.resume(jobs)
+    end
+
+    wait_for(fn -> match?({:ok, [%{"state" => "working"}]}, Server.task_list()) end, 400)
+    assert {:ok, %{"job_id" => ^retry}} = Server.task_get(task["id"])
+    {:ok, _} = Server.cancel(busy)
+    assert {:ok, %{"status" => "completed"}} = Server.await(retry, 5_000)
+  end
+
+  for {operation, state} <- [stop: "stopped", close: "done"] do
+    test "#{operation} prevents dispatch of a retry with pending durable acceptance", %{
+      tmp_dir: dir
+    } do
+      boot(dir, nil,
+        max_concurrent: 1,
+        job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")}
+      )
+
+      {task, busy} = stopped_before_first_turn()
+      id = task["id"]
+      writer = Process.whereis(Server.JobStore.Writer)
+      :ok = :sys.suspend(writer)
+
+      retry =
+        try do
+          retry = restart_during_retry_admission(id)
+
+          result =
+            case unquote(operation) do
+              :stop -> Server.task_stop(id, reason: "stop before admission")
+              :close -> Server.task_close(id, "done")
+            end
+
+          assert {:ok, %{"state" => unquote(state)}} = result
+          retry
+        after
+          :ok = :sys.resume(writer)
+        end
+
+      assert {:ok, _} = Server.cancel(busy)
+      assert {:ok, %{"status" => "cancelled", "started_at" => nil}} = Server.await(retry, 5_000)
+      assert {:ok, %{"state" => unquote(state)}} = Server.task_get(id)
+    end
+  end
+
+  test "an accepted retry waits for a pending stop write and runs if the write fails", %{
+    tmp_dir: dir
+  } do
+    test = self()
+
+    before_write = fn
+      %{"last_report" => "stop before admission"}, _ ->
+        send(test, {:stopping_retry, self()})
+
+        receive do
+          :fail_stop -> {:error, :disk}
+        after
+          5_000 -> raise "test did not release the stop write"
+        end
+
+      _, _ ->
+        :ok
+    end
+
+    boot(dir, {:before_write, before_write},
+      max_concurrent: 1,
+      job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")}
+    )
+
+    {task, busy} = stopped_before_first_turn()
+    id = task["id"]
+    writer = Process.whereis(Server.JobStore.Writer)
+    :ok = :sys.suspend(writer)
+
+    {retry, caller, tasks} =
+      try do
+        retry = restart_during_retry_admission(id)
+        caller = Task.async(fn -> Server.task_stop(id, reason: "stop before admission") end)
+        assert_receive {:stopping_retry, tasks}, 1_000
+        {retry, caller, tasks}
+      after
+        :ok = :sys.resume(writer)
+      end
+
+    later =
+      try do
+        assert {:ok, _} = Server.cancel(busy)
+        assert {:ok, later} = Server.submit(task["agent"], "after retry")
+        assert {:ok, _} = Server.JobStore.Writer.load(Server.JobStore.Writer)
+        Server.capacity()
+        assert {:ok, %{"status" => "queued", "started_at" => nil}} = Server.get_job(retry)
+        assert {:ok, %{"status" => "queued", "started_at" => nil}} = Server.get_job(later)
+        later
+      after
+        send(tasks, :fail_stop)
+      end
+
+    assert {:error, {:task_store_failed, :disk}} = Task.await(caller)
+    assert {:ok, %{"status" => "completed"}} = Server.await(retry, 5_000)
+
+    assert {:ok, %{"status" => "completed", "result" => %{"text" => text}}} =
+             Server.await(later, 5_000)
+
+    assert text =~ "first=retry"
+    assert {:ok, %{"job_id" => ^retry, "state" => "ready_for_review"}} = Server.task_get(id)
+  end
+
+  test "a published retry never starts while its cancellation is being written", %{tmp_dir: dir} do
+    test = self()
+
+    before_write = fn
+      %{"last_report" => "stop before admission"}, _ ->
+        send(test, {:stopping_retry, self()})
+
+        receive do
+          :save_stop -> :ok
+        after
+          5_000 -> raise "test did not release the stop write"
+        end
+
+      _, _ ->
+        :ok
+    end
+
+    boot(dir, {:before_write, before_write},
+      max_concurrent: 1,
+      job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")}
+    )
+
+    {task, busy} = stopped_before_first_turn()
+    writer = Process.whereis(Server.JobStore.Writer)
+    :ok = :sys.suspend(writer)
+
+    {retry, caller, tasks} =
+      try do
+        retry = restart_during_retry_admission(task["id"])
+
+        caller =
+          Task.async(fn -> Server.task_stop(task["id"], reason: "stop before admission") end)
+
+        assert_receive {:stopping_retry, tasks}, 1_000
+        {retry, caller, tasks}
+      after
+        :ok = :sys.resume(writer)
+      end
+
+    assert {:ok, _} = Server.cancel(busy)
+    assert {:ok, _} = Server.JobStore.Writer.load(Server.JobStore.Writer)
+    assert {:ok, %{"status" => "queued", "started_at" => nil}} = Server.get_job(retry)
+    :ok = :sys.suspend(writer)
+
+    try do
+      send(tasks, :save_stop)
+      assert {:ok, %{"state" => "stopped"}} = Task.await(caller)
+      Server.capacity()
+      assert {:ok, %{"started_at" => nil}} = Server.get_job(retry)
+    after
+      :ok = :sys.resume(writer)
+    end
+
+    assert {:ok, %{"status" => "cancelled", "started_at" => nil}} = Server.await(retry, 5_000)
+  end
+
+  for {phase, operation, outcome} <- [
+        {:before_write, :stop, "completed"},
+        {:after_write, :stop, "cancelled"},
+        {:after_write, :close, "cancelled"}
+      ] do
+    test "a Tasks crash #{phase} resolves the retry hold from the saved #{operation}", %{
+      tmp_dir: dir
+    } do
+      crash_at_stop = fn
+        %{"last_report" => "stop before admission"}, _ -> raise "crash at stop"
+        %{"state" => "done"}, _ -> raise "crash at close"
+        _, _ -> :ok
+      end
+
+      boot(dir, {unquote(phase), crash_at_stop},
+        max_concurrent: 1,
+        job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")}
+      )
+
+      {task, busy} = stopped_before_first_turn()
+      writer = Process.whereis(Server.JobStore.Writer)
+      :ok = :sys.suspend(writer)
+
+      retry =
+        try do
+          retry = restart_during_retry_admission(task["id"])
+
+          case unquote(operation) do
+            :stop -> catch_exit(Server.task_stop(task["id"], reason: "stop before admission"))
+            :close -> catch_exit(Server.task_close(task["id"], "done"))
+          end
+
+          restarted()
+          retry
+        after
+          :ok = :sys.resume(writer)
+        end
+
+      assert {:ok, _} = Server.cancel(busy)
+      assert {:ok, %{"status" => unquote(outcome)}} = Server.await(retry, 5_000)
+
+      if unquote(operation) == :close do
+        agent = task["agent"]
+        assert {:error, {:unknown_agent, ^agent}} = Server.get_agent(agent)
+      end
+    end
+  end
+
+  test "recovery preserves worker input when a linked retry becomes lost", %{tmp_dir: dir} do
+    boot(dir, nil,
+      max_concurrent: 1,
+      job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")}
+    )
+
+    {task, busy} = stopped_before_first_turn()
+    id = task["id"]
+    assert {:ok, %{"job_id" => retry}} = Server.task_message(id, "slow:30000")
+    assert {:ok, _} = Server.cancel(busy)
+
+    wait_for(fn ->
+      match?({:ok, %{"started_at" => at}} when is_binary(at), Server.get_job(retry))
+    end)
+
+    assert {:ok, _} =
+             Server.task_update(id,
+               state: "needs_input",
+               question: "Which route?",
+               options: ["left", "right"],
+               report: "reached the fork"
+             )
+
+    Server.capacity()
+    assert {:ok, _} = Server.JobStore.Writer.load(Server.JobStore.Writer)
+    tasks = Process.whereis(Server.Tasks)
+    monitor = Process.monitor(tasks)
+    Process.exit(Process.whereis(Server.Jobs), :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^tasks, _}, 1_000
+    restarted()
+
+    assert {:ok, %{"status" => "lost", "started_at" => at}} = Server.get_job(retry)
+    assert is_binary(at)
+
+    assert {:ok,
+            %{
+              "state" => "needs_input",
+              "question" => "Which route?",
+              "options" => ["left", "right"],
+              "last_report" => "reached the fork"
+            }} = Server.task_get(id)
+  end
+
+  test "startup retries a failed abandonment before any individual task read", %{tmp_dir: dir} do
+    test = self()
+    fail_write = :atomics.new(1, [])
+
+    reject = fn task, _events ->
+      if task["last_report"] == "server restarted" and :atomics.exchange(fail_write, 1, 0) == 1 do
+        send(test, :failed_abandonment)
+        true
+      else
+        false
+      end
+    end
+
+    boot(dir, {:reject_when, reject}, max_concurrent: 1)
+    {task, _busy} = stopped_before_first_turn()
+
+    assert {:ok, %{"job_id" => retry}} = Server.task_message(task["id"], "retry")
+
+    :atomics.put(fail_write, 1, 1)
+    tasks = Process.whereis(Server.Tasks)
+    monitor = Process.monitor(tasks)
+    Process.exit(Process.whereis(Server.Jobs), :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^tasks, _}, 1_000
+    restarted()
+    assert_receive :failed_abandonment, 1_000
+
+    wait_for(fn -> match?({:ok, [%{"state" => "stopped"}]}, Server.task_list()) end, 400)
+    assert {:ok, %{"snapshot" => %{"tasks" => [%{"state" => "stopped"}]}}} = Server.task_changes()
+
+    assert {:ok, %{"job_id" => follow_up}} = Server.task_message(task["id"], "follow up")
+    refute follow_up == retry
+  end
+
+  test "delayed recovery settles the previous job when a reserved retry was never submitted", %{
+    tmp_dir: dir
+  } do
+    test = self()
+    phase = :atomics.new(1, [])
+
+    reject = fn task, _events ->
+      case {task["state"], :atomics.get(phase, 1)} do
+        {"stopped", 1} ->
+          send(test, :rejected_settlement)
+          true
+
+        {state, 2} when state in ["working", "stopped"] ->
+          :atomics.put(phase, 1, 3)
+          send(test, :rejected_abandonment)
+          true
+
+        {"stopped", 3} ->
+          send(test, :rejected_retry_settlement)
+          true
+
+        _ ->
+          false
+      end
+    end
+
+    boot(dir, {:reject_when, reject}, max_concurrent: 1, job_ttl_ms: 0)
+    assert {:ok, _} = Server.start_agent("other", persona: "worker")
+    assert {:ok, _} = Server.submit("other", "slow:30000")
+    task = start!("first")
+    :atomics.put(phase, 1, 1)
+    assert {:ok, _} = Server.cancel(task["job_id"])
+    assert_receive :rejected_settlement, 1_000
+    assert :ok = Supervisor.terminate_child(Server, Server.Tasks)
+
+    # A task survives a crash after persisting the retry ID but before submitting it.
+    {:ok, db} = Server.TaskStore.SQLite.init(path: Path.join(dir, "tasks.db"))
+    assert {:ok, %{"state" => "working"} = record} = Server.TaskStore.SQLite.get(db, task["id"])
+    record = Map.put(record, "pending_retry_job", Server.Jobs.new_id())
+    assert :ok = Server.TaskStore.SQLite.commit(db, record, [])
+    Server.TaskStore.SQLite.close(db)
+
+    :atomics.put(phase, 1, 2)
+    assert {:ok, _} = Supervisor.restart_child(Server, Server.Tasks)
+    assert_receive :rejected_abandonment, 1_000
+    assert_receive :rejected_retry_settlement, 2_000
+
+    send(Server.Jobs, :sweep)
+    Server.capacity()
+    assert {:error, {:unknown_job, _}} = Server.get_job(task["job_id"])
+    :atomics.put(phase, 1, 4)
+
+    wait_for(fn -> match?({:ok, [%{"state" => "stopped"}]}, Server.task_list()) end, 600)
+    assert {:ok, %{"snapshot" => %{"tasks" => [%{"state" => "stopped"}]}}} = Server.task_changes()
+    assert {:ok, %{"last_report" => "job cancelled: cancelled"}} = Server.task_get(task["id"])
+  end
+
+  test "an evicted retry stays pending until its link and result are saved together", %{
+    tmp_dir: dir
+  } do
+    test = self()
+    failing = :atomics.new(1, [])
+    read_failure = :atomics.new(1, [])
+
+    reject = fn task, events ->
+      if task["state"] == "ready_for_review" do
+        send(test, {:saving_outcome, Enum.map(events, & &1["kind"])})
+        :atomics.get(failing, 1) == 1
+      else
+        false
+      end
+    end
+
+    boot(dir, {:reject_when, reject},
+      max_concurrent: 1,
+      job_ttl_ms: 0,
+      before_read: fn _id ->
+        if :atomics.exchange(read_failure, 1, 0) == 1 do
+          send(test, :rejected_retry_read)
+          {:error, :disk}
+        else
+          :ok
+        end
+      end,
+      before_list: fn
+        %{idempotency_key: "repeated"} -> :atomics.put(failing, 1, 0)
+        _ -> :ok
+      end,
+      job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")}
+    )
+
+    {task, busy} = stopped_before_first_turn(idempotency_key: "repeated")
+    :atomics.put(failing, 1, 1)
+    writer = Process.whereis(Server.JobStore.Writer)
+    :ok = :sys.suspend(writer)
+
+    {tasks, retry, read} =
+      try do
+        retry = restart_during_retry_admission(task["id"])
+        tasks = Process.whereis(Server.Tasks)
+        :ok = :sys.suspend(tasks)
+        {tasks, retry, :gen_server.send_request(tasks, {:get, task["id"], :admin})}
+      after
+        :ok = :sys.resume(writer)
+      end
+
+    try do
+      finish_and_sweep_retry(busy, retry)
+    after
+      :ok = :sys.resume(tasks)
+    end
+
+    assert {:reply, {:error, {:task_store_failed, :disk}}} =
+             :gen_server.wait_response(read, 1_000)
+
+    assert_receive {:saving_outcome, ["task.working", "task.ready_for_review"]}
+
+    wait_for(fn -> Map.has_key?(:sys.get_state(tasks).retry_outcomes, retry) end)
+    :atomics.put(read_failure, 1, 1)
+    send(tasks, {:retry_finished_job, retry})
+    assert_receive :rejected_retry_read, 1_000
+    state = :sys.get_state(tasks)
+    %{outcome: {saved, _code}} = state.retry_outcomes[retry]
+    assert saved["result"]["text"] =~ ~s(report_key "[redacted]")
+    original_job = task["job_id"]
+
+    assert {:ok, %{"job_id" => ^original_job, "pending_retry_job" => ^retry}} =
+             state.mod.get(state.ref, task["id"])
+
+    jobs = Process.whereis(Server.Jobs)
+    :ok = :sys.suspend(jobs)
+
+    try do
+      reader = Task.async(fn -> start!("first", idempotency_key: "repeated") end)
+
+      assert {:ok, %{"job_id" => ^retry, "state" => "ready_for_review"}} =
+               Task.yield(reader, 500)
+    after
+      :ok = :sys.resume(jobs)
+    end
+  end
+
+  test "a linked retry uses the published job while Jobs is suspended", %{tmp_dir: dir} do
+    boot(dir, nil, max_concurrent: 1)
+    {task, _busy} = stopped_before_first_turn()
+    id = task["id"]
+    assert {:ok, %{"job_id" => retry}} = Server.task_message(id, "retry")
+    jobs = Process.whereis(Server.Jobs)
+    :ok = :sys.suspend(jobs)
+
+    try do
+      reader =
+        Task.async(fn ->
+          assert {:ok, %{"job_id" => ^retry}} = Server.task_get(id)
+
+          assert {:ok, %{"last_report" => "progress"}} =
+                   Server.task_update(id, report: "progress")
+
+          assert {:ok, [_]} = Server.task_list()
+        end)
+
+      assert {:ok, _} = Task.yield(reader, 500)
+    after
+      :ok = :sys.resume(jobs)
+    end
+  end
+
+  test "a repeated task start does not wait on an unlinked retry", %{tmp_dir: dir} do
+    boot(dir, nil,
+      max_concurrent: 1,
+      job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")}
+    )
+
+    {task, _busy} = stopped_before_first_turn(idempotency_key: "repeated")
+    id = task["id"]
+    writer = Process.whereis(Server.JobStore.Writer)
+    jobs = Process.whereis(Server.Jobs)
+    :ok = :sys.suspend(writer)
+
+    try do
+      restart_during_retry_admission(id)
+      :ok = :sys.suspend(jobs)
+
+      try do
+        reader = Task.async(fn -> start!("first", idempotency_key: "repeated") end)
+        assert {:ok, %{"id" => ^id, "state" => "stopped"}} = Task.yield(reader, 500)
+      after
+        :ok = :sys.resume(jobs)
+      end
+    after
+      :ok = :sys.resume(writer)
+    end
+  end
+
+  test "a repeated task start reads an already published retry outcome", %{tmp_dir: dir} do
+    boot(dir, nil, max_concurrent: 1)
+    {task, busy} = stopped_before_first_turn(idempotency_key: "repeated")
+    assert {:ok, %{"job_id" => retry}} = Server.task_message(task["id"], "retry")
+    tasks = Process.whereis(Server.Tasks)
+    :ok = :sys.suspend(tasks)
+
+    reader =
+      try do
+        reader = Task.async(fn -> start!("first", idempotency_key: "repeated") end)
+
+        wait_for(fn ->
+          {:messages, messages} = Process.info(tasks, :messages)
+          Enum.any?(messages, &match?({:"$gen_call", _, {:start, _}}, &1))
+        end)
+
+        assert {:ok, _} = Server.cancel(busy)
+        assert {:ok, %{"status" => "completed"}} = Server.await(retry, 5_000)
+        reader
+      after
+        :ok = :sys.resume(tasks)
+      end
+
+    assert %{"job_id" => ^retry, "state" => "ready_for_review", "last_report" => report} =
+             Task.await(reader)
+
+    assert report =~ "retry"
+  end
+
+  test "a completion survives the first task read failing after the retry was evicted", %{
+    tmp_dir: dir
+  } do
+    test = self()
+    fail_read = :atomics.new(1, [])
+
+    boot(dir, nil,
+      max_concurrent: 1,
+      job_ttl_ms: 0,
+      before_read: fn _id ->
+        if :atomics.exchange(fail_read, 1, 0) == 1 do
+          send(test, :initial_retry_read_failed)
+          {:error, :disk}
+        else
+          :ok
+        end
+      end
+    )
+
+    {task, busy} = stopped_before_first_turn()
+    assert {:ok, %{"job_id" => retry}} = Server.task_message(task["id"], "retry")
+    assert {:ok, [%{"state" => "working"}]} = Server.task_list()
+    tasks = Process.whereis(Server.Tasks)
+    :ok = :sys.suspend(tasks)
+
+    try do
+      finish_and_sweep_retry(busy, retry)
+      :atomics.put(fail_read, 1, 1)
+    after
+      :ok = :sys.resume(tasks)
+    end
+
+    assert_receive :initial_retry_read_failed, 1_000
+
+    assert {:ok, %{"job_id" => ^retry, "state" => "ready_for_review", "last_report" => report}} =
+             Server.task_get(task["id"])
+
+    assert report =~ ~s(report_key "[redacted]")
+  end
+
+  test "a retry finished before submission returns is linked and settled together", %{
+    tmp_dir: dir
+  } do
+    test = self()
+
+    observe = fn task, events ->
+      if task["state"] == "ready_for_review",
+        do: send(test, {:retry_events, Enum.map(events, & &1["kind"])})
+
+      false
+    end
+
+    boot(dir, {:reject_when, observe},
+      max_concurrent: 1,
+      job_ttl_ms: 0,
+      job_store: {Server.JobStore.File, path: Path.join(dir, "jobs.jsonl")}
+    )
+
+    {task, busy} = stopped_before_first_turn()
+    writer = Process.whereis(Server.JobStore.Writer)
+    :ok = :sys.suspend(writer)
+
+    {caller, tasks, retry} =
+      try do
+        caller = Task.async(fn -> Server.task_message(task["id"], "retry") end)
+        wait_for(fn -> map_size(:sys.get_state(Server.Jobs).accepting) == 1 end)
+        [retry] = Map.keys(:sys.get_state(Server.Jobs).accepting)
+        tasks = Process.whereis(Server.Tasks)
+        # Pause the Tasks process while it waits for admission, before it can link the retry.
+        assert :erlang.suspend_process(tasks)
+        {caller, tasks, retry}
+      after
+        :ok = :sys.resume(writer)
+      end
+
+    try do
+      finish_and_sweep_retry(busy, retry)
+    after
+      assert :erlang.resume_process(tasks)
+    end
+
+    assert {:ok, %{"job_id" => ^retry}} = Task.await(caller)
+    assert_receive {:retry_events, ["task.working", "task.ready_for_review"]}
+
+    assert {:ok, %{"job_id" => ^retry, "state" => "ready_for_review"}} =
+             Server.task_get(task["id"])
+  end
+
+  defp restart_during_retry_admission(task_id) do
+    caller = Task.async(fn -> catch_exit(Server.task_message(task_id, "retry")) end)
+    wait_for(fn -> map_size(:sys.get_state(Server.Jobs).accepting) == 1 end)
+    [retry] = Map.keys(:sys.get_state(Server.Jobs).accepting)
+
+    tasks = Process.whereis(Server.Tasks)
+    monitor = Process.monitor(tasks)
+    Process.exit(tasks, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^tasks, :killed}, 1_000
+    Task.await(caller)
+    restarted()
+    retry
+  end
+
+  defp finish_and_sweep_retry(busy, retry) do
+    wait_for(fn -> match?({:ok, _}, Server.get_job(retry)) end)
+    {:ok, _} = Server.cancel(busy)
+    assert {:ok, %{"status" => "completed"}} = Server.await(retry, 5_000)
+    send(Server.Jobs, :sweep)
+    Server.capacity()
+    assert {:error, {:unknown_job, ^retry}} = Server.get_job(retry)
+  end
+
+  defp wait_for(check, attempts \\ 100)
+  defp wait_for(_check, 0), do: flunk("condition did not become true")
+
+  defp wait_for(check, attempts) do
+    if check.() do
+      :ok
+    else
+      Process.sleep(5)
+      wait_for(check, attempts - 1)
+    end
+  end
+
+  defp stopped_before_first_turn(opts \\ []) do
+    {:ok, _} = Server.start_agent("other", persona: "worker")
+    {:ok, busy} = Server.submit("other", "slow:30000")
+    task = start!("first", opts)
+    {:ok, _} = Server.cancel(task["job_id"])
+    assert {:ok, %{"started_at" => nil}} = Server.await(task["job_id"], 5_000)
+    assert {:ok, %{"state" => "stopped"}} = Server.task_get(task["id"])
+    {task, busy}
   end
 
   # Finding 2: the binding outlives a restart when the agents are saved.

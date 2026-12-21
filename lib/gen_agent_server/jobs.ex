@@ -41,6 +41,21 @@ defmodule GenAgentServer.Jobs do
 
   def table(name), do: :"#{name}.table"
 
+  def new_id, do: "job_" <> (:crypto.strong_rand_bytes(6) |> Base.encode16(case: :lower))
+
+  def task_retry(name, id, task_id), do: GenServer.call(name, {:task_retry, id, task_id})
+
+  def lookup_task_retry(jobs, id, task_id, token),
+    do: GenServer.cast(jobs, {:lookup_task_retry, id, task_id, self(), token})
+
+  def hold_retry_stop(name, id, task_id, token),
+    do: GenServer.call(name, {:hold_retry_stop, id, task_id, token})
+
+  def finish_retry_stop(name, id, token, cancel?),
+    do: GenServer.cast(name, {:finish_retry_stop, id, token, cancel?})
+
+  def recover_retry_stops(name), do: GenServer.cast(name, {:recover_retry_stops, self()})
+
   @impl true
   def init(opts) do
     name = Keyword.fetch!(opts, :name)
@@ -86,6 +101,7 @@ defmodule GenAgentServer.Jobs do
       tombstones: %{},
       cancelling: %{},
       pending: [],
+      retry_holds: %{},
       inflight: %{},
       busy: MapSet.new(),
       refs: %{},
@@ -203,6 +219,7 @@ defmodule GenAgentServer.Jobs do
     s = if looked_up, do: apply_target(s, agent, looked_up), else: s
     target = s.targets[agent]
     checked = lineage(s, meta)
+    retry_id = meta[:task_retry_id]
 
     cond do
       is_nil(target) and is_nil(looked_up) ->
@@ -234,9 +251,12 @@ defmodule GenAgentServer.Jobs do
       match?({:error, _}, checked) ->
         {:reply, checked, s}
 
+      retry_id && (is_map_key(s.accepting, retry_id) or :ets.member(s.table, retry_id)) ->
+        {:reply, {:error, :server_unavailable}, s}
+
       true ->
         {:ok, lineage} = checked
-        id = new_job_id(s)
+        id = retry_id || new_job_id(s)
 
         job = %{
           "id" => id,
@@ -285,6 +305,7 @@ defmodule GenAgentServer.Jobs do
           target_ephemeral: target.ephemeral,
           task: target[:task] == true,
           task_id: meta[:task_id],
+          task_retry?: is_binary(retry_id),
           revision: target[:revision],
           ref: nil,
           pid: nil,
@@ -337,6 +358,22 @@ defmodule GenAgentServer.Jobs do
             entry = %{job: job, priv: priv, lineage: lineage}
             {:noreply, %{s | accepting: Map.put(s.accepting, id, entry)}}
         end
+    end
+  end
+
+  def handle_call({:task_retry, id, task_id}, _from, s) do
+    {:reply, retry_status(s, id, task_id), s}
+  end
+
+  def handle_call({:hold_retry_stop, id, task_id, token}, {owner, _}, s) do
+    case {s.accepting[id], Process.whereis(s.tasks)} do
+      {%{priv: %{task_retry?: true, task_id: ^task_id}} = entry, ^owner}
+      when not is_map_key(entry, :retry_stop) ->
+        entry = Map.put(entry, :retry_stop, {owner, token})
+        {:reply, :ok, put_in(s.accepting[id], entry)}
+
+      _ ->
+        {:reply, :not_pending, s}
     end
   end
 
@@ -541,6 +578,38 @@ defmodule GenAgentServer.Jobs do
   @impl true
   def handle_cast({:unsubscribe_changes, pid, ref}, s), do: {:noreply, unsubscribe(s, pid, ref)}
 
+  def handle_cast({:lookup_task_retry, id, task_id, pid, token}, s) do
+    send(pid, {:task_retry_lookup, task_id, id, token, retry_status(s, id, task_id)})
+    {:noreply, s}
+  end
+
+  def handle_cast({:finish_retry_stop, id, token, cancel?}, s) do
+    case {s.retry_holds[id], s.accepting[id]} do
+      {%{retry_stop: {_owner, ^token}} = entry, _} ->
+        s = %{s | retry_holds: Map.delete(s.retry_holds, id)}
+        {:noreply, release_published_retry(s, id, entry, cancel?)}
+
+      {nil, %{retry_stop: {_owner, ^token}} = entry} ->
+        released = entry |> Map.delete(:retry_stop) |> Map.put(:cancel_before_dispatch, cancel?)
+        {:noreply, put_in(s.accepting[id], released)}
+
+      _ ->
+        {:noreply, s}
+    end
+  end
+
+  def handle_cast({:recover_retry_stops, tasks}, s) do
+    if Process.whereis(s.tasks) == tasks do
+      for {id, %{retry_stop: {owner, token}, priv: %{task_id: task_id}}} <-
+            Map.merge(s.accepting, s.retry_holds),
+          owner != tasks do
+        send(tasks, {:recover_retry_stop, task_id, id, token})
+      end
+    end
+
+    {:noreply, s}
+  end
+
   defp unsubscribe(s, pid, ref) do
     case Enum.find(s.subscribers, fn {_, sub} -> sub == {pid, ref} end) do
       nil ->
@@ -673,8 +742,16 @@ defmodule GenAgentServer.Jobs do
   # the delegation slot.
   def handle_info({:accept_refused, id}, s) do
     case Map.pop(s.accepting, id) do
-      {nil, _} -> {:noreply, s}
-      {entry, accepting} -> {:noreply, uncount_child(%{s | accepting: accepting}, entry.lineage)}
+      {nil, _} ->
+        {:noreply, s}
+
+      {entry, accepting} ->
+        notify_retry_decided(s, entry.priv, id)
+        s = uncount_child(%{s | accepting: accepting}, entry.lineage)
+
+        # The task write still needs reconciliation even if the writer refused the job.
+        s = if entry[:retry_stop], do: put_in(s.retry_holds[id], entry), else: s
+        {:noreply, s}
     end
   end
 
@@ -804,8 +881,17 @@ defmodule GenAgentServer.Jobs do
   def handle_info(_msg, s), do: {:noreply, s}
 
   # ----------------------------------------------------------------- helpers
+  defp retry_status(s, id, task_id) do
+    case {:ets.lookup(s.table, id), s.retry_holds[id] || s.accepting[id]} do
+      {_, %{retry_stop: _, priv: %{task_id: ^task_id}}} -> :accepting
+      {[{^id, job, %{task_id: ^task_id} = priv}], _} -> {:ok, job, priv[:error_code]}
+      {[], %{priv: %{task_id: ^task_id}}} -> :accepting
+      _ -> :missing
+    end
+  end
+
   defp new_job_id(s) do
-    id = "job_" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+    id = new_id()
 
     if Map.has_key?(s.accepting, id) or :ets.member(s.table, id),
       do: new_job_id(s),
@@ -949,12 +1035,41 @@ defmodule GenAgentServer.Jobs do
   # Only the writer's notification can release a job to dispatch. A cancel
   # can settle an already readable row while its outcome write is still out.
   defp promote(s, id) do
+    case s.accepting[id] do
+      %{retry_stop: _} = entry ->
+        s = %{s | accepting: Map.delete(s.accepting, id), pending: s.pending ++ [id]}
+        s = put_in(s.retry_holds[id], entry)
+        record_submission(s, id, entry.job)
+
+      _ ->
+        dispatch_accepted(s, id)
+    end
+  end
+
+  defp release_published_retry(s, id, entry, cancel?) do
+    case row(s, id) do
+      [{_, %{"status" => "queued"}, _}] when cancel? ->
+        %{s | pending: List.delete(s.pending, id)}
+        |> complete(id, "cancelled", nil, :cancelled)
+        |> dispatch_pending()
+
+      _ ->
+        notify_retry_decided(s, entry.priv, id)
+        dispatch_pending(s)
+    end
+  end
+
+  defp dispatch_accepted(s, id) do
     {entry, accepting} = Map.pop(s.accepting, id)
     s = %{s | accepting: accepting}
 
     case {entry, row(s, id)} do
       {%{} = entry, [{_, %{"status" => status}, _}]} when status not in @terminal ->
-        accept(s, id, entry.job, entry.priv)
+        if entry[:cancel_before_dispatch] do
+          s |> record_submission(id, entry.job) |> complete(id, "cancelled", nil, :cancelled)
+        else
+          accept(s, id, entry.job, entry.priv)
+        end
 
       _ ->
         s
@@ -965,9 +1080,16 @@ defmodule GenAgentServer.Jobs do
   # have put it there already) and the queue.
   defp accept(s, id, job, priv) do
     :ets.insert(s.table, {id, job, priv})
+    notify_retry_decided(s, priv, id)
     s = record_submission(s, id, job)
     dispatch_pending(%{s | pending: s.pending ++ [id]})
   end
+
+  defp notify_retry_decided(s, %{task_retry?: true, task_id: task_id}, id) do
+    if pid = Process.whereis(s.tasks), do: send(pid, {:task_retry_decided, task_id, id})
+  end
+
+  defp notify_retry_decided(_s, _priv, _id), do: :ok
 
   defp record_submission(s, id, job) do
     emit(:submitted, job, %{system_time: System.system_time()})
@@ -1160,9 +1282,10 @@ defmodule GenAgentServer.Jobs do
 
   defp notify_tasks(s, %{"status" => status} = job, priv) do
     pid = Process.whereis(s.tasks)
+    signal = if priv[:task_retry?], do: :task_retry_finished, else: :task_job_finished
 
     if pid && (status == "completed" or not s.vm_stopping?.()),
-      do: send(pid, {:task_job_finished, job, priv.error_code})
+      do: send(pid, {signal, job, priv.error_code})
 
     :ok
   end
@@ -1315,6 +1438,9 @@ defmodule GenAgentServer.Jobs do
             t = s.targets[agent]
 
             cond do
+              is_map_key(s.retry_holds, id) ->
+                {s, [id | keep], hold_retry_agent(held, agent, t, priv.incarnation)}
+
               is_nil(t) or t.incarnation != priv.incarnation ->
                 {complete(s, id, "failed", nil, {:agent_gone, agent}), keep, held}
 
@@ -1342,6 +1468,11 @@ defmodule GenAgentServer.Jobs do
 
     %{s | pending: Enum.reverse(keep)}
   end
+
+  defp hold_retry_agent(held, agent, %{incarnation: incarnation}, incarnation),
+    do: MapSet.put(held, agent)
+
+  defp hold_retry_agent(held, _agent, _target, _incarnation), do: held
 
   # Pushes and caller lookups can arrive out of order; the manager's sequence
   # number decides which is newer.
