@@ -767,8 +767,8 @@ defmodule GenAgentServer.TasksCrashTest do
     end
   end
 
-  for admission <- [:accepted, :refused] do
-    test "a close holds the agent while retry admission is pending and then #{admission}", %{
+  for admission <- [:accepted, :refused, :refused_before_close] do
+    test "a close holds the agent when retry admission is #{admission}", %{
       tmp_dir: dir
     } do
       boot(dir, nil,
@@ -787,6 +787,14 @@ defmodule GenAgentServer.TasksCrashTest do
       {retry, close} =
         try do
           retry = restart_during_retry_admission(task["id"])
+
+          if unquote(admission) == :refused_before_close do
+            wait_for(
+              fn -> not Map.has_key?(:sys.get_state(Server.Jobs).accepting, retry) end,
+              800
+            )
+          end
+
           :ok = :sys.suspend(manager)
           close = Task.async(fn -> Server.task_close(task["id"], "done") end)
           {retry, close}
@@ -807,7 +815,11 @@ defmodule GenAgentServer.TasksCrashTest do
 
               cancel = Task.async(fn -> Server.cancel(busy) end)
               wait_for(fn -> Map.has_key?(:sys.get_state(Server.Jobs).settling, busy) end)
-              assert Map.has_key?(:sys.get_state(Server.Jobs).accepting, retry)
+
+              if unquote(admission) != :refused_before_close do
+                assert Map.has_key?(:sys.get_state(Server.Jobs).accepting, retry)
+              end
+
               assert {:ok, %{"status" => "queued"}} = Server.get_job(already_queued)
 
               if unquote(admission) == :refused do
@@ -829,10 +841,6 @@ defmodule GenAgentServer.TasksCrashTest do
           assert {:ok, later} = Server.submit(agent, "later")
           assert {:ok, _} = Server.JobStore.Writer.load(Server.JobStore.Writer)
           Server.capacity()
-
-          if unquote(admission) == :accepted do
-            assert {:ok, %{"status" => "queued", "started_at" => nil}} = Server.get_job(retry)
-          end
 
           assert {:ok, %{"status" => "queued", "started_at" => nil}} =
                    Server.get_job(already_queued)

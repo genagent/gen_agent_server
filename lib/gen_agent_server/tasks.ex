@@ -209,12 +209,24 @@ defmodule GenAgentServer.Tasks do
       {:ok, %{"pending_retry_job" => ^id}} when kind == :retry ->
         GenAgentServer.Jobs.finish_task_stop(jobs, id, token, false)
 
-      {:ok, %{"state" => state} = task} when state in @closed ->
-        retire_before_releasing(s, task, {id, kind, token})
-
       {:ok, task} ->
         cancel? = kind == :retry or obsolete_task_job?(task, id)
         GenAgentServer.Jobs.finish_task_stop(jobs, id, token, cancel?)
+
+      {:error, _} ->
+        Process.send_after(self(), message, @retry_outcome_delay_ms)
+    end
+
+    {:noreply, s}
+  end
+
+  def handle_info({:recover_task_close, id, token} = message, s) do
+    case s.mod.get(s.ref, id) do
+      {:ok, %{"state" => state} = task} when state in @closed ->
+        retire_closed_task(s, task, token)
+
+      {:ok, _} ->
+        finish_task_close(s, id, token)
 
       {:error, _} ->
         Process.send_after(self(), message, @retry_outcome_delay_ms)
@@ -809,7 +821,7 @@ defmodule GenAgentServer.Tasks do
 
   defp stop(s, id, reason) do
     with {:ok, reason} <- optional(reason, "reason", @question_bytes),
-         {:ok, task, new, hold} <- write_terminal_task(s, id, :stop, &stopped_task(s, &1, reason)) do
+         {:ok, task, new, hold} <- write_terminal_task(s, id, &stopped_task(s, &1, reason)) do
       finish_task_hold(s, hold, true)
       if running?(s, task), do: cancel(s, task["job_id"])
       {:ok, public(s, new, :admin)}
@@ -830,37 +842,47 @@ defmodule GenAgentServer.Tasks do
   defp close(s, id, outcome, note) do
     with {:ok, outcome} <- one_of(outcome, "outcome", @closed),
          {:ok, note} <- optional(note, "note", @question_bytes),
-         {:ok, task, new, hold} <-
-           write_terminal_task(s, id, :close, &closed_task(&1, outcome, note)) do
-      finish_close(s, task, hold)
-      {:ok, public(s, new, :admin)}
+         {:ok, task} <- fetch_record(s, id, :admin),
+         :ok <- open(task) do
+      close_while_held(s, task, &closed_task(&1, outcome, note))
     end
   end
 
-  defp finish_close(s, task, nil) do
-    if running?(s, task), do: cancel(s, task["job_id"])
-    stop_agent(s, task)
-  end
+  defp close_while_held(s, task, change) do
+    id = task["id"]
+    jobs = Module.concat(s.server, Jobs)
+    token = make_ref()
 
-  defp finish_close(s, task, {id, _, _} = hold) do
-    if task["job_id"] != id and running?(s, task), do: cancel(s, task["job_id"])
+    hold = fn ->
+      GenAgentServer.Jobs.hold_task_close(jobs, id, task["agent"], task["incarnation"], token)
+    end
 
-    if retire_before_releasing(s, task, hold) == :ok and task["job_id"] == id and
-         running?(s, task),
-       do: cancel(s, id)
-  end
-
-  defp retire_before_releasing(s, task, {id, kind, token} = hold) do
-    case stop_agent(s, task) do
-      {:error, :server_unavailable} = error ->
-        message = {:recover_task_stop, task["id"], id, kind, token}
-        Process.send_after(self(), message, @retry_outcome_delay_ms)
+    with :ok <- call(hold),
+         {:ok, task, new, stop_hold} <- write_terminal(s, task, change) do
+      finish_task_hold(s, stop_hold, true)
+      if running?(s, task), do: cancel(s, task["job_id"])
+      retire_closed_task(s, task, token)
+      {:ok, public(s, new, :admin)}
+    else
+      {:error, _} = error ->
+        finish_task_close(s, id, token)
         error
+    end
+  end
+
+  defp retire_closed_task(s, task, token) do
+    case stop_agent(s, task) do
+      {:error, :server_unavailable} ->
+        message = {:recover_task_close, task["id"], token}
+        Process.send_after(self(), message, @retry_outcome_delay_ms)
 
       _ ->
-        finish_task_hold(s, hold, true)
+        finish_task_close(s, task["id"], token)
     end
   end
+
+  defp finish_task_close(s, id, token),
+    do: GenAgentServer.Jobs.finish_task_close(Module.concat(s.server, Jobs), id, token)
 
   defp finish_task_hold(_s, nil, _cancel?), do: :ok
 
@@ -879,10 +901,10 @@ defmodule GenAgentServer.Tasks do
     })
   end
 
-  defp write_terminal_task(s, id, operation, change) do
+  defp write_terminal_task(s, id, change) do
     with {:ok, task} <- fetch_record(s, id, :admin),
          :ok <- open(task),
-         do: write_terminal(s, task, operation, change)
+         do: write_terminal(s, task, change)
   end
 
   # A later prompt can change the linked job and its settlement before the
@@ -891,22 +913,21 @@ defmodule GenAgentServer.Tasks do
   defp obsolete_task_job?(%{"job_id" => current}, id), do: current != id
   defp obsolete_task_job?(_task, _id), do: false
 
-  defp write_terminal(s, %{"pending_retry_job" => retry} = task, operation, change) do
-    with :not_pending <- hold_terminal(s, task, retry, {:retry, operation}, change),
+  defp write_terminal(s, %{"pending_retry_job" => retry} = task, change) do
+    with :not_pending <- hold_terminal(s, task, retry, :retry, change),
          {:ok, task} <- resolve_retry(s, task) do
-      write_current_terminal(s, task, operation, change)
+      write_current_terminal(s, task, change)
     end
   end
 
-  defp write_terminal(s, task, operation, change),
-    do: write_current_terminal(s, task, operation, change)
+  defp write_terminal(s, task, change), do: write_current_terminal(s, task, change)
 
-  defp write_current_terminal(s, task, operation, change) do
+  defp write_current_terminal(s, task, change) do
     id = task["job_id"]
 
     case published_job(s, id) do
       {:ok, %{"status" => "queued"}, _code} ->
-        case hold_terminal(s, task, id, {:current_job, operation}, change) do
+        case hold_terminal(s, task, id, :current_job, change) do
           :not_pending -> save_terminal(s, settle(s, task), change)
           result -> result
         end
@@ -919,12 +940,12 @@ defmodule GenAgentServer.Tasks do
     end
   end
 
-  defp hold_terminal(s, task, id, {kind, _operation} = stop, change) do
+  defp hold_terminal(s, task, id, kind, change) do
     jobs = Module.concat(s.server, Jobs)
     token = make_ref()
     hold = {id, kind, token}
 
-    case call(fn -> GenAgentServer.Jobs.hold_task_stop(jobs, id, task["id"], stop, token) end) do
+    case call(fn -> GenAgentServer.Jobs.hold_task_stop(jobs, id, task["id"], kind, token) end) do
       :ok ->
         case save_terminal(s, settle(s, task), change) do
           {:ok, old, new, nil} ->
